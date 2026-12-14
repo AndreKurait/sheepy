@@ -282,6 +282,16 @@ describe("commenting on a file in the viewer", () => {
     await waitFor(() => expect(callsOf("comments_append")[0].records[0]).toMatchObject({ t: "resolve", thread: "c1" }));
   });
 
+  it("puts stale threads after every thread that has a place, even when their heading comes first", async () => {
+    serve();
+    write({ t: "thread", id: "c1", quote: "A line that was deleted.", heading: "Shop plan", author: "user", name: "Ana Lima", at: T }, { thread: "c1", id: "c1.1", author: "user", name: "Ana Lima", text: "Gone?", at: T },
+      { t: "thread", id: "c2", quote: "Warm the cache.", heading: "Next steps", author: "user", name: "Ana Lima", at: T }, { thread: "c2", id: "c2.1", author: "user", name: "Ana Lima", text: "Which?", at: T });
+    await openPlan();
+    await waitFor(() => expect(thread("c1")?.className).toContain("stale"));
+    const order = [...document.querySelectorAll("aside.viewer .c-card[data-id]")].map((el) => el.getAttribute("data-id"));
+    expect(order).toEqual(["c2", "c1"]);
+  });
+
   it("is a list in the viewer when it's too narrow for a margin: toggled from the header, with a count", async () => {
     const seen: string[] = [];
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { seen.push(this.textContent ?? ""); });

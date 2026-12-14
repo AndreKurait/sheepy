@@ -151,7 +151,7 @@ export function useComments({ key, machine, full, text, from, agentName, onTell,
     const timer = setInterval(() => { if (!document.hidden) read(); }, pollMs(machine));
     return () => clearInterval(timer);
   }, [on, read]);
-  const threads = useMemo(() => (file.key === key ? (foldThreads(parseComments(file.text)) as Thread[]) : []), [file, key]);
+  const threads = useMemo(() => (file.key === key ? (foldThreads(parseComments(file.text), file.mtime) as Thread[]) : []), [file, key]);
 
   // Drafts: kept for the document until published or discarded.
   const [drafts, setDraftsNow] = useState<Draft[]>(() => (key ? readDrafts(key) : []));
@@ -416,11 +416,13 @@ export function CommentToggle({ c }: { c: Comments }) {
 }
 
 // What's shown, in the document's order: drafts and threads (resolved ones
-// only when asked), each where its text is; stale ones by their heading,
-// else at the end; ones about the whole document first.
+// only when asked), each where its text is; ones about the whole document
+// first; stale ones after every one that has a place (by their heading,
+// else last), so they never push a card away from its text.
 function shownItems(c: Comments) {
   const items: { id: string; draft?: Draft; thread?: Thread; at: number }[] = [];
-  const headingAt = (h: string | null) => c.index.current?.headings.find((x) => x.text === h)?.at ?? Number.MAX_SAFE_INTEGER;
+  const AFTER = 1e12;
+  const headingAt = (h: string | null) => AFTER + (c.index.current?.headings.find((x) => x.text === h)?.at ?? AFTER);
   for (const t of c.threads) {
     if (t.resolved && !c.showResolved) continue;
     const p = c.places.threads[t.id];

@@ -125,11 +125,16 @@ export function parseComments(text) {
  * A comment names its thread by id ("c3", or just 3); one with a thread
  * that isn't known starts it, about its `quote` (or the document as a whole
  * when it has none). A reply to a resolved thread opens it again. A time a
- * line doesn't say is the one before it, so the order still reads right.
+ * line doesn't say is the one before it, so the order still reads right;
+ * lines after the last that says one (an agent's, appended since) are as
+ * new as the file (`fileTime`: when it was last written, when known).
  */
-export function foldThreads(records) {
+export function foldThreads(records, fileTime = null) {
   const threads = new Map();
   let last = 0;
+  const list = records ?? [];
+  let lastTimed = -1;
+  list.forEach((r, i) => { if (r.at != null) lastTimed = i; });
   const find = (id) => {
     if (id == null) return null;
     if (threads.has(id)) return threads.get(id);
@@ -144,8 +149,9 @@ export function foldThreads(records) {
     threads.set(id, t);
     return t;
   };
-  for (const r of records ?? []) {
-    const at = r.at ?? last;
+  for (const [i, r] of list.entries()) {
+    const newest = i > lastTimed && Number.isFinite(fileTime) && fileTime > 0 ? Math.max(last, fileTime) : last;
+    const at = r.at ?? newest;
     last = Math.max(last, at);
     if (r.t === "thread") {
       const id = r.id ?? `t${r.line}`;

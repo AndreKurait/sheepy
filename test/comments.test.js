@@ -251,3 +251,27 @@ test("kept drafts come back, whatever was stored", () => {
     assert.deepEqual(parseDrafts(bad), [], String(bad));
   }
 });
+
+test("a reply with no time, appended after the last line that has one, is as new as the file", () => {
+  const records = parseComments(lines(
+    { t: "thread", id: "c1", quote: "q", at: T(1) },
+    { thread: "c1", author: "user", text: "Monday?", at: T(2) },
+    { thread: "c1", text: "Monday works." },
+    { thread: "c1", text: "And I moved it." },
+  ));
+  const [t] = foldThreads(records, T(90));
+  assert.deepEqual(t.comments.map((c) => c.at), [T(2), T(90), T(90)]);
+  assert.equal(t.updated, T(90));
+  // The file's time not known (just written here): the line before's.
+  assert.deepEqual(foldThreads(records)[0].comments.map((c) => c.at), [T(2), T(2), T(2)]);
+  assert.deepEqual(foldThreads(records, -1)[0].comments.map((c) => c.at), [T(2), T(2), T(2)]);
+  // A line without a time between two that have one: the one before it, not the file's.
+  const [u] = foldThreads(parseComments(lines(
+    { t: "thread", id: "c1", quote: "q", at: T(1) },
+    { thread: "c1", text: "between" },
+    { thread: "c1", author: "user", text: "later", at: T(5) },
+  )), T(90));
+  assert.deepEqual(u.comments.map((c) => c.at), [T(1), T(5)]);
+  // A file older than its lines' times (a clock behind): never earlier than them.
+  assert.equal(foldThreads(records, T(1.5))[0].comments[1].at, T(2));
+});
