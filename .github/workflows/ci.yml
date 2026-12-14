@@ -1,15 +1,19 @@
 # Every pull request and every push to main: the window's checks (types,
 # logic tests, screen tests, a production build) and the Rust side's
-# (format, lint, tests). A failure blocks the merge.
+# (format, lint, tests). The release runs them too (workflow_call), and
+# releases nothing unless they pass.
 name: CI
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 permissions:
   contents: read
+# Per workflow (a release's own run of the checks isn't the push's, which
+# would cancel it) and per branch.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   window:
