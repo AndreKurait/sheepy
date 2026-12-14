@@ -129,6 +129,10 @@ export function parseComments(text) {
  * lines after the last that says one (an agent's, appended since) are as
  * new as the file (`fileTime`: when it was last written, when known).
  */
+/**
+ * @param {any[]} records
+ * @param {number | null} [fileTime]
+ */
 export function foldThreads(records, fileTime = null) {
   const threads = new Map();
   let last = 0;
