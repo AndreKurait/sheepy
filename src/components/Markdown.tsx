@@ -6,7 +6,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 
 /** A file to show in the viewer beside the conversation (null machine: this computer). */
-export type FileToOpen = { machine: string | null; path: string; anchor?: string | null };
+export type FileToOpen = { machine: string | null; path: string; anchor?: string | null; written?: string | null };
 /** Opens a file in the viewer (App provides it). */
 export const OpenFile = createContext<((f: FileToOpen) => void) | null>(null);
 /**
@@ -80,7 +80,7 @@ export const Markdown = memo(function Markdown({ text, typed = false }: { text: 
     // A path found in the text: as written, from the session's folder (a
     // relative one with no folder to start from goes as it is, and the
     // viewer says why it can't be read).
-    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path });
+    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, written: /^[/~]/.test(path) ? null : path });
     const to = linkTarget(href, files?.folder ?? null);
     if (to.kind === "web") openUrl(to.url);
     else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor });

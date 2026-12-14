@@ -142,6 +142,34 @@ describe("the viewer", () => {
     expect(viewer().queryByRole("alert")).toBeNull();
   });
 
+  it("says a relative path wasn't in the session's folder, as the agent wrote it", async () => {
+    serve();
+    await conversation([["assistant", "The ops tool: `src/ops/rolling_upgrade.py:229`."]]);
+    fireEvent.click(screen.getByText("src/ops/rolling_upgrade.py:229"));
+    const alert = await viewer().findByRole("alert");
+    expect(alert.textContent).toContain("There's no file at /srv/shop/src/ops/rolling_upgrade.py");
+    expect(alert.textContent).toContain("The agent wrote src/ops/rolling_upgrade.py, which Sheepy looked for in this session's folder");
+  });
+
+  it("doesn't say so for a full path", async () => {
+    serve();
+    await conversation([["assistant", "Wrote /srv/shop/GONE.md for you."]]);
+    fireEvent.click(screen.getByText("/srv/shop/GONE.md"));
+    const alert = await viewer().findByRole("alert");
+    expect(alert.textContent).not.toContain("The agent wrote");
+  });
+
+  it("sends web addresses to the browser: in inline code, without https, and as links", async () => {
+    serve();
+    await conversation([["assistant", "See `https://example.com/status`, `code.example.com/packages/Shop/src/cart.py` and [the guide](docs.example.com/guide)."]]);
+    fireEvent.click(screen.getByText("https://example.com/status"));
+    fireEvent.click(screen.getByText("code.example.com/packages/Shop/src/cart.py"));
+    fireEvent.click(screen.getByText("the guide"));
+    await waitFor(() => expect(web.opened).toEqual(["https://example.com/status", "https://code.example.com/packages/Shop/src/cart.py", "https://docs.example.com/guide"]));
+    expect(document.querySelector("aside.viewer")).toBeNull();
+    expect(reads()).toEqual([]);
+  });
+
   it("redraws a file when it changes, asking only whether it did", async () => {
     serve();
     let file = { text: "# First", mtime: 1000 };
