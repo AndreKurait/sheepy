@@ -8,6 +8,7 @@ mod logs;
 mod pty;
 mod settings;
 mod setup;
+mod stay;
 mod store;
 
 use serde_json::Value;
@@ -1748,6 +1749,7 @@ pub fn run() {
     let _ = STARTED.set(std::time::SystemTime::now());
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(stay::init())
         .plugin(tauri_plugin_notification::init())
         // ~/Library/Logs/<app id>/Sheepy.log (rotated), and the terminal in development.
         .plugin(
