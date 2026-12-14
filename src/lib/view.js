@@ -27,7 +27,7 @@ export const THEMES = [
   ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random" };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 };
 
 /** How the sidebar lists sessions outside the person's own groups. */
 export const GROUPINGS = [
@@ -46,6 +46,17 @@ export function clampSidebar(px) {
   return Math.round(Math.min(SIDEBAR_MAX, Math.max(SIDEBAR_MIN, n)));
 }
 
+/** How narrow and how wide the file viewer (on the right) can be dragged. */
+export const VIEWER_MIN = 320;
+export const VIEWER_MAX = 1200;
+
+/** A viewer width within its limits, in whole pixels (the default for anything odd). */
+export function clampViewer(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n)) return DEFAULT_VIEW.viewerWidth;
+  return Math.round(Math.min(VIEWER_MAX, Math.max(VIEWER_MIN, n)));
+}
+
 /** A view from whatever was stored. */
 export function parseView(stored) {
   let v = null;
@@ -60,6 +71,7 @@ export function parseView(stored) {
     sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
     groupBy: GROUPINGS.some((g) => g.id === v.groupBy) ? v.groupBy : DEFAULT_VIEW.groupBy,
     naming: NAMINGS.some((n) => n.id === v.naming) ? v.naming : DEFAULT_VIEW.naming,
+    viewerWidth: v.viewerWidth == null ? DEFAULT_VIEW.viewerWidth : clampViewer(v.viewerWidth),
   };
 }
 
