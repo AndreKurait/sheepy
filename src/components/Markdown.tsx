@@ -5,16 +5,21 @@ import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 
-/** A file to show in the viewer beside the conversation (null machine: this computer). */
-export type FileToOpen = { machine: string | null; path: string; anchor?: string | null };
+/**
+ * A file to show in the viewer beside the conversation (null machine: this
+ * computer). `from`: the terminal address of the session it was opened
+ * from, which comments on it are sent to.
+ */
+export type FileToOpen = { machine: string | null; path: string; anchor?: string | null; from?: string | null };
 /** Opens a file in the viewer (App provides it). */
 export const OpenFile = createContext<((f: FileToOpen) => void) | null>(null);
 /**
  * Where the conversation's files are: its session's machine and folder
- * (Chat provides it). Where it's known, paths in an agent's messages are
- * links that open in the viewer, relative ones from the folder.
+ * (Chat provides it), and its terminal's address when Sheepy can message
+ * it. Where it's known, paths in an agent's messages are links that open
+ * in the viewer, relative ones from the folder.
  */
-export const FilePlace = createContext<{ machine: string | null; folder: string } | null>(null);
+export const FilePlace = createContext<{ machine: string | null; folder: string; address?: string | null } | null>(null);
 
 /** Text to the clipboard: the browser's way, else the old one. */
 export async function copyToClipboard(text: string) {
@@ -80,10 +85,11 @@ export const Markdown = memo(function Markdown({ text, typed = false }: { text: 
     // A path found in the text: as written, from the session's folder (a
     // relative one with no folder to start from goes as it is, and the
     // viewer says why it can't be read).
-    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path });
+    const from = files?.address ?? null;
+    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from });
     const to = linkTarget(href, files?.folder ?? null);
     if (to.kind === "web") openUrl(to.url);
-    else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor });
+    else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor, from });
   };
   return (
     <div className={typed ? "md typed" : "md"}>

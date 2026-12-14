@@ -11,9 +11,14 @@ import {
 } from "../lib/artifacts.js";
 import { CodeBlock, copyToClipboard, type FileToOpen } from "./Markdown";
 import { CloseIcon, CopyIcon, FileIcon, ReloadIcon } from "./icons";
+import { CommentButton, CommentList, CommentMargin, CommentToggle, MARGIN_MIN, useComments } from "./Comments";
 
-/** An open file: where it is, and an anchor to go to once it's drawn. `asked` counts the times it was opened. */
-export type ViewerTab = { key: string; machine: string | null; path: string; anchor: string | null; asked: number };
+/**
+ * An open file: where it is, and an anchor to go to once it's drawn.
+ * `asked` counts the times it was opened; `from` is the session it was
+ * last opened from (comments on it go there).
+ */
+export type ViewerTab = { key: string; machine: string | null; path: string; anchor: string | null; asked: number; from: string | null };
 
 // At most this many files open at once; opening one more closes the oldest.
 const MOST_TABS = 12;
@@ -28,8 +33,8 @@ export function useViewer() {
     setState(({ tabs }) => {
       const had = tabs.find((t) => t.key === key);
       const next = had
-        ? tabs.map((t) => (t.key === key ? { ...t, anchor: f.anchor ?? null, asked: t.asked + 1 } : t))
-        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1 }].slice(-MOST_TABS);
+        ? tabs.map((t) => (t.key === key ? { ...t, anchor: f.anchor ?? null, asked: t.asked + 1, from: f.from ?? t.from } : t))
+        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1, from: f.from ?? null }].slice(-MOST_TABS);
       return { tabs: next, active: key };
     });
   }, []);
@@ -55,12 +60,15 @@ const whereOf = (t: ViewerTab, full?: string | null) => `${full ?? t.path}${t.ma
  * drawn as GitHub draws it, other text files as one highlighted block. The
  * file shown is looked at every few seconds (less often on another
  * machine) and redrawn when it changes; links to other files open here,
- * web links in the browser.
+ * web links in the browser. Its text can be commented on (Comments.tsx):
+ * in a margin beside it when the viewer is wide enough, else in a list
+ * under it; `onTell` sends the session it was opened from a message.
  */
-export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, width, onResize }: {
+export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, width, onResize, onTell, agentNameOf }: {
   tabs: ViewerTab[]; active: string | null;
   onSelect: (key: string) => void; onClose: (key: string) => void; onCloseAll: () => void; onOpen: (f: FileToOpen) => void;
   width: number; onResize: (px: number) => void;
+  onTell?: (address: string, text: string) => Promise<void>; agentNameOf?: (address: string | null) => string;
 }) {
   const tab = tabs.find((t) => t.key === active) ?? tabs[tabs.length - 1] ?? null;
   const [files, setFiles] = useState<Record<string, Shown>>({});
@@ -68,6 +76,8 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
   filesRef.current = files;
   const busy = useRef(new Set<string>());
   const body = useRef<HTMLDivElement>(null);
+  const page = useRef<HTMLDivElement>(null);
+  const frame = useRef<HTMLElement>(null);
   const [resizing, setResizing] = useState(false);
 
   // Reads a file: all of it when `full`, else only if it changed since it was read.
@@ -134,13 +144,27 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
     goTo(tab.anchor);
   }, [tab?.key, tab?.anchor, tab?.asked, shown.text]);
 
+  // Files opened from this one's links go to the same session.
+  const from = tab?.from ?? null;
+  const openHere = useCallback((f: FileToOpen) => onOpen({ ...f, from: f.from ?? from }), [onOpen, from]);
+
+  // Comments on what's shown: drawn text only (not a file too big to highlight).
+  const drawn = Boolean(tab && !shown.error && shown.text != null && (isMarkdown(tab.path) || shown.text.length <= HIGHLIGHT_MAX));
+  const wide = width >= MARGIN_MIN;
+  const comments = useComments({
+    key: drawn ? tab!.key : null, machine: tab?.machine ?? null, full: shown.full, text: drawn ? shown.text : null, from,
+    agentName: agentNameOf?.(from) ?? "Agent", onTell, wide, body, page, frame,
+  });
+  const margin = comments.on && wide && comments.isOpen;
+  const list = comments.on && !wide && comments.isOpen;
+
   const [copied, setCopied] = useState(false);
   if (!tab) return null;
   const name = baseName(tab.path);
   const folder = dirName(shown.full ?? tab.path);
 
   return (
-    <aside className={`viewer ${resizing ? "resizing" : ""}`} style={{ width }} aria-label="File viewer"
+    <aside ref={frame} className={`viewer ${resizing ? "resizing" : ""}`} style={{ width }} aria-label="File viewer"
       onKeyDown={(e) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); onCloseAll(); } }}>
       <ResizeHandle width={width} onResize={onResize} onDragging={setResizing} />
       <div className="viewer-head" data-tauri-drag-region>
@@ -163,6 +187,7 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
           </div>
         )}
         <div className="viewer-actions">
+          {comments.on && <CommentToggle c={comments} />}
           <button className={`head-btn ${copied ? "on" : ""}`} title={copied ? "Copied" : "Copy path"} aria-label="Copy path"
             onClick={async () => { await copyToClipboard(shown.full ?? tab.path); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
             <CopyIcon />
@@ -181,14 +206,19 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
           </div>
         ) : shown.text == null ? (
           <div className="hint center">Loading…</div>
-        ) : isMarkdown(tab.path) ? (
-          <Doc text={shown.text} machine={tab.machine} folder={folder} path={shown.full ?? tab.path} onOpen={onOpen} goTo={goTo} />
-        ) : shown.text.length > HIGHLIGHT_MAX ? (
+        ) : !drawn ? (
           <div className="doc"><pre className="doc-plain">{shown.text}</pre></div>
         ) : (
-          <Doc text={asCodeBlock(shown.text, langOf(tab.path))} machine={tab.machine} folder={folder} path={shown.full ?? tab.path} onOpen={onOpen} goTo={goTo} code />
+          <div ref={page} className={`viewer-page ${margin ? "with-margin" : ""}`} onClick={comments.clickDoc}>
+            {isMarkdown(tab.path)
+              ? <Doc text={shown.text} machine={tab.machine} folder={folder} path={shown.full ?? tab.path} onOpen={openHere} goTo={goTo} />
+              : <Doc text={asCodeBlock(shown.text, langOf(tab.path))} machine={tab.machine} folder={folder} path={shown.full ?? tab.path} onOpen={openHere} goTo={goTo} code />}
+            {margin && <CommentMargin c={comments} />}
+          </div>
         )}
       </div>
+      {list && <CommentList c={comments} />}
+      <CommentButton c={comments} />
     </aside>
   );
 }

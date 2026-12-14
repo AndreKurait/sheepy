@@ -2,6 +2,7 @@
 
 mod agentd;
 mod asks;
+mod comments;
 mod files;
 mod hc;
 mod logs;
@@ -746,6 +747,26 @@ async fn read_file(
     binary: Option<bool>,
 ) -> Result<files::FileRead, String> {
     files::read(machine.as_deref(), &path, known, binary.unwrap_or(false)).await
+}
+
+/// Adds the person's comments on a document to its comments file on
+/// `machine` (None: this computer), ~/.sheepy/comments/`name`: `records`
+/// as JSON lines, appended. Only a hashed name in that folder is written
+/// (src-tauri/src/comments.rs). The file's full path there.
+#[tauri::command]
+async fn comments_append(
+    machine: Option<String>,
+    name: String,
+    records: Vec<Value>,
+) -> Result<String, String> {
+    comments::append(machine.as_deref(), &name, &records).await
+}
+
+/// The person's full name, as macOS has it for their account; None when
+/// there isn't one (the window then says "User").
+#[tauri::command]
+async fn user_name() -> Option<String> {
+    comments::user_name().await
 }
 
 /// Saves an agent's settings file, after checking it parses, keeping a backup.
@@ -1821,6 +1842,8 @@ pub fn run() {
             agent_settings_read,
             agent_settings_write,
             read_file,
+            comments_append,
+            user_name,
             models,
             list_dirs,
             save_snapshot,

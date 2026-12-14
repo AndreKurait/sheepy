@@ -331,6 +331,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   const [pending, setPending] = useState<{ id: string; text: string; at: number; working: boolean }[]>([]);
   const busy = status === "working" || status === "blocked";
   useEffect(() => { setPending((p) => { const keep = stillPending(p, transcript?.entries ?? [], Date.now(), busy); return keep.length === p.length ? p : keep; }); }, [version, busy]);
+  // Comments published in the viewer are messages to this session too: shown
+  // as queued here, like the message box's (App's tellSession sends them).
+  useEffect(() => {
+    const sent = (e: Event) => {
+      const d = (e as CustomEvent).detail;
+      if (d?.address !== target.address || typeof d.text !== "string") return;
+      setPending((p) => [...p, { id: `${Date.now()}`, text: d.text, at: Date.now(), working: busy }]);
+    };
+    window.addEventListener("sheepy:sent", sent);
+    return () => window.removeEventListener("sheepy:sent", sent);
+  }, [target.address, busy]);
   // Idle again: what's still shown goes once it's 15 s old.
   useEffect(() => {
     if (busy || !pending.length) return;
@@ -505,7 +516,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   const cwdHere = terminal?.foreground?.cwd ?? (terminal as any)?.cwd ?? "";
   // Where the files its agent names are: paths in its messages open beside it.
   const placeFolder = (ext ? ext.cwd : cwdHere) || "";
-  const place = useMemo(() => ({ machine, folder: placeFolder }), [machine, placeFolder]);
+  // Its address too, so comments on a file opened from here are sent here
+  // (not for a session running elsewhere: Sheepy can't message it).
+  const placeAddress = ext ? null : target.address;
+  const place = useMemo(() => ({ machine, folder: placeFolder, address: placeAddress }), [machine, placeFolder, placeAddress]);
   const moveToTerminal = async () => {
     const session = helper?.session ?? helped.session;
     if (!helper || !session) return;

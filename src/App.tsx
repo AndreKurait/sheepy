@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { core, type Facts } from "./lib/core";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { core, machineOf, type Facts } from "./lib/core";
 import { hosts, mergeFacts, withMoves, pendingMoves, agentOf } from "./lib/sessions.js";
 import { withHelperStates, helperMachines, helperOf, outdatedHelpers } from "./lib/helper.js";
 import { openSessions, observe, missing, settle, holderStale, toReopen, markClosing, closeFailed, fromMemory, applied, recordAt } from "./lib/revive.js";
@@ -161,6 +161,25 @@ export default function App() {
   // Each session's model and effort, from its log (and changes made here).
   const models = useModels(facts?.terminals ?? []);
   const terminal = target ? terms.find((t: any) => t.address === target.address) ?? null : null;
+  // A message to a session from outside its chat (comments published in the
+  // viewer), sent the way its message box sends: through Sheepy's helper for
+  // a session it runs, else typed into its terminal, where a busy agent
+  // queues it. Its chat shows it as queued.
+  const termsNow = useRef(terms);
+  termsNow.current = terms;
+  const tellSession = useCallback(async (address: string, text: string) => {
+    const t: any = termsNow.current.find((x: any) => x.address === address);
+    if (!t || t.state !== "live" || !agentOf(t)) throw new Error("the session this file was opened from isn't running");
+    const h = helperOf(t);
+    if (h) await core.agentCommand(machineOf(address), h.key, { c: "send", text });
+    else await core.send(address, text);
+    window.dispatchEvent(new CustomEvent("sheepy:sent", { detail: { address, text } }));
+  }, []);
+  const agentNameOf = useCallback((address: string | null) => {
+    const t: any = address ? termsNow.current.find((x: any) => x.address === address) : null;
+    const a = t ? agentOf(t) ?? t.agent : null;
+    return a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Agent";
+  }, []);
 
   // Setting up: the setup screen on its own when your computer lacks herdr-core or
   // any agent (or from ⌘K); encontra installed quietly where it's missing.
@@ -447,7 +466,8 @@ export default function App() {
       {viewer.tabs.length > 0 && (
         <ErrorBoundary label="viewer">
           <Viewer tabs={viewer.tabs} active={viewer.active} onSelect={viewer.select} onClose={viewer.close} onCloseAll={viewer.closeAll}
-            onOpen={viewer.open} width={view.viewerWidth} onResize={(px) => setView({ viewerWidth: px })} />
+            onOpen={viewer.open} width={view.viewerWidth} onResize={(px) => setView({ viewerWidth: px })}
+            onTell={tellSession} agentNameOf={agentNameOf} />
         </ErrorBoundary>
       )}
     </div>
