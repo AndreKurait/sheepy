@@ -1012,8 +1012,11 @@ async fn new_session(
     create: Option<bool>,
     agent: Option<String>,
     structured: Option<bool>,
+    title: Option<String>,
 ) -> Result<String, String> {
     let agent = Agent::parse(agent.as_deref())?;
+    // Its name, when the window gave one (a random one): the agent keeps it.
+    let name = title.as_deref().and_then(session_name);
     // Sessions start in Sheepy's chat unless asked otherwise, and fall back
     // to a terminal when the chat can't start there.
     let structured = structured.unwrap_or(true);
@@ -1114,10 +1117,16 @@ async fn new_session(
             format!("sheepy.group={}", g.chars().take(60).collect::<String>()),
         ]);
     }
+    if let Some(n) = &name {
+        args.extend(["--label".into(), format!("sheepy.title={n}")]);
+    }
     let mut terminal_args = args.clone();
     terminal_args.push("--".into());
     terminal_args.extend(program.clone());
     terminal_args.extend(flags);
+    if let (Some(n), Agent::Claude) = (&name, agent) {
+        terminal_args.extend(["--name".into(), n.clone()]);
+    }
     let mut in_chat = false;
     let mut address = None;
     if structured {
@@ -1134,6 +1143,7 @@ async fn new_session(
             None,
             model.as_deref(),
             effort.as_deref(),
+            name.as_deref(),
         ));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         match hc::run(&refs)
@@ -1172,6 +1182,21 @@ async fn new_session(
         tauri::async_runtime::spawn(trust_folder(address.clone()));
     }
     Ok(address)
+}
+
+/// A session's name as given: one line, its spaces single, at most 60
+/// characters, and not one a program could take for an option.
+fn session_name(title: &str) -> Option<String> {
+    let name: String = title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(60)
+        .collect();
+    let name = name.trim().to_string();
+    (!name.is_empty() && !name.starts_with('-')).then_some(name)
 }
 
 /// The id of the herdr-core holder on `machine` (None: this computer): the
@@ -1259,6 +1284,8 @@ async fn start_helper(
         &program[0],
         Some(session),
         None,
+        None,
+        // A resumed conversation keeps the name in its log.
         None,
     ));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1677,6 +1704,12 @@ fn watch_snapshot_requests(app: AppHandle) {
                 let _ = std::fs::remove_file(open);
                 let _ = app.emit("dev-open", address.trim().to_string());
             }
+            // /tmp/sheepy-key.request holding a shortcut ("ctrl+cmd+s") presses it.
+            let key = std::path::Path::new("/tmp/sheepy-key.request");
+            if let Ok(keys) = std::fs::read_to_string(key) {
+                let _ = std::fs::remove_file(key);
+                let _ = app.emit("dev-key", keys.trim().to_string());
+            }
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     });
@@ -1793,6 +1826,21 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_name_is_one_short_line_never_an_option() {
+        assert_eq!(
+            session_name("  Brie   Otter \n").as_deref(),
+            Some("Brie Otter")
+        );
+        assert_eq!(
+            session_name("Gouda\u{7}Heron").as_deref(),
+            Some("GoudaHeron")
+        );
+        assert_eq!(session_name(&"x".repeat(100)).map(|n| n.len()), Some(60));
+        assert_eq!(session_name("--dangerously"), None);
+        assert_eq!(session_name("   "), None);
+    }
+
     #[test]
     fn the_holder_is_read_from_herdr_cores_status() {
         let status = r#"{"core":{"id":"c"},"holder":{"current":true,"instance":"9c3cf58a","pid":4689,"terminals":4},"pid":4609}"#;
