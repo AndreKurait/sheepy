@@ -8,9 +8,10 @@ import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
 /**
  * A file to show in the viewer beside the conversation (null machine: this
  * computer). `from`: the terminal address of the session it was opened
- * from, which comments on it are sent to.
+ * from, which comments on it are sent to. `written`: a relative path as the
+ * agent wrote it, read from its session's folder.
  */
-export type FileToOpen = { machine: string | null; path: string; anchor?: string | null; from?: string | null };
+export type FileToOpen = { machine: string | null; path: string; anchor?: string | null; from?: string | null; written?: string | null };
 /** Opens a file in the viewer (App provides it). */
 export const OpenFile = createContext<((f: FileToOpen) => void) | null>(null);
 /**
@@ -86,7 +87,7 @@ export const Markdown = memo(function Markdown({ text, typed = false }: { text: 
     // relative one with no folder to start from goes as it is, and the
     // viewer says why it can't be read).
     const from = files?.address ?? null;
-    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from });
+    if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from, written: /^[/~]/.test(path) ? null : path });
     const to = linkTarget(href, files?.folder ?? null);
     if (to.kind === "web") openUrl(to.url);
     else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor, from });
