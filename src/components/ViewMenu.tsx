@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { FONTS, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
+import { FONTS, SIZES, WIDTHS, ZOOMS, THEMES, GROUPINGS, parseView, stepZoom, isSidebarKey, DEFAULT_VIEW } from "../lib/view.js";
 import { NAMINGS } from "../lib/names.js";
 
 export type View = typeof DEFAULT_VIEW;
@@ -29,7 +29,7 @@ export function useView() {
   return [view, setView] as const;
 }
 
-// "Aa": font, column width and zoom.
+// "Aa": font, text size, column width and zoom.
 export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<View>) => void }) {
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
@@ -52,6 +52,12 @@ export function ViewMenu({ view, setView }: { view: View; setView: (c: Partial<V
               {FONTS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
             </select>
           </span>
+          <div className="pop-heading">Text size</div>
+          <div className="pop-row">
+            <select aria-label="Text size" value={view.size} onChange={(e) => setView({ size: Number(e.target.value) })}>
+              {SIZES.map((s) => <option key={s} value={s}>{s === 14 ? "14 px (default)" : `${s} px`}</option>)}
+            </select>
+          </div>
           <div className="pop-heading">Width</div>
           <div className="seg">
             {WIDTHS.map((w) => (
