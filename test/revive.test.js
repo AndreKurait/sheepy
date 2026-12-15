@@ -23,6 +23,16 @@ test("open sessions by their conversation: a helper's, a log's, or discovery's",
   assert.equal(got["s-found"].title, null);
 });
 
+test("a fork isn't the session it came from until it has its own id", () => {
+  const orig = "0412402d-2239-43de-b2a4-2e360538da88";
+  const log = { t8: `/h/.claude/projects/-srv/${orig}.jsonl` };
+  const unused = live("t8", { helper: { session: null, fork: orig } });
+  assert.deepEqual(openSessions([unused], log), {}, "before its first message: not the original, not anything");
+  assert.deepEqual(openSessions([live("t8", { helper: { session: orig, fork: orig } })], log), {});
+  const own = openSessions([live("t8", { helper: { session: "s-new", fork: orig } })], log);
+  assert.deepEqual(Object.keys(own), ["s-new"], "once it has its own id, that one");
+});
+
 const NOW = 10_000_000;
 const rec = (session, extra = {}) => ({
   session, machine: "devdesk", agent: "claude", address: `devdesk/${session}`, cwd: "/srv/shop", title: "Fix checkout",

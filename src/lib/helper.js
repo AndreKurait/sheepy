@@ -43,7 +43,8 @@ export function withHelperStates(terminals, states) {
       turn: Number.isFinite(s?.turns) ? s.turns : t.turn,
       status_ms: s?.updated || t.status_ms,
       status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
-      helper: { ...h, session: s?.session ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null },
+      // `fork`: the session it was forked from, while it has no id of its own.
+      helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null },
     };
   });
 }

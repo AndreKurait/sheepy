@@ -708,6 +708,44 @@ async fn restart_session(
     Ok(new)
 }
 
+/// Forks a session: a new one in Sheepy's chat with its conversation so far
+/// (Claude Code's --fork-session, Codex's thread/fork), in the same folder,
+/// machine and group, named `title`. The original goes on as it was.
+/// `log`: the session's log, whose name is its id. The new address.
+#[tauri::command]
+async fn fork_session(address: String, log: String, title: String) -> Result<String, String> {
+    let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    let got = hc::run(&["get", &address, "--json"]).await?;
+    let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
+    let machine = hc::machine_of(&address).map(String::from);
+    // Its folder: Claude Code finds a conversation only from there.
+    let folder = t
+        .pointer("/foreground/cwd")
+        .or(t.get("cwd"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let group = t.pointer("/labels/sheepy.group").and_then(Value::as_str);
+    let name = session_name(&title);
+    let (new, key) = start_helper(
+        machine.as_deref(),
+        &folder,
+        group,
+        agent,
+        &session,
+        name.as_deref(),
+        true,
+    )
+    .await?;
+    if let Err(e) = agentd::wait_ready(machine.as_deref(), &key, 20).await {
+        let _ = hc::run(&["kill", &new]).await;
+        let _ = hc::run(&["rm", &new]).await;
+        return Err(format!("the fork didn't start: {e}"));
+    }
+    log::info!("forked {address} (session {session}) as {new}");
+    Ok(new)
+}
+
 /// Ends process $1, if it's still program $2, and everything it started:
 /// an agent is often a launcher with the real program (and its MCP servers)
 /// below it, and ending only the launcher would leave the program running
@@ -953,7 +991,17 @@ async fn resume(
     let kind = Agent::parse(agent.as_deref())?;
     // In Sheepy's chat first, in a terminal when that can't start.
     if valid_session_id(&session) {
-        match start_helper(machine.as_deref(), &project, None, kind, &session, None).await {
+        match start_helper(
+            machine.as_deref(),
+            &project,
+            None,
+            kind,
+            &session,
+            None,
+            false,
+        )
+        .await
+        {
             Ok((address, key)) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
                 Ok(()) => return Ok(address),
                 Err(e) => {
@@ -1286,6 +1334,7 @@ async fn start_helper(
     agent: Agent,
     session: &str,
     title: Option<&str>,
+    fork: bool,
 ) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
@@ -1322,9 +1371,12 @@ async fn start_helper(
         Some(session),
         None,
         None,
-        // A resumed conversation keeps the name in its log.
-        None,
+        // A resumed conversation keeps the name in its log; a fork has its own.
+        if fork { title } else { None },
     ));
+    if fork {
+        args.extend(["--fork".into(), "1".into()]);
+    }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
     Ok((started(&out, machine, None)?, key))
@@ -1376,6 +1428,7 @@ async fn agent_restart(
         kind,
         &session,
         title.as_deref(),
+        false,
     )
     .await?;
     log::info!("restarted {address}'s helper on this Sheepy's: {new}");
@@ -1452,6 +1505,7 @@ async fn agent_from_terminal(
         kind,
         &session,
         title.as_deref(),
+        false,
     )
     .await?;
     log::info!(
@@ -1860,7 +1914,8 @@ pub fn run() {
             restart,
             newer_installed,
             refresh_now,
-            restart_session
+            restart_session,
+            fork_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running Sheepy");

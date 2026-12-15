@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -20,13 +20,13 @@ for line in sys.stdin:
         print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"commands": []}}}), flush=True)
 `;
 
-async function run(extra) {
+async function run(extra, env = undefined) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const folder = join(dir, "agent");
-  const p = spawn("python3", [HELPER, folder, "claude", dir, program, ...extra], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, folder, "claude", dir, program, ...extra], { stdio: "ignore", env: env ? { ...process.env, ...env } : process.env });
   const deadline = Date.now() + 5000;
   while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await new Promise((r) => setTimeout(r, 300));
@@ -53,4 +53,47 @@ test("no name: none given", async () => {
   const { args, state } = await run([]);
   assert.ok(!args.includes("--name"));
   assert.equal(state.title, null);
+});
+
+test("a fork: the conversation resumed as a new session, with Sheepy's name, and no session of its own yet", async () => {
+  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const { args, state } = await run(["--resume", id, "--fork", "1", "--name", "Brie Otter (fork)"]);
+  assert.deepEqual(args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 3), ["--resume", id, "--fork-session"]);
+  assert.ok(!args.includes("--name"), "the name is Sheepy's, not given to Claude Code");
+  assert.equal(state.title, "Brie Otter (fork)");
+  assert.equal(state.fork, id);
+  assert.equal(state.session, null, "not the one it came from: Claude Code gives it an id with the first message");
+});
+
+test("a plain resume isn't a fork", async () => {
+  const { args, state } = await run(["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
+  assert.ok(!args.includes("--fork-session"));
+  assert.equal(state.fork, null);
+  assert.equal(state.session, "0412402d-2239-43de-b2a4-2e360538da88");
+});
+
+test("a fork shows the conversation as it was when forked, not the original going on", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const project = join(home, ".claude", "projects", "-srv-api");
+  mkdirSync(join(project, id, "subagents"), { recursive: true });
+  const original = join(project, `${id}.jsonl`);
+  writeFileSync(original, '{"type":"user","n":1}\n{"type":"assistant","n":2}\n{"type":"assi');
+  const { state } = await run(["--resume", id, "--fork", "1"], { HOME: home });
+  assert.notEqual(state.log, original, "a copy, not the original's log");
+  assert.ok(state.log.endsWith(`${id}.jsonl`), "named as the conversation it holds");
+  assert.equal(readFileSync(state.log, "utf8"), '{"type":"user","n":1}\n{"type":"assistant","n":2}\n', "whole lines only");
+  appendFileSync(original, 'stant","n":3}\n{"type":"user","n":4}\n');
+  assert.equal(readFileSync(state.log, "utf8").split("\n").length, 3, "the original going on doesn't reach it");
+  assert.equal(readlinkSync(state.log.replace(/\.jsonl$/, "")), join(project, id), "its sub-agents beside it");
+});
+
+test("a plain resume shows the conversation's own log", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const project = join(home, ".claude", "projects", "-srv-api");
+  mkdirSync(project, { recursive: true });
+  writeFileSync(join(project, `${id}.jsonl`), '{"type":"user"}\n');
+  const { state } = await run(["--resume", id], { HOME: home });
+  assert.equal(state.log, join(project, `${id}.jsonl`));
 });

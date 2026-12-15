@@ -111,6 +111,8 @@ export const core = {
   herdrHolder: (machine: string | null) => invoke<string | null>("herdr_holder", { machine }),
   restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
     invoke<string>("restart_session", { address, log, model, effort }),
+  // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
+  forkSession: (address: string, log: string, title: string) => invoke<string>("fork_session", { address, log, title }),
   logDir: () => invoke<string>("log_dir"),
   // A development build runs under its dev server, which quitting stops: a
   // new copy would have nothing to load. It reloads its window instead.

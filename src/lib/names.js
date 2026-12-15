@@ -49,3 +49,15 @@ export const NAMINGS = [
   { id: "random", label: "A random name" },
   { id: "auto", label: "From the conversation" },
 ];
+
+/**
+ * A fork's name: its session's, marked as a fork, short enough to keep the
+ * mark (names are cut at 60 characters). A fork of a fork is marked once more.
+ */
+export function forkName(title) {
+  const base = String(title ?? "").split(/\s+/).filter(Boolean).join(" ") || "Session";
+  const mark = " (fork)";
+  const room = 60 - mark.length;
+  const cut = base.length > room ? `${base.slice(0, room - 1).trimEnd()}…` : base;
+  return cut + mark;
+}

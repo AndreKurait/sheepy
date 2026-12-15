@@ -23,6 +23,7 @@ import { queuedView, stillPending } from "../lib/queue.js";
 import { readEvents, NO_EVENTS } from "../lib/helper.js";
 import { toolNames } from "../lib/tools.js";
 import { plainError } from "../lib/errors.js";
+import { forkName } from "../lib/names.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
@@ -369,6 +370,23 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       onOpenSubagent({ kind: "session", address, title, resumed: true });
     } catch (e) { setRenameError(plainError(e)); } finally { setRestarting(false); }
   };
+  // Forking: a new session with this conversation so far; this one goes on as it was.
+  const [forking, setForking] = useState(false);
+  const canFork = !isSub && !ext && Boolean(file) && Boolean(terminal) && (agent === "claude" || agent === "codex");
+  const doFork = async () => {
+    if (!canFork || !file || forking) {
+      if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : "Only a running session in Sheepy can be forked.");
+      return;
+    }
+    setForking(true);
+    setRenameError(null);
+    try {
+      const name = forkName(title);
+      const address = await core.forkSession(target.address, file, name);
+      core.refreshNow().catch(() => {});
+      onOpenSubagent({ kind: "session", address, title: name });
+    } catch (e) { setRenameError(plainError(e)); } finally { setForking(false); }
+  };
   const askRestart = () => {
     if (isSub || !file) return;
     if (status === "working" || status === "blocked") {
@@ -438,7 +456,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   });
   useEffect(() => {
     window.addEventListener("sheepy:restart-session", askRestart);
-    return () => window.removeEventListener("sheepy:restart-session", askRestart);
+    window.addEventListener("sheepy:fork-session", doFork);
+    return () => { window.removeEventListener("sheepy:restart-session", askRestart); window.removeEventListener("sheepy:fork-session", doFork); };
   });
   const conv = useRef<HTMLDivElement>(null);
   // Just the searched-for words highlighted (where the window can; else the
@@ -606,6 +625,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           </div>
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
+        {canFork && (
+          <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is" aria-label="Fork this session" disabled={forking} onClick={doFork}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="6" cy="5" r="2" /><circle cx="18" cy="5" r="2" /><circle cx="12" cy="19" r="2" /><path d="M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7M12 12v5" /></svg>
+          </button>
+        )}
+        {forking && <span className="chat-sub" role="status">Forking…</span>}
         {!isSub && !ext && file && !helper && (
           <button className="head-btn" title={`Restart this session (${agent === "codex" ? "Codex" : "Claude Code"} again, same conversation)`} disabled={restarting} onClick={askRestart}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>

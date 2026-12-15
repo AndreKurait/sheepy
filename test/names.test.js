@@ -35,3 +35,15 @@ test("plenty of names, each list without repeats", () => {
   assert.ok(CHEESES.length * ANIMALS.length >= 3000);
   for (const w of [...CHEESES, ...ANIMALS]) assert.match(w, /^[A-Z][a-z]+$/, `${w}: one plain word`);
 });
+
+import { forkName } from "../src/lib/names.js";
+test("a fork's name: the session's, marked, never cut past its mark", () => {
+  assert.equal(forkName("Manchego Axolotl"), "Manchego Axolotl (fork)");
+  assert.equal(forkName("  Fix   checkout "), "Fix checkout (fork)");
+  assert.equal(forkName(""), "Session (fork)");
+  assert.equal(forkName(null), "Session (fork)");
+  const long = forkName("x".repeat(100));
+  assert.equal(long.length, 60);
+  assert.ok(long.endsWith("… (fork)"));
+  assert.equal(forkName("A (fork)"), "A (fork) (fork)");
+});
