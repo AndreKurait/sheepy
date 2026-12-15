@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseView, viewStyle, stepZoom, DEFAULT_VIEW } from "../src/lib/view.js";
 
 test("a stored view comes back, unknown values as defaults", () => {
-  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 });
+  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, size: 14, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 });
   assert.equal(parseView('{"naming":"auto"}').naming, "auto");
   assert.equal(parseView('{"naming":"cheesy"}').naming, "random");
   assert.equal(parseView('{"theme":"neon"}').theme, "system");
@@ -14,10 +14,20 @@ test("a stored view comes back, unknown values as defaults", () => {
 });
 
 test("a view's CSS variables", () => {
-  const s = viewStyle({ font: "mono", width: "small", zoom: 1.5 });
+  const s = viewStyle({ font: "mono", width: "small", zoom: 1.5, size: 16 });
   assert.match(s["--chat-font"], /monospace/);
   assert.equal(s["--col"], "640px");
   assert.equal(s["--zoom"], "1.5");
+  assert.equal(s["--chat-size"], "16px");
+  assert.equal(viewStyle({ font: "mono", width: "small", zoom: 1 })["--chat-size"], "14px", "views saved before there was a size");
+});
+
+test("the text size: kept when it's one of the sizes, 14 otherwise", () => {
+  assert.equal(DEFAULT_VIEW.size, 14);
+  assert.equal(parseView(JSON.stringify({ size: 18 })).size, 18);
+  assert.equal(parseView(JSON.stringify({ size: 17 })).size, 14);
+  assert.equal(parseView(JSON.stringify({ size: "big" })).size, 14);
+  assert.equal(parseView(JSON.stringify({ font: "serif" })).size, 14, "views saved before there was a size");
 });
 
 test("zoom steps stop at the ends", () => {

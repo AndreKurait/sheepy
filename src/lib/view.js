@@ -1,6 +1,6 @@
 import { PALETTES } from "./themes.js";
 import { NAMINGS } from "./names.js";
-// How the conversation is drawn: font, column width, zoom. Kept in
+// How the conversation is drawn: font, text size, column width, zoom. Kept in
 // localStorage; anything stored that isn't a known choice falls back to the
 // default. Tested in test/view.test.js.
 
@@ -20,6 +20,9 @@ export const WIDTHS = [
 
 export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
 
+/** The conversation's text size, in pixels; unlike zoom, only the text grows. */
+export const SIZES = [12, 13, 14, 15, 16, 18, 20];
+
 export const THEMES = [
   { id: "system", label: "System", family: "Sheepy" },
   { id: "light", label: "Light", family: "Sheepy" },
@@ -27,7 +30,7 @@ export const THEMES = [
   ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, size: 14, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 };
 
 /** How the sidebar lists sessions outside the person's own groups. */
 export const GROUPINGS = [
@@ -66,6 +69,7 @@ export function parseView(stored) {
     font: FONTS.some((f) => f.id === v.font) ? v.font : DEFAULT_VIEW.font,
     width: WIDTHS.some((w) => w.id === v.width) ? v.width : DEFAULT_VIEW.width,
     zoom: ZOOMS.includes(v.zoom) ? v.zoom : DEFAULT_VIEW.zoom,
+    size: SIZES.includes(v.size) ? v.size : DEFAULT_VIEW.size,
     theme: THEMES.some((t) => t.id === v.theme) ? v.theme : DEFAULT_VIEW.theme,
     sidebar: typeof v.sidebar === "boolean" ? v.sidebar : DEFAULT_VIEW.sidebar,
     sidebarWidth: v.sidebarWidth == null ? DEFAULT_VIEW.sidebarWidth : clampSidebar(v.sidebarWidth),
@@ -84,7 +88,8 @@ export function isSidebarKey(e) {
 export function viewStyle(v) {
   const font = FONTS.find((f) => f.id === v.font) ?? FONTS[0];
   const width = WIDTHS.find((w) => w.id === v.width) ?? WIDTHS[1];
-  return { "--chat-font": font.css, "--col": `${width.px}px`, "--zoom": String(v.zoom) };
+  const size = SIZES.includes(v.size) ? v.size : DEFAULT_VIEW.size;
+  return { "--chat-font": font.css, "--col": `${width.px}px`, "--zoom": String(v.zoom), "--chat-size": `${size}px` };
 }
 
 /** The next zoom step up (+1) or down (-1), staying within the steps. */
