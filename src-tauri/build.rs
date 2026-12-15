@@ -62,6 +62,8 @@ const COMMANDS: &[&str] = &[
     "agent_settings_read",
     "agent_settings_write",
     "read_file",
+    "comments_append",
+    "user_name",
 ];
 
 fn main() {

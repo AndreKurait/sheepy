@@ -60,6 +60,11 @@ export const core = {
     invoke<{ path: string; text: string; exists: boolean }>("agent_settings_read", { machine, agent }),
   readFile: (machine: string | null, path: string, known: { size: number; mtime: number } | null = null, binary = false) =>
     invoke<FileRead>("read_file", { machine, path, known, binary }),
+  // Comments on a file in the viewer (src-tauri/src/comments.rs): lines
+  // appended to ~/.sheepy/comments/<name> on the file's machine; its full path.
+  commentsAppend: (machine: string | null, name: string, records: Record<string, unknown>[]) =>
+    invoke<string>("comments_append", { machine, name, records }),
+  userName: () => invoke<string | null>("user_name"),
   agentSettingsWrite: (machine: string | null, agent: "claude" | "codex", text: string) =>
     invoke<string>("agent_settings_write", { machine, agent, text }),
   updateCheck: () => invoke<{ current: string; latest: string | null; newer: boolean; notes?: string | null }>("update_check"),

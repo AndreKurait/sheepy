@@ -70,6 +70,8 @@
     "allow-agent-settings-read",
     "allow-agent-settings-write",
     "allow-read-file",
+    "allow-comments-append",
+    "allow-user-name",
     "allow-end-outside"
   ]
 }

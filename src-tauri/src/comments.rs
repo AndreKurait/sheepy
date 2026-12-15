@@ -1,0 +1,296 @@
+//! Comments on a file in the viewer: each document's are one append-only
+//! JSONL file in ~/.sheepy/comments/ on the document's machine, outside
+//! any repository, shared with the agent (which appends its replies by
+//! hand). Sheepy appends the person's lines here, and only ever there: the
+//! file's name is checked to be a hash and nothing else (no folders, no
+//! "..", no other name), what's written is whole JSON objects, one per
+//! line, added to the end, and a symbolic link in the file's place is
+//! refused. On another machine the name and the lines are arguments to a
+//! fixed script, never written into it. The window reads the file back
+//! with read_file, as it reads the document.
+
+use crate::hc;
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+
+/// The folder, from the home folder.
+pub const DIR: &str = ".sheepy/comments";
+
+/// The most written at once: a few comments, never a file's worth (and
+/// well under what one argument to another machine's shell can be).
+pub const MAX: usize = 64_000;
+
+/// A comments file's name: 16 lowercase hex digits (the document's path
+/// hashed, lib/comments.js commentsName) and ".jsonl". Anything else is
+/// refused, which keeps every write inside the folder.
+pub fn valid_name(name: &str) -> bool {
+    let Some(hash) = name.strip_suffix(".jsonl") else {
+        return false;
+    };
+    hash.len() == 16
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The lines to append: each record as one line of JSON (a line break in
+/// a comment is written as \n inside its string, so a record is always one
+/// line). Records must be JSON objects; nothing, or too much, is refused.
+pub fn lines_of(records: &[Value]) -> Result<String, String> {
+    if records.is_empty() {
+        return Err("nothing to add".into());
+    }
+    let mut out = String::new();
+    for r in records {
+        let obj: &Map<String, Value> = r.as_object().ok_or("a comment has to be a JSON object")?;
+        let line = serde_json::to_string(obj).map_err(|e| e.to_string())?;
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if out.len() > MAX {
+        return Err(format!(
+            "too much to add at once ({} KB; the limit is {} KB)",
+            out.len() / 1000,
+            MAX / 1000
+        ));
+    }
+    Ok(out)
+}
+
+/// Appends `lines` to `name` in `home`/.sheepy/comments, making the folder
+/// if it's not there (readable only by its owner, as the file is); the
+/// file's full path.
+pub fn append_here(home: &Path, name: &str, lines: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if !valid_name(name) {
+        return Err(format!("{name} isn't a comments file's name"));
+    }
+    let dir = home.join(DIR);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|e| format!("Sheepy can't make {}: {e}", dir.display()))?;
+    let file = dir.join(name);
+    // A link in the file's place could point anywhere: not followed.
+    if let Ok(meta) = std::fs::symlink_metadata(&file)
+        && !meta.file_type().is_file()
+    {
+        return Err(format!("{} isn't a plain file", file.display()));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(&file)
+        .map_err(|e| format!("Sheepy can't write {}: {e}", file.display()))?;
+    f.write_all(lines.as_bytes())
+        .map_err(|e| format!("Sheepy can't write {}: {e}", file.display()))?;
+    Ok(file)
+}
+
+/// The same on another machine: $1 the file's name (already checked),
+/// $2 the lines. Prints the file's full path.
+pub const APPEND: &str = r#"umask 077
+d="$HOME/.sheepy/comments"
+mkdir -p "$d" || exit 3
+f="$d/$1"
+if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then echo "$f isn't a plain file" >&2; exit 4; fi
+printf '%s' "$2" >> "$f" || exit 5
+printf '%s\n' "$f""#;
+
+/// Appends `records` to the comments file `name` on `machine` (None: this
+/// computer); the file's full path there.
+pub async fn append(
+    machine: Option<&str>,
+    name: &str,
+    records: &[Value],
+) -> Result<String, String> {
+    if !valid_name(name) {
+        return Err(format!("{name} isn't a comments file's name"));
+    }
+    let lines = lines_of(records)?;
+    match machine {
+        None => {
+            let home = std::env::var("HOME").map_err(|_| "no home folder".to_string())?;
+            let home = PathBuf::from(home);
+            let name = name.to_string();
+            tokio::task::spawn_blocking(move || append_here(&home, &name, &lines))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|p| p.display().to_string())
+        }
+        Some(m) => {
+            let out = hc::sh(Some(m), APPEND, &[name, &lines], 30)
+                .await
+                .map_err(|e| format!("Couldn't reach {m}: {e}"))?;
+            if out.code != 0 {
+                let why = out.stderr.trim();
+                return Err(format!(
+                    "couldn't save the comment on {m}: {}",
+                    if why.is_empty() {
+                        "the shell failed"
+                    } else {
+                        why
+                    }
+                ));
+            }
+            Ok(out.stdout.trim().to_string())
+        }
+    }
+}
+
+/// The person's name, as macOS has it for their account (`id -F`: the
+/// full name), or None when there isn't one.
+pub async fn user_name() -> Option<String> {
+    let out = tokio::process::Command::new("id")
+        .arg("-F")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!name.is_empty() && name.chars().count() <= 80).then_some(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn folder(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sheepy-comments-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_a_hashed_name_is_a_comments_file() {
+        assert!(valid_name("0123456789abcdef.jsonl"));
+        for bad in [
+            "",
+            ".jsonl",
+            "0123456789abcdef",
+            "0123456789abcdef.json",
+            "0123456789ABCDEF.jsonl",
+            "0123456789abcde.jsonl",
+            "0123456789abcdef0.jsonl",
+            "../../.ssh/authorized_keys",
+            "../0123456789abcdef.jsonl",
+            "0123456789abcdef.jsonl/..",
+            "/etc/0123456789abcdef.jsonl",
+            "0123456789abcdeg.jsonl",
+            "0123456789abcdef.jsonl\n",
+            "01234567 9abcdef.jsonl",
+            "0123456789abcdef.jsonl.jsonl",
+        ] {
+            assert!(!valid_name(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn records_are_whole_objects_one_per_line() {
+        let lines = lines_of(&[
+            json!({"t": "thread", "id": "c1", "quote": "two\nlines"}),
+            json!({"t": "comment", "thread": "c1", "text": "a \"quoted\" word\n\nand more"}),
+        ])
+        .unwrap();
+        let split: Vec<&str> = lines.split_terminator('\n').collect();
+        assert_eq!(split.len(), 2, "{lines}");
+        assert!(lines.ends_with('\n'));
+        let back: Value = serde_json::from_str(split[1]).unwrap();
+        assert_eq!(back["text"], "a \"quoted\" word\n\nand more");
+        assert!(lines_of(&[]).is_err());
+        assert!(lines_of(&[json!("just text")]).is_err());
+        assert!(lines_of(&[json!([1, 2])]).is_err());
+        assert!(lines_of(&[json!({"text": "x".repeat(MAX)})]).is_err());
+    }
+
+    #[test]
+    fn lines_are_appended_inside_the_folder_only() {
+        let home = folder("here");
+        let name = "00000000000000aa.jsonl";
+        let path = append_here(&home, name, "{\"a\":1}\n").unwrap();
+        assert_eq!(path, home.join(".sheepy/comments").join(name));
+        append_here(&home, name, "{\"a\":2}\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"a\":1}\n{\"a\":2}\n",
+            "appended, never replaced"
+        );
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "only its owner reads it: {mode:o}");
+        assert!(append_here(&home, "../escape.jsonl", "{}\n").is_err());
+        assert!(!home.join(".sheepy/escape.jsonl").exists());
+
+        // A link in a comments file's place isn't followed.
+        let target = home.join("elsewhere.txt");
+        std::fs::write(&target, "keep\n").unwrap();
+        let link = "00000000000000bb.jsonl";
+        std::os::unix::fs::symlink(&target, home.join(".sheepy/comments").join(link)).unwrap();
+        assert!(
+            append_here(&home, link, "{}\n")
+                .unwrap_err()
+                .contains("isn't a plain file")
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_bad_name_or_record_is_refused_before_anything_runs() {
+        let one = [json!({"text": "hi"})];
+        for m in [None, Some("devdesk")] {
+            assert!(append(m, "../x.jsonl", &one).await.is_err());
+            assert!(append(m, "0123456789abcdef.jsonl", &[]).await.is_err());
+        }
+    }
+
+    /// APPEND, run by this computer's shell with a stand-in home: what
+    /// another machine would do.
+    fn run_script(home: &Path, name: &str, lines: &str) -> std::process::Output {
+        std::process::Command::new("sh")
+            .args(["-c", APPEND, "sh", name, lines])
+            .env("HOME", home)
+            .output()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_script_for_another_machine_appends_the_same() {
+        let home = folder("script");
+        let name = "00000000000000cc.jsonl";
+        // Quotes, $(…) and backticks in a comment are only its words.
+        let odd = "{\"text\":\"it's $(touch pwned) `id` \\\"x\\\"\"}\n";
+        let out = run_script(&home, name, odd);
+        assert!(out.status.success(), "{out:?}");
+        let path = home.join(".sheepy/comments").join(name);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            path.to_str().unwrap()
+        );
+        run_script(&home, name, "{\"a\":2}\n");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{odd}{{\"a\":2}}\n")
+        );
+        assert!(!home.join("pwned").exists());
+        assert!(!std::path::Path::new("pwned").exists());
+
+        let target = home.join("elsewhere.txt");
+        std::fs::write(&target, "keep\n").unwrap();
+        let link = "00000000000000dd.jsonl";
+        std::os::unix::fs::symlink(&target, home.join(".sheepy/comments").join(link)).unwrap();
+        let out = run_script(&home, link, "{}\n");
+        assert_eq!(out.status.code(), Some(4));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

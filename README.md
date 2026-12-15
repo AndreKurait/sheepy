@@ -54,6 +54,13 @@ for it. Downloading the zip from the releases page by hand, run
   card, or type your own answer. Stop with Esc. ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the
   model and effort, and for Claude Code changes them (`/model`, `/effort`).
+- **Files** an agent names are links: they open beside the conversation,
+  Markdown drawn as GitHub draws it, redrawn as the file changes.
+- **Comments on a file**: select text in it and *Comment*. Drafts are kept
+  until you publish them (one, or *Publish all*); the session the file was
+  opened from is told, and its agent answers in the thread. Threads sit in
+  a margin beside their text (in a list when the viewer is narrow), can be
+  resolved and reopened, and say so when their text was deleted.
 - **Sub-agents** fold under their session to the running ones; unfold for
   the newest, or all.
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
@@ -96,6 +103,12 @@ dictation, accessibility.
 - **Setup** (`src-tauri/src/setup.rs`) installs herdr-core with its official
   installer and encontra from its release, checksum-checked, into
   `~/.local/bin`, on your computer and on each machine as Sheepy first reaches it.
+- **Comments** on a file are one append-only JSONL file per document on
+  its machine, `~/.sheepy/comments/<hash of its path>.jsonl`, outside any
+  repository. Sheepy appends your lines (`src-tauri/src/comments.rs`, which
+  writes nowhere else); the agent appends its replies by hand, so lines are
+  read forgivingly (`src/lib/comments.js`). Threads find their text again by
+  their quote and the text around it (`src/lib/anchor.js`).
 - **The window can call only Sheepy's own commands**, each by name:
   `generate_handler!` in `src-tauri/src/lib.rs`, `COMMANDS` in
   `src-tauri/build.rs` and `allow-<name>` in

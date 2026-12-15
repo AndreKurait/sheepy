@@ -43,7 +43,8 @@ async function conversation(messages: [string, string][], address = "t1") {
   await waitFor(() => expect(document.querySelectorAll(".conversation .msg-row").length).toBe(messages.length));
 }
 const viewer = () => within(document.querySelector("aside.viewer") as HTMLElement);
-const reads = () => callsOf("read_file").filter((a: any) => !a.binary);
+// The documents' reads (not their comments files', which are read alongside).
+const reads = () => callsOf("read_file").filter((a: any) => !a.binary && !a.path.startsWith("~/.sheepy/comments/"));
 
 describe("paths in an agent's message", () => {
   it("open the file beside the conversation, drawn as GitHub draws Markdown", async () => {
