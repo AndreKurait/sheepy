@@ -19,6 +19,7 @@ import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
+import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -38,6 +39,43 @@ export default function App() {
 
   useEffect(() => { localStorage.setItem("target", JSON.stringify(target)); }, [target]);
 
+  // Back and forward between the conversations looked at (lib/history.js):
+  // going to one with `go` is a step; ⌘[ ⌘], the mouse's side buttons and
+  // the header's ‹ › walk them. Kept in refs too, so a key press reads the latest.
+  const [history, setHistoryState] = useState(EMPTY_HISTORY);
+  const historyNow = useRef(EMPTY_HISTORY);
+  const targetNow = useRef(target);
+  targetNow.current = target;
+  const setHistory = (h: typeof EMPTY_HISTORY) => { historyNow.current = h; setHistoryState(h); };
+  const go = (next: Target) => {
+    setHistory(navigate(historyNow.current, targetNow.current, next, { replace: Boolean((next as any).resumed) }));
+    targetNow.current = next;
+    setTarget(next);
+  };
+  const step = (dir: number) => {
+    const r = dir < 0 ? goBack(historyNow.current, targetNow.current) : goForward(historyNow.current, targetNow.current);
+    if (!r) return;
+    setHistory(r.history);
+    targetNow.current = r.target;
+    setTarget(r.target);
+  };
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => { const dir = historyKey(e); if (dir) { e.preventDefault(); step(dir); } };
+    // Buttons 3 and 4: a mouse's back and forward.
+    const mouse = (e: MouseEvent) => { if (e.button === 3 || e.button === 4) { e.preventDefault(); step(e.button === 3 ? -1 : 1); } };
+    const back = () => step(-1);
+    const forward = () => step(1);
+    window.addEventListener("keydown", key);
+    window.addEventListener("mouseup", mouse);
+    window.addEventListener("sheepy:back", back);
+    window.addEventListener("sheepy:forward", forward);
+    return () => {
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("mouseup", mouse);
+      window.removeEventListener("sheepy:back", back);
+      window.removeEventListener("sheepy:forward", forward);
+    };
+  }, []);
 
   const [view, setView] = useView();
   // Files an agent pointed to, open beside the conversation.
@@ -78,7 +116,7 @@ export default function App() {
   // Development only: open a session on request (see watch_snapshot_requests).
   useEffect(() => {
     if (!import.meta.env.DEV) return;
-    const off = import("@tauri-apps/api/event").then((ev) => ev.listen<string>("dev-open", (e) => setTarget({ kind: "session", address: e.payload, title: e.payload })));
+    const off = import("@tauri-apps/api/event").then((ev) => ev.listen<string>("dev-open", (e) => go({ kind: "session", address: e.payload, title: e.payload })));
     return () => { off.then((u) => u()); };
   }, []);
 
@@ -166,7 +204,11 @@ export default function App() {
       if (updating.current.has(h.key)) continue;
       updating.current.add(h.key);
       core.agentRestart(t.address, h.key, h.agent, h.session, t.foreground?.cwd ?? (t as any).cwd ?? "", t.title || null, (t as any).labels?.["sheepy.group"] || null)
-        .then((address) => { setTarget((x) => (x && x.address === t.address ? { ...x, address } : x)); core.refreshNow().catch(() => {}); })
+        .then((address) => {
+          setTarget((x) => (x && x.address === t.address ? { ...x, address } : x));
+          setHistory(moved(historyNow.current, t.address, address));
+          core.refreshNow().catch(() => {});
+        })
         .catch((e) => console.warn("couldn't update", t.address, e));
     }
   }, [terms]);
@@ -426,15 +468,15 @@ export default function App() {
         </div>
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
-      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={setTarget} />
+      <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
-        onOpen={setTarget} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
+        onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />
       <ErrorBoundary label="sidebar">
       <Sidebar
         hosts={list}
         target={target}
         logs={logs}
-        onSelect={setTarget}
+        onSelect={go}
         onRegroup={regroup}
         unread={(t) => isUnread(t, seen)}
         elsewhere={outside}
@@ -442,6 +484,7 @@ export default function App() {
         onMarkUnread={(address) => setSeen((s) => markUnread(s, address))}
         onClosed={(addresses) => {
           setTarget((t) => (t && addresses.includes(t.address) ? null : t));
+          setHistory(forget(historyNow.current, addresses));
           // Closed on purpose: not to be reopened.
           commit(markClosing(recordsNow.current, addresses));
         }}
@@ -462,7 +505,9 @@ export default function App() {
             target={target}
             terminal={terminal}
             onLog={(address, file) => setLogs((l) => (l[address] === file ? l : { ...l, [address]: file }))}
-            onOpenSubagent={(t) => setTarget(t)}
+            onOpenSubagent={go}
+            onBack={history.back.length ? () => step(-1) : undefined}
+            onForward={history.forward.length ? () => step(1) : undefined}
             view={view}
             setView={setView}
             shell={shell}

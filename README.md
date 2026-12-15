@@ -68,6 +68,9 @@ for it. Downloading the zip from the releases page by hand, run
   *Continue in Sheepy*: it ends there and resumes here, same conversation.
 - **Search** (⌘⇧F): what was said in every session on every machine, and
   *Archived* to resume a finished one.
+- **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the
+  conversation, or a mouse's side buttons): between the sessions and
+  sub-agents you've looked at, as in a browser.
 - **Terminal** (⌃\`, the header's terminal button, or ⌘K): a shell at the
   bottom of the window, as in VS Code, where the open session runs: this
   computer's in the session's folder, or ssh to its machine. For what an
