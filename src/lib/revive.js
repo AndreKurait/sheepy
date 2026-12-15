@@ -36,6 +36,9 @@ export function openSessions(terms, logs = {}, found = {}, now = Date.now()) {
     const agent = agentOf(t);
     if (agent !== "claude" && agent !== "codex") continue;
     const machine = machineOf(t.address);
+    // A fork before its first message shows the conversation it came from,
+    // but isn't that session: kept out until it has its own id.
+    if (t.helper?.fork && (!t.helper.session || t.helper.session === t.helper.fork)) continue;
     let session = t.helper?.session ?? sessionOfLog(logs[t.address]);
     if (!session) {
       const mine = (found[machine ?? ""] ?? []).find((s) => s?.session && terminalOfLive({ pid: s.pid, ancestors: s.ancestors ?? [] }, machine, [t]));

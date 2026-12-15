@@ -61,6 +61,10 @@ for it. Downloading the zip from the releases page by hand, run
   opened from is told, and its agent answers in the thread. Threads sit in
   a margin beside their text (in a list when the viewer is narrow), can be
   resolved and reopened, and say so when their text was deleted.
+- **Fork** (the header's fork button, or ⌘K): a new session with the
+  conversation so far, in the same folder, machine and group, named
+  "… (fork)"; the original goes on as it was (Claude Code's
+  `--fork-session`, Codex's `thread/fork`).
 - **Sub-agents** fold under their session to the running ones; unfold for
   the newest, or all.
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a

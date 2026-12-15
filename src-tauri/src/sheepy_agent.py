@@ -18,7 +18,7 @@
 # before, and `claude --resume <id>` / `codex resume <id>` open it in a
 # terminal once this has stopped.
 #
-#   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id>]
+#   python3 sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume <id> [--fork 1]]
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
@@ -95,6 +95,31 @@ def claude_log(session):
     return hits[0] if hits else None
 
 
+def fork_point(log, folder):
+    """A copy of a log as it is now, in `folder`: what a fork shows until it
+    has its own, so it doesn't follow the original on (Claude Code reads the
+    conversation when it starts, and a fork gets its own log with its first
+    message). Whole lines only; its sub-agents' folder linked beside it.
+    The copy's path, or the log itself if it can't be copied."""
+    if not log:
+        return log
+    name = os.path.basename(log)
+    copy = os.path.join(folder, name)
+    try:
+        with open(log, "rb") as f:
+            data = f.read()
+        end = data.rfind(b"\n")
+        with open(copy, "wb") as f:
+            f.write(data[:end + 1] if end >= 0 else b"")
+        subs = log[:-len(".jsonl")] if log.endswith(".jsonl") else None
+        link = copy[:-len(".jsonl")] if copy.endswith(".jsonl") else None
+        if subs and link and os.path.isdir(subs) and not os.path.lexists(link):
+            os.symlink(subs, link)
+        return copy
+    except OSError:
+        return log
+
+
 def log_names(log):
     """A Claude Code log's name for its session, and its first message: the
     name the person gave (/rename, --name) or Claude Code's own title."""
@@ -149,11 +174,16 @@ def short(text, n=48):
     return (cut or text[:n]) + "…"
 
 
-def run_claude(h, cwd, program, resume, model, effort, name=None):
+def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False):
     argv = [program, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio", "--dangerously-skip-permissions"]
     if resume:
         argv += ["--resume", resume]
+        # A fork: the same conversation so far, as a new session (Claude Code
+        # gives it its own id with the first message; until then it's
+        # `fork`, and its log the one it came from).
+        if fork:
+            argv += ["--fork-session"]
     elif name:
         # Its name from the start, kept in its log as the person's own
         # (as /rename does): it's never renamed from the conversation.
@@ -162,6 +192,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None):
         argv += ["--model", model]
     if effort:
         argv += ["--effort", effort]
+    # A fork's conversation as it is now, before Claude Code starts on it.
+    frozen = fork_point(claude_log(resume), h.dir) if fork else None
     p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True, bufsize=1)
     out_lock = threading.Lock()
@@ -180,9 +212,10 @@ def run_claude(h, cwd, program, resume, model, effort, name=None):
         return rid
 
     init = control("initialize", hooks=None)
-    h.set(state="starting", session=resume, model=model, effort=effort)
+    h.set(state="starting", session=None if fork else resume, fork=resume if fork else None, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
-    if name and not resume:
+    # A fork's name is Sheepy's ("… (fork)"), not the log's it came from.
+    if name and (not resume or fork):
         naming["named"] = naming["done"] = True
         h.set(title=name)
 
@@ -237,9 +270,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None):
                 if r.get("request_id") == init and r.get("subtype") == "success":
                     h.set(state="idle")
                     if resume:
-                        h.set(log=claude_log(resume))
+                        h.set(log=frozen or claude_log(resume))
                         name_it()
-                    h.emit("ready", session=resume, log=h.state.get("log"), model=model)
+                    h.emit("ready", session=h.state.get("session"), log=h.state.get("log"), model=model)
                     cmds = (r.get("response") or {}).get("commands") or []
                     h.emit("commands", commands=[{"name": c.get("name"), "help": c.get("description"), "args": c.get("argumentHint")} for c in cmds])
                 elif r.get("subtype") == "error":
@@ -360,7 +393,7 @@ CODEX_ASKS = {
 }
 
 
-def run_codex(h, cwd, program, resume, model, effort, name=None):
+def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False):
     p = subprocess.Popen([program, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
     out_lock = threading.Lock()
@@ -428,7 +461,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None):
                 res = m.get("result") or {}
                 if what == "initialize":
                     write({"jsonrpc": "2.0", "method": "initialized"})
-                    if resume:
+                    if resume and fork:
+                        # A new thread with the conversation so far, its own id at once.
+                        request("thread/fork", {"threadId": resume, "cwd": cwd}, "thread")
+                    elif resume:
                         request("thread/resume", {"threadId": resume, "cwd": cwd}, "thread")
                     else:
                         request("thread/start", {"cwd": cwd}, "thread")
@@ -442,7 +478,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None):
                            effort=res.get("reasoningEffort"), mode=res.get("approvalPolicy"))
                     h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))
                     # A new thread's name from the start (Codex keeps it with the thread).
-                    if name and not resume and not t.get("name") and t.get("id"):
+                    if name and (not resume or fork) and t.get("id") and (fork or not t.get("name")):
                         h.set(title=name)
                         request("thread/name/set", {"threadId": t["id"], "name": name}, "name")
                     next_turn()
@@ -478,7 +514,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None):
     threading.Thread(target=read, daemon=True).start()
     threading.Thread(target=errors, daemon=True).start()
     request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
-    h.set(state="starting", session=resume, model=model, effort=effort)
+    h.set(state="starting", session=None if fork else resume, fork=resume if fork else None, model=model, effort=effort)
     say("Sheepy runs Codex here%s. Open it in a terminal from Sheepy to use it here." % (" (thread %s)" % resume if resume else ""))
 
     for cmd in h.commands():
@@ -542,10 +578,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None):
 
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("claude", "codex"):
-        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id] [--model m] [--effort e] [--name n]\n")
+        sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1]] [--model m] [--effort e] [--name n]\n")
         return 2
     folder, agent, cwd, program = argv[0], argv[1], argv[2], argv[3]
-    opts = {"--resume": None, "--model": None, "--effort": None, "--name": None}
+    opts = {"--resume": None, "--fork": None, "--model": None, "--effort": None, "--name": None}
     rest = argv[4:]
     for i in range(0, len(rest) - 1, 2):
         if rest[i] in opts:
@@ -553,7 +589,8 @@ def main(argv):
     h = Helper(os.path.expanduser(folder), agent)
     try:
         (run_claude if agent == "claude" else run_codex)(h, os.path.expanduser(cwd), program,
-                                                          opts["--resume"], opts["--model"], opts["--effort"], opts["--name"])
+                                                          opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
+                                                          fork=bool(opts["--resume"] and opts["--fork"] == "1"))
     except FileNotFoundError:
         h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
         h.set(state="exited")

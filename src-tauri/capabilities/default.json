@@ -60,6 +60,7 @@
     "allow-newer-installed",
     "allow-refresh-now",
     "allow-restart-session",
+    "allow-fork-session",
     "allow-codex-models",
     "allow-setup-status",
     "allow-setup-install",

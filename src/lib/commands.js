@@ -18,6 +18,7 @@ export function commandList(hosts, view) {
     { id: "restart-session", title: "Restart this session", group: "Sessions", run: { kind: "event", name: "sheepy:restart-session" } },
     { id: "move-to-chat", title: "Move this session to Sheepy's chat", detail: "its terminal closes", group: "Sessions", run: { kind: "event", name: "sheepy:move-to-chat" } },
     { id: "move-to-terminal", title: "Move this session to a terminal", detail: "the agent's own screen", group: "Sessions", run: { kind: "event", name: "sheepy:move-to-terminal" } },
+    { id: "fork-session", title: "Fork this session", detail: "a new session with the conversation so far", group: "Sessions", run: { kind: "event", name: "sheepy:fork-session" } },
     { id: "close-session", title: "Close this session…", group: "Sessions", run: { kind: "event", name: "sheepy:close-session" } },
     { id: "close-group", title: "Close this session's group…", group: "Sessions", run: { kind: "event", name: "sheepy:close-group" } },
     { id: "logs", title: "Show logs", group: "Help", run: { kind: "logs" } },

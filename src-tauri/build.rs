@@ -52,6 +52,7 @@ const COMMANDS: &[&str] = &[
     "newer_installed",
     "refresh_now",
     "restart_session",
+    "fork_session",
     "codex_models",
     "setup_status",
     "setup_install",
