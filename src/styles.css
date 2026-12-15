@@ -1016,3 +1016,17 @@ html, body, .app { background: var(--sidebar); }
 .head-btn.c-toggle { position: relative; }
 .c-count { position: absolute; top: 2px; right: 1px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--accent); color: var(--mine-fg); font-size: 9.5px; font-weight: 700; line-height: 15px; text-align: center; font-variant-numeric: tabular-nums; }
 @media (prefers-reduced-motion: reduce) { .c-margin .c-card, .c-pick { transition: none; animation: none; } }
+/* The chat's header when space runs short: the title and the place it runs
+   give way (the place first, then the title, ellipsized); the buttons keep
+   their size. Narrow (beside the file panel, a small window), the place is
+   left out and word buttons are icons. */
+.chat-head > * { flex-shrink: 0; }
+.chat-head > .chat-title { flex-shrink: 1; min-width: 40px; }
+.chat-head > .chat-sub { flex: 1 1 0; min-width: 0; }
+.head-btn.text { display: inline-flex; align-items: center; gap: 6px; }
+.head-btn.text svg { margin: 0; flex: none; }
+.chat.narrow .chat-head > .chat-sub { visibility: hidden; }
+.chat.narrow .head-btn.text { padding: 0 7px; }
+.chat.narrow .head-btn.text .label { display: none; }
+/* An empty message box's words stay on one line. */
+.composer textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

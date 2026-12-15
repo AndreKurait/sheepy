@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { placeholder } from "../lib/placeholder.js";
 import { core } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
@@ -25,11 +26,11 @@ import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../l
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
 // like): true when it took the text.
-export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local }: {
+export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
   sendVia?: (text: string) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
-  local?: (text: string) => boolean;
+  local?: (text: string) => boolean; narrow?: boolean;
 }) {
   const key = `draft:${address}`;
   const [text, setText] = useState(() => localStorage.getItem(key) ?? "");
@@ -153,7 +154,7 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
           ref={box}
           value={text}
           rows={1}
-          placeholder={blocked ? "Answer the question above, or type your own answer" : working ? `Message ${agentName} (it's queued until ${agentName} is ready)` : `Message ${agentName}`}
+          placeholder={placeholder({ agentName, working, blocked, narrow })}
           spellCheck
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
