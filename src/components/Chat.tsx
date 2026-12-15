@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ChevronIcon } from "./icons";
+import { isNarrow } from "../lib/placeholder.js";
+import { ChevronIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
@@ -463,6 +464,19 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
   // The message box floats over the conversation's bottom: its height (as
   // --dock-h on the chat) is the room left under the last message.
   const chatEl = useRef<HTMLDivElement>(null);
+  // Narrow (beside the file panel, or a small window): the header's words
+  // give way to icons and the message box's to shorter ones.
+  const [narrow, setNarrow] = useState(false);
+  useLayoutEffect(() => {
+    const el = chatEl.current;
+    if (!el) return;
+    const look = () => setNarrow(isNarrow(el.getBoundingClientRect().width));
+    look();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(look);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
   const dock = useRef<HTMLDivElement>(null);
   const docked = !isSub && Boolean(terminal) && !showTerminal;
   useLayoutEffect(() => {
@@ -530,7 +544,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
 
   return (
     <FilePlace.Provider value={place}>
-    <div className={`chat ${docked ? "docked" : ""}`} ref={chatEl} style={viewStyle(view) as React.CSSProperties}>
+    <div className={`chat ${docked ? "docked" : ""} ${narrow ? "narrow" : ""}`} ref={chatEl} style={viewStyle(view) as React.CSSProperties}>
       <header className="chat-head" data-tauri-drag-region>
         {isSub ? (
           <button className="back" onClick={() => onOpenSubagent({ kind: "session", address: target.address, title: target.parentTitle })}>‹ {target.parentTitle}</button>
@@ -554,9 +568,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
         </button>
         {helper && (helper.session ?? helped.session) && (
-          <button className="head-btn text" disabled={moving !== null} onClick={() => moveToTerminal()}
+          <button className="head-btn text" disabled={moving !== null} onClick={() => moveToTerminal()} aria-label={moving ?? "Open in terminal"}
             title="Carry this conversation on in a terminal of its own (Claude Code's or Codex's own screen); Sheepy's chat stops running it">
-            {moving ?? "Open in terminal"}
+            <TerminalIcon size={13} /><span className="label">{moving ?? "Open in terminal"}</span>
           </button>
         )}
         {canTerminal && (
@@ -690,7 +704,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             ["Context", contextText(transcript?.context)], ["Agent", agent === "codex" ? "Codex" : "Claude Code"],
           ]} />}
           <AnnotationTray {...notes} />
-          <Composer agent={agent} agentName={agentName} address={target.address}
+          <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
             sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
