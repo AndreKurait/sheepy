@@ -36,6 +36,7 @@ const COMMANDS: &[&str] = &[
     "terminal_input",
     "terminal_resize",
     "terminal_close",
+    "shell_open",
     "take_over",
     "end_outside",
     "models",

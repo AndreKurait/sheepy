@@ -197,13 +197,17 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, model, onModelChanged, outside = [], ended = null }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null }: {
   target: Target; terminal: Terminal | null;
   outside?: any[];
   ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
   onLog: (address: string, file: string) => void; onOpenSubagent: (t: Target) => void;
   view: View; setView: (c: Partial<View>) => void;
+  // Back and forward between the conversations looked at (none: nowhere to go).
+  onBack?: () => void; onForward?: () => void;
+  // Whether the terminal panel shows (its button lights up).
+  shell?: boolean;
 }) {
   // A session running outside Sheepy ("elsewhere"): read-only, from its log.
   const ext = target.kind === "external" ? target : null;
@@ -560,6 +564,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
     <FilePlace.Provider value={place}>
     <div className={`chat ${docked ? "docked" : ""} ${narrow ? "narrow" : ""}`} ref={chatEl} style={viewStyle(view) as React.CSSProperties}>
       <header className="chat-head" data-tauri-drag-region>
+        <div className="history-btns" role="group" aria-label="History">
+          <button className="head-btn" title="Back (⌘[)" aria-label="Back" disabled={!onBack} onClick={onBack}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6" /></svg>
+          </button>
+          <button className="head-btn" title="Forward (⌘])" aria-label="Forward" disabled={!onForward} onClick={onForward}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="m9 18 6-6-6-6" /></svg>
+          </button>
+        </div>
         {isSub ? (
           <button className="back" onClick={() => onOpenSubagent({ kind: "session", address: target.address, title: target.parentTitle })}>‹ {target.parentTitle}</button>
         ) : <StatusDot status={status} />}
@@ -599,6 +611,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, view, setView, m
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8" /><path d="M21 3v5h-5" /></svg>
           </button>
         )}
+        <button className={`head-btn ${shell ? "on" : ""}`} title="Terminal: a shell where this session runs (⌃`)" aria-label="Terminal panel" aria-pressed={Boolean(shell)}
+          onClick={() => window.dispatchEvent(new Event("sheepy:toggle-shell"))}>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5" /><path d="m7 9 3 3-3 3M13 15h4" /></svg>
+        </button>
         <ViewMenu view={view} setView={setView} />
       </header>
       <Confirm request={confirmRestart} onClose={() => setConfirmRestart(null)} />

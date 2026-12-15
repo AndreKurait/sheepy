@@ -45,6 +45,7 @@
     "allow-terminal-input",
     "allow-terminal-resize",
     "allow-terminal-close",
+    "allow-shell-open",
     "allow-take-over",
     "allow-models",
     "allow-list-dirs",

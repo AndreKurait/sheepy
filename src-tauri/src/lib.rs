@@ -1832,6 +1832,7 @@ pub fn run() {
             pty::terminal_input,
             pty::terminal_resize,
             pty::terminal_close,
+            pty::shell_open,
             take_over,
             end_outside,
             codex_models,
