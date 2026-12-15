@@ -13,7 +13,8 @@ import { CodeBlock, copyToClipboard, type FileToOpen } from "./Markdown";
 import { CloseIcon, CopyIcon, FileIcon, ReloadIcon } from "./icons";
 
 /** An open file: where it is, and an anchor to go to once it's drawn. `asked` counts the times it was opened. */
-export type ViewerTab = { key: string; machine: string | null; path: string; anchor: string | null; asked: number };
+// `written`: a relative path as the agent wrote it, read from its session's folder.
+export type ViewerTab = { key: string; machine: string | null; path: string; anchor: string | null; asked: number; written?: string | null };
 
 // At most this many files open at once; opening one more closes the oldest.
 const MOST_TABS = 12;
@@ -29,7 +30,7 @@ export function useViewer() {
       const had = tabs.find((t) => t.key === key);
       const next = had
         ? tabs.map((t) => (t.key === key ? { ...t, anchor: f.anchor ?? null, asked: t.asked + 1 } : t))
-        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1 }].slice(-MOST_TABS);
+        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1, written: f.written ?? null }].slice(-MOST_TABS);
       return { tabs: next, active: key };
     });
   }, []);
@@ -177,6 +178,9 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
           <div className="viewer-error" role="alert">
             <div className="viewer-error-title">Couldn't open {name}</div>
             <div>{shown.error}</div>
+            {tab.written && /no file at/i.test(shown.error) && (
+              <div className="viewer-error-hint">The agent wrote <code>{tab.written}</code>, which Sheepy looked for in this session's folder. It may be a file somewhere else, such as another repository.</div>
+            )}
             <button className="link" onClick={() => load(tab, true)}>Try again</button>
           </div>
         ) : shown.text == null ? (

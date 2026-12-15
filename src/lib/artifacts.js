@@ -130,6 +130,32 @@ export function findPaths(text) {
   return found;
 }
 
+// A host's name: labels of letters, digits and "-" joined by dots, ending
+// in a top-level domain of letters ("example.com", "docs.example.co.uk").
+const HOST = "(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,24}";
+const SCHEMELESS = new RegExp(`^(?:www\\.)?${HOST}(?::\\d{1,5})?(?:[/?#][^\\s]*)?$`, "i");
+
+/**
+ * A web address as a URL to open in the browser, or null: one with http(s)
+ * as written, and one written without it ("example.com/docs/a.md",
+ * "www.example.com") with https. A file name alone ("notes.md",
+ * "lib.rs") isn't one: without "www." it needs a path or a port after its
+ * host, and its top-level domain mustn't be a text file's extension.
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function webUrl(text) {
+  const s = String(text ?? "").trim().replace(TRAILING, "");
+  if (!s || /\s/.test(s)) return null;
+  if (/^https?:\/\/[^\s/]+/i.test(s)) return s;
+  if (!SCHEMELESS.test(s)) return null;
+  const host = s.split(/[/?#:]/)[0];
+  const www = /^www\./i.test(host);
+  if (!www && s.length === host.length) return null;
+  if (!www && isTextPath(host)) return null;
+  return `https://${s}`;
+}
+
 /**
  * The file an inline code span names, or null: the whole span has to be a
  * path (no spaces, no URL). Full paths of text files; relative ones too
@@ -139,6 +165,7 @@ export function findPaths(text) {
 export function codePath(code) {
   const s = String(code ?? "").trim();
   if (!s || /\s/.test(s) || s.includes("://") || /^(https?|ftp|mailto|file|data|javascript):/i.test(s)) return null;
+  if (webUrl(s)) return null;
   const t = trimmed(s);
   if (!t) return null;
   if (t.path.startsWith("/") || t.path.startsWith("~/")) return t.path;
@@ -159,6 +186,8 @@ export function linkTarget(href, base) {
   const h = String(href ?? "").trim();
   if (!h) return { kind: "none" };
   if (/^(https?:|mailto:)/i.test(h)) return { kind: "web", url: h };
+  const web = webUrl(h);
+  if (web) return { kind: "web", url: web };
   if (h.startsWith("#")) return h.length > 1 ? { kind: "anchor", id: decode(h.slice(1)) } : { kind: "none" };
   let rest = h;
   if (/^file:\/\//i.test(rest)) rest = rest.replace(/^file:\/\/(localhost)?/i, "");
@@ -230,8 +259,9 @@ const fileLink = (path, children) => ({
 /**
  * A remark plugin's transform: in a message's Markdown tree, the paths of
  * text files (in its text and inline code) become links the viewer opens,
- * their `data-path` the path as written. Code blocks and links are left
- * alone. Changes the tree in place.
+ * their `data-path` the path as written, and web addresses in inline code
+ * links to the browser. Code blocks and links are left alone. Changes the
+ * tree in place.
  */
 export function linkPaths(tree) {
   const walk = (node) => {
@@ -252,7 +282,10 @@ export function linkPaths(tree) {
         if (at < child.value.length) out.push({ type: "text", value: child.value.slice(at) });
       } else if (child.type === "inlineCode") {
         const path = codePath(child.value);
-        if (path) { changed = true; out.push(fileLink(path, [child])); } else out.push(child);
+        const web = path ? null : webUrl(child.value);
+        if (path) { changed = true; out.push(fileLink(path, [child])); }
+        else if (web) { changed = true; out.push({ type: "link", url: web, title: null, children: [child] }); }
+        else out.push(child);
       } else {
         walk(child);
         out.push(child);

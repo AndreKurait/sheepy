@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   findPaths, codePath, resolvePath, linkTarget, slugger, isTextPath, isMarkdown, langOf, imageType, baseName, dirName,
-  sizeText, asCodeBlock, fileKey, pollMs, linkPaths, markAlerts, idHeadings,
+  sizeText, asCodeBlock, fileKey, pollMs, linkPaths, markAlerts, idHeadings, webUrl,
 } from "../src/lib/artifacts.js";
 
 const paths = (text) => findPaths(text).map((f) => f.path);
@@ -206,4 +206,38 @@ test("headings get GitHub's ids, prefixed so none is one of the window's names",
   const tree = { type: "root", children: [h("h1", text("Plan")), h("h2", text("Set "), h("code", text("up"))), h("h2", text("Plan")), h("p", text("Plan"))] };
   idHeadings(tree);
   assert.deepEqual(tree.children.map((c) => c.properties.id), ["user-content-plan", "user-content-set-up", "user-content-plan-1", undefined]);
+});
+
+test("web addresses, with or without https, are for the browser; file names and paths aren't", () => {
+  assert.equal(webUrl("https://example.com/docs/a.md"), "https://example.com/docs/a.md");
+  assert.equal(webUrl("http://localhost:3000/x"), "http://localhost:3000/x");
+  assert.equal(webUrl("example.com/docs/a.md"), "https://example.com/docs/a.md");
+  assert.equal(webUrl("code.example.com/packages/Shop/blobs/main/--/src/cart.py"), "https://code.example.com/packages/Shop/blobs/main/--/src/cart.py");
+  assert.equal(webUrl("docs.example.co.uk/guide#setup"), "https://docs.example.co.uk/guide#setup");
+  assert.equal(webUrl("www.example.com"), "https://www.example.com");
+  assert.equal(webUrl("example.com:8443/status"), "https://example.com:8443/status");
+  assert.equal(webUrl("example.com/a.md)."), "https://example.com/a.md", "the sentence's punctuation left off");
+  for (const notWeb of ["notes.md", "lib.rs", "example.com", "README.md/x", "config.json/a", "src/cart.py", "src/cart.py:229",
+    "node_modules/foo.js", "a.b/c.md", "localhost:3000/x", "~/x.md", "/srv/shop/PLAN.md", "two words.com/x", "", null]) {
+    assert.equal(webUrl(notWeb), null, String(notWeb));
+  }
+});
+
+test("a web address in inline code or a link goes to the browser, not the viewer", () => {
+  assert.equal(codePath("code.example.com/packages/Shop/src/cart.py"), null);
+  assert.equal(codePath("https://example.com/a.md"), null);
+  assert.equal(codePath("src/cart.py:229"), "src/cart.py", "a path is still a path");
+  assert.deepEqual(linkTarget("code.example.com/packages/Shop/src/cart.py", "/srv/shop"), { kind: "web", url: "https://code.example.com/packages/Shop/src/cart.py" });
+  assert.deepEqual(linkTarget("www.example.com", "/srv/shop"), { kind: "web", url: "https://www.example.com" });
+  assert.deepEqual(linkTarget("docs/next.md", "/srv/shop"), { kind: "file", path: "/srv/shop/docs/next.md", anchor: null });
+  const tree = root(para({ type: "inlineCode", value: "https://example.com/status" }, text(" and "), { type: "inlineCode", value: "example.com/docs/a.md" },
+    text(" and "), { type: "inlineCode", value: "src/cart.py:229" }));
+  linkPaths(tree);
+  const [a, , b, , c] = tree.children[0].children;
+  assert.equal(a.type, "link");
+  assert.equal(a.url, "https://example.com/status");
+  assert.equal(a.data, undefined, "not a file link");
+  assert.deepEqual(a.children, [{ type: "inlineCode", value: "https://example.com/status" }]);
+  assert.equal(b.url, "https://example.com/docs/a.md");
+  assert.equal(c.data.hProperties.dataPath, "src/cart.py");
 });

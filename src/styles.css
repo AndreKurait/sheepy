@@ -875,6 +875,8 @@ html, body, .app { background: var(--sidebar); }
 .viewer-body > .hint { padding-top: 32px; }
 .viewer-error { margin: 24px; padding: 14px 16px; border-radius: 12px; background: color-mix(in srgb, var(--blocked) 8%, transparent); font-size: 13px; line-height: 1.5; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; overflow-wrap: anywhere; }
 .viewer-error-title { font-weight: 600; color: var(--blocked); }
+.viewer-error-hint { color: var(--muted); margin-top: 4px; }
+.viewer-error-hint code { font-size: 12px; }
 .viewer-error .link { margin-top: 4px; }
 
 /* A file's Markdown, as GitHub draws a README: its type scale, headings ruled
