@@ -50,6 +50,17 @@ export function composeNotes(prs, { repo, prev, tag }) {
   return out.join("\n").replace(/@(?=\w)/g, "@​").trim() + "\n";
 }
 
+/**
+ * The pull requests without the ones another covers: a branch's pull request
+ * into another branch (stacked on one that merged first, so it never reached
+ * the main branch) when a pull request of the same branch went into `main`,
+ * which brought the same change and notes.
+ */
+export function withoutRepeats(prs, main = "main") {
+  const intoMain = new Set(prs.filter((p) => p.base?.ref === main && p.head?.ref).map((p) => p.head.ref));
+  return prs.filter((p) => p.base?.ref === main || !p.head?.ref || !intoMain.has(p.head.ref));
+}
+
 async function api(path) {
   const res = await fetch(`https://api.github.com/${path}`, {
     headers: { Authorization: `Bearer ${process.env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "sheepy-release" },
@@ -67,7 +78,8 @@ async function mergedSince(repo, prev, sha) {
       if (pr.merged_at && !seen.has(pr.number)) seen.set(pr.number, pr);
     }
   }
-  return [...seen.values()].sort((a, b) => a.merged_at.localeCompare(b.merged_at));
+  const main = (await api(`repos/${repo}`)).default_branch ?? "main";
+  return withoutRepeats([...seen.values()].sort((a, b) => a.merged_at.localeCompare(b.merged_at)), main);
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

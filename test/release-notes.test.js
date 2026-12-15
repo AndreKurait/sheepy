@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { releaseSection, bullets, composeNotes } from "../scripts/release-notes.mjs";
+import { releaseSection, bullets, composeNotes, withoutRepeats } from "../scripts/release-notes.mjs";
 
 const BODY = `## What
 Lots of detail for reviewers.
@@ -45,4 +45,16 @@ test("the notes: what's new from each pull request, its title without notes, the
   ].join("\n") + "\n");
   assert.doesNotMatch(composeNotes([{ number: 1, title: "Thanks @someone", body: "" }], { repo: "o/s", prev: "", tag: "v1" }), /@someone/);
   assert.match(composeNotes([], { repo: "o/s", prev: "v1", tag: "v2" }), /Small fixes and improvements/);
+});
+
+test("a pull request another one repeats (same branch, the other into main) is left out", () => {
+  const pr = (number, head, base) => ({ number, head: { ref: head }, base: { ref: base } });
+  const prs = [pr(25, "closed-stays-closed", "main"), pr(28, "session-store", "closed-stays-closed"), pr(30, "viewer", "main"), pr(31, "session-store", "main")];
+  assert.deepEqual(withoutRepeats(prs).map((p) => p.number), [25, 30, 31]);
+  // Stacked and merged in order: its parent brought it to main, its notes are its own.
+  assert.deepEqual(withoutRepeats([pr(40, "a", "main"), pr(41, "b", "a")]).map((p) => p.number), [40, 41]);
+  // A branch used again for a second pull request into main: both kept.
+  assert.deepEqual(withoutRepeats([pr(50, "fix", "main"), pr(51, "fix", "main")]).map((p) => p.number), [50, 51]);
+  assert.deepEqual(withoutRepeats([pr(60, "x", "develop"), { number: 61 }], "develop").map((p) => p.number), [60, 61]);
+  assert.deepEqual(withoutRepeats([]), []);
 });
