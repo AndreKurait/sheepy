@@ -30,7 +30,7 @@ export const THEMES = [
   ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
 ];
 
-export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, size: 14, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 };
+export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, size: 14, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520, shellHeight: 280 };
 
 /** How the sidebar lists sessions outside the person's own groups. */
 export const GROUPINGS = [
@@ -60,6 +60,22 @@ export function clampViewer(px) {
   return Math.round(Math.min(VIEWER_MAX, Math.max(VIEWER_MIN, n)));
 }
 
+/** How short and how tall the terminal panel (at the bottom) can be dragged. */
+export const SHELL_MIN = 120;
+export const SHELL_MAX = 900;
+
+/** A terminal panel height within its limits, in whole pixels (the default for anything odd). */
+export function clampShell(px) {
+  const n = Number(px);
+  if (!Number.isFinite(n)) return DEFAULT_VIEW.shellHeight;
+  return Math.round(Math.min(SHELL_MAX, Math.max(SHELL_MIN, n)));
+}
+
+/** ⌃`, as in VS Code: whether a key press shows or hides the terminal panel. */
+export function isShellKey(e) {
+  return Boolean(e?.ctrlKey && !e?.metaKey && !e?.altKey && (e?.key === "`" || e?.code === "Backquote"));
+}
+
 /** A view from whatever was stored. */
 export function parseView(stored) {
   let v = null;
@@ -76,6 +92,7 @@ export function parseView(stored) {
     groupBy: GROUPINGS.some((g) => g.id === v.groupBy) ? v.groupBy : DEFAULT_VIEW.groupBy,
     naming: NAMINGS.some((n) => n.id === v.naming) ? v.naming : DEFAULT_VIEW.naming,
     viewerWidth: v.viewerWidth == null ? DEFAULT_VIEW.viewerWidth : clampViewer(v.viewerWidth),
+    shellHeight: v.shellHeight == null ? DEFAULT_VIEW.shellHeight : clampShell(v.shellHeight),
   };
 }
 

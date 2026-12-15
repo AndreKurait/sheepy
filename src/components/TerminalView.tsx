@@ -8,12 +8,39 @@ import { core } from "../lib/core";
 // over herdr-core (src-tauri/src/pty.rs). Typing goes to it; it fits the
 // pane; closing it only detaches. Its colours follow the window's theme.
 export function TerminalView({ address }: { address: string }) {
-  const box = useRef<HTMLDivElement>(null);
   const [ended, setEnded] = useState(false);
+  return (
+    <div className="terminal-view">
+      <Screen name={`pty:${address}`} start={(id, cols, rows) => core.terminalOpen(id, address, cols, rows)} onEnded={setEnded} />
+      {ended && <div className="terminal-ended">The terminal ended or was detached.</div>}
+    </div>
+  );
+}
+
+/**
+ * An xterm.js screen over one of the Rust side's pseudo-terminals: `start`
+ * opens it as the id given, its output comes as "pty" events, typing and
+ * resizes go back, and it's closed when the screen goes (or `name` or
+ * `again` changes, which starts a new one). While not `shown` it keeps
+ * running unseen, and isn't resized to nothing.
+ */
+export function Screen({ name, start, shown = true, again = 0, onEnded }: {
+  name: string;
+  start: (id: string, cols: number, rows: number) => Promise<void>;
+  shown?: boolean;
+  again?: number;
+  onEnded?: (ended: boolean) => void;
+}) {
+  const box = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const startRef = useRef(start);
+  startRef.current = start;
+  const endedRef = useRef(onEnded);
+  endedRef.current = onEnded;
   useEffect(() => {
     const el = box.current;
     if (!el) return;
-    setEnded(false);
+    endedRef.current?.(false);
     const css = getComputedStyle(document.documentElement);
     const v = (name: string, fallback: string) => css.getPropertyValue(name).trim() || fallback;
     const term = new Terminal({
@@ -25,11 +52,12 @@ export function TerminalView({ address }: { address: string }) {
       scrollback: 5000,
       theme: { background: v("--bg", "#1c1c1e"), foreground: v("--fg", "#f5f5f7"), cursor: v("--accent", "#0a84ff"), selectionBackground: v("--selected", "rgba(10,132,255,0.3)") },
     });
+    termRef.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(el);
     try { fit.fit(); } catch { /* not laid out yet */ }
-    const id = `pty:${address}:${Date.now()}`;
+    const id = `${name}:${Date.now()}`;
     let alive = true;
     const off = core.onPty((e) => {
       if (!alive || e.id !== id) return;
@@ -37,11 +65,13 @@ export function TerminalView({ address }: { address: string }) {
         const bytes = Uint8Array.from(atob(e.data), (c) => c.charCodeAt(0));
         term.write(bytes);
       }
-      if (e.exit) setEnded(true);
+      if (e.exit) endedRef.current?.(true);
     });
-    core.terminalOpen(id, address, term.cols, term.rows).catch((err) => term.write(`\r\n${String(err)}\r\n`));
+    startRef.current(id, term.cols, term.rows).catch((err) => { term.write(`\r\n${String(err)}\r\n`); endedRef.current?.(true); });
     const typed = term.onData((d) => { core.terminalInput(id, d).catch(() => {}); });
     const resized = new ResizeObserver(() => {
+      // Hidden (the panel closed): left at its size, not squeezed to nothing.
+      if (el.clientWidth === 0 && el.clientHeight === 0) return;
       try { fit.fit(); } catch { return; }
       core.terminalResize(id, term.cols, term.rows).catch(() => {});
     });
@@ -49,17 +79,14 @@ export function TerminalView({ address }: { address: string }) {
     term.focus();
     return () => {
       alive = false;
+      termRef.current = null;
       resized.disconnect();
       typed.dispose();
       off.then((u) => u());
       core.terminalClose(id).catch(() => {});
       term.dispose();
     };
-  }, [address]);
-  return (
-    <div className="terminal-view">
-      <div className="terminal-screen" ref={box} />
-      {ended && <div className="terminal-ended">The terminal ended or was detached.</div>}
-    </div>
-  );
+  }, [name, again]);
+  useEffect(() => { if (shown) termRef.current?.focus(); }, [shown]);
+  return <div className="terminal-screen" ref={box} />;
 }

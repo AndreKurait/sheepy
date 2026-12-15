@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { parseView, viewStyle, stepZoom, DEFAULT_VIEW } from "../src/lib/view.js";
 
 test("a stored view comes back, unknown values as defaults", () => {
-  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, size: 14, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520 });
+  assert.deepEqual(parseView('{"font":"serif","width":"wide","zoom":1.25,"theme":"light"}'), { font: "serif", width: "wide", zoom: 1.25, size: 14, theme: "light", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520, shellHeight: 280 });
   assert.equal(parseView('{"naming":"auto"}').naming, "auto");
   assert.equal(parseView('{"naming":"cheesy"}').naming, "random");
   assert.equal(parseView('{"theme":"neon"}').theme, "system");
@@ -90,4 +90,25 @@ test("a row's card sits just above it, or below when there's no room above", () 
   assert.deepEqual(cardPlace({ left: 10, top: 300, bottom: 326 }, 90), { left: 22, top: 204 });
   assert.deepEqual(cardPlace({ left: 10, top: 60, bottom: 86 }, 90), { left: 22, top: 92 }, "near the top: below");
   assert.deepEqual(cardPlace(null, 90), { left: 12, top: 6 });
+});
+
+import { clampShell, isShellKey, SHELL_MIN, SHELL_MAX } from "../src/lib/view.js";
+test("the terminal panel's height: kept, within its limits, the usual one for anything odd", () => {
+  assert.equal(parseView(null).shellHeight, 280);
+  assert.equal(parseView(JSON.stringify({ shellHeight: 400 })).shellHeight, 400);
+  assert.equal(parseView(JSON.stringify({ shellHeight: 5 })).shellHeight, SHELL_MIN);
+  assert.equal(parseView(JSON.stringify({ shellHeight: 99999 })).shellHeight, SHELL_MAX);
+  assert.equal(parseView(JSON.stringify({ shellHeight: "tall" })).shellHeight, 280);
+  assert.equal(parseView(JSON.stringify({ font: "system" })).shellHeight, 280, "views saved before there was a panel");
+  assert.equal(clampShell(300.6), 301);
+});
+
+test("⌃` shows and hides the terminal panel; nothing else does", () => {
+  assert.ok(isShellKey({ key: "`", ctrlKey: true }));
+  assert.ok(isShellKey({ key: "Dead", code: "Backquote", ctrlKey: true }), "a keyboard where ` is a dead key");
+  assert.ok(!isShellKey({ key: "`" }));
+  assert.ok(!isShellKey({ key: "`", metaKey: true }), "⌘` goes between windows");
+  assert.ok(!isShellKey({ key: "`", ctrlKey: true, altKey: true }));
+  assert.ok(!isShellKey({ key: "a", ctrlKey: true }));
+  assert.ok(!isShellKey(null));
 });

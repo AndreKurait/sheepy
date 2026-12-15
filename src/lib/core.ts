@@ -124,5 +124,7 @@ export const core = {
   terminalInput: (id: string, data: string) => invoke<void>("terminal_input", { id, data }),
   terminalResize: (id: string, cols: number, rows: number) => invoke<void>("terminal_resize", { id, cols, rows }),
   terminalClose: (id: string) => invoke<void>("terminal_close", { id }),
+  // A shell in the bottom panel: here (machine null) or ssh to a machine.
+  shellOpen: (id: string, machine: string | null, cwd: string | null, cols: number, rows: number) => invoke<void>("shell_open", { id, machine, cwd, cols, rows }),
   onPty: (fn: (e: { id: string; data?: string; exit?: boolean }) => void): Promise<UnlistenFn> => listen<any>("pty", (e) => fn(e.payload)),
 };

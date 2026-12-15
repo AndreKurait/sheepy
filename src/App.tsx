@@ -17,6 +17,8 @@ import { Setup } from "./components/Setup";
 import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
+import { ShellPanel } from "./components/ShellPanel";
+import { isShellKey } from "./lib/view.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -35,6 +37,7 @@ export default function App() {
   }, []);
 
   useEffect(() => { localStorage.setItem("target", JSON.stringify(target)); }, [target]);
+
 
   const [view, setView] = useView();
   // Files an agent pointed to, open beside the conversation.
@@ -61,6 +64,16 @@ export default function App() {
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
+  }, []);
+  // The terminal panel (⌃`, ⌘K, the header's button): a shell where the open session runs.
+  const [shell, setShell] = useState(false);
+  useEffect(() => {
+    // Caught before the shell itself sees it, which would take ⌃` as a key of its own.
+    const key = (e: KeyboardEvent) => { if (isShellKey(e)) { e.preventDefault(); e.stopPropagation(); setShell((p) => !p); } };
+    const toggle = () => setShell((p) => !p);
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("sheepy:toggle-shell", toggle);
+    return () => { window.removeEventListener("keydown", key, true); window.removeEventListener("sheepy:toggle-shell", toggle); };
   }, []);
   // Development only: open a session on request (see watch_snapshot_requests).
   useEffect(() => {
@@ -180,6 +193,9 @@ export default function App() {
     const a = t ? agentOf(t) ?? t.agent : null;
     return a === "codex" ? "Codex" : a === "claude" ? "Claude" : "Agent";
   }, []);
+  // Where the open session runs: its machine (null: this computer) and folder.
+  const shellMachine = !target ? null : target.kind === "external" ? target.machine : (target.address.includes("/") ? target.address.split("/")[0] : null);
+  const shellCwd = !target ? null : target.kind === "external" ? target.cwd || null : ((terminal as any)?.foreground?.cwd ?? (terminal as any)?.cwd ?? null);
 
   // Setting up: the setup screen on its own when your computer lacks herdr-core or
   // any agent (or from ⌘K); encontra installed quietly where it's missing.
@@ -449,6 +465,7 @@ export default function App() {
             onOpenSubagent={(t) => setTarget(t)}
             view={view}
             setView={setView}
+            shell={shell}
             model={models.shown(target.address)}
             onModelChanged={(c) => { models.changed(target.address, c); setTimeout(models.read, 1500); }}
             outside={(outside[target.kind === "external" ? target.machine ?? "" : (target.address.includes("/") ? target.address.split("/")[0] : "")] ?? [])}
@@ -462,6 +479,10 @@ export default function App() {
             <div className="empty-body">{view.sidebar ? "Pick a session on the left, or start one with +." : "Show the sidebar (⌃⌘S) to pick a session, or start one from ⌘K."}</div>
           </div>
         )}
+        <ErrorBoundary label="terminal">
+          <ShellPanel open={shell} machine={shellMachine} cwd={shellCwd} onClose={() => setShell(false)}
+            height={view.shellHeight} onResize={(px) => setView({ shellHeight: px })} />
+        </ErrorBoundary>
       </main>
       {viewer.tabs.length > 0 && (
         <ErrorBoundary label="viewer">
