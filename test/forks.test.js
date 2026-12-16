@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Transcript } from "../src/lib/parse.js";
-import { newLinks, forkOf, forkedAddresses, parentAddress, sessionOf } from "../src/lib/forks.js";
+import { newLinks, forkOf, forkedAddresses, forkParents, nestForks, parentAddress, sessionOf } from "../src/lib/forks.js";
 
 const feed = (kind, records) => {
   const t = new Transcript(kind);
@@ -146,4 +146,35 @@ test("a fork's parent, where it's open on the fork's machine", () => {
   assert.equal(parentAddress({ parent: "p1", machine: null }, open), null, "the same id on another machine isn't it");
   assert.equal(parentAddress({ parent: "p3", machine: null }, open), null);
   assert.equal(parentAddress(null, open), null);
+});
+
+test("each open fork's parent, where it's open on the fork's machine", () => {
+  const terms = [
+    term("devdesk/t1", { session: "p1" }),
+    term("devdesk/t2", { fork: "p1", session: null }),
+    term("devdesk/t3", { session: "f3" }),
+    term("t4", { fork: "p1", session: null }),
+    term("devdesk/t5", { fork: "gone", session: null }),
+    term("devdesk/t6", { session: "s6" }),
+  ];
+  const open = { p1: { address: "devdesk/t1", machine: "devdesk" }, f2: { address: "devdesk/t2", machine: "devdesk" } };
+  const got = forkParents(terms, {}, { f3: { parent: "f2", machine: "devdesk" } }, open);
+  assert.deepEqual([...got], [["devdesk/t2", "devdesk/t1"], ["devdesk/t3", "devdesk/t2"]],
+    "a fork of a fork: its parent is the fork; another machine's or a closed parent: none");
+  assert.deepEqual([...forkParents(null)], []);
+  const self = forkParents([term("t7", { fork: "p7", session: null })], {}, {}, { p7: { address: "t7", machine: null } });
+  assert.equal(self.size, 0, "never its own parent");
+});
+
+test("a group's forks right after their parents, a level deeper each", () => {
+  const s = (a) => ({ address: a });
+  const rows = (list, parents) => nestForks(list.map(s), new Map(parents)).map((r) => `${"  ".repeat(r.depth)}${r.session.address}`);
+  assert.deepEqual(rows(["a", "b", "fa", "c", "ffa", "fa2"], [["fa", "a"], ["ffa", "fa"], ["fa2", "a"]]),
+    ["a", "  fa", "    ffa", "  fa2", "b", "c"]);
+  assert.deepEqual(rows(["fx", "a"], [["fx", "x"]]), ["fx", "a"], "a parent in another group: the fork stays put");
+  assert.deepEqual(rows(["fa", "a"], [["fa", "a"]]), ["a", "  fa"], "listed before its parent: still under it");
+  assert.deepEqual(rows(["a", "b"], [["a", "b"], ["b", "a"]]), ["a", "  b"], "a loop: everyone still shown, once");
+  assert.deepEqual(rows(["a"], [["a", "a"]]), ["a"]);
+  assert.deepEqual(nestForks(undefined), []);
+  assert.deepEqual(nestForks([s("a")], undefined).map((r) => r.depth), [0]);
 });

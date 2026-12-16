@@ -69,3 +69,48 @@ export function parentAddress(link, open = {}) {
   const o = link ? open[link.parent] : null;
   return o && (o.machine ?? null) === (link.machine ?? null) ? o.address : null;
 }
+
+/**
+ * Each open fork's parent, where that's open on the fork's machine: fork
+ * address → parent address (the sidebar shows a fork under its parent).
+ */
+export function forkParents(terms, logs = {}, forks = {}, open = {}) {
+  const out = new Map();
+  for (const t of terms ?? []) {
+    const link = forkOf(sessionOf(t, logs), t, forks);
+    const p = link ? parentAddress(link, open) : null;
+    if (p && p !== t.address) out.set(t.address, p);
+  }
+  return out;
+}
+
+/**
+ * A group's sessions in their order, each fork right after its parent (when
+ * the parent is in the group) and one level deeper: [{ session, depth }].
+ * A fork whose parent is elsewhere stays where it is, at the top level.
+ */
+export function nestForks(sessions, parents = new Map()) {
+  const list = sessions ?? [];
+  const here = new Set(list.map((s) => s.address));
+  const kids = new Map();
+  const roots = [];
+  for (const s of list) {
+    const p = parents?.get?.(s.address);
+    if (p && p !== s.address && here.has(p)) {
+      if (!kids.has(p)) kids.set(p, []);
+      kids.get(p).push(s);
+    } else roots.push(s);
+  }
+  const out = [];
+  const seen = new Set();
+  const walk = (s, depth) => {
+    if (seen.has(s.address)) return;
+    seen.add(s.address);
+    out.push({ session: s, depth });
+    for (const k of kids.get(s.address) ?? []) walk(k, depth + 1);
+  };
+  for (const s of roots) walk(s, 0);
+  // Forks of each other in a loop (it can't happen, but): still all shown.
+  for (const s of list) walk(s, 0);
+  return out;
+}
