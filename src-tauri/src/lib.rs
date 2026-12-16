@@ -400,12 +400,18 @@ impl Agent {
 /// answer is marked, as a login shell can print other things first: a
 /// terminal's shell integration codes, greetings). Nothing if it isn't there.
 pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option<String> {
-    let look = r#"p=$(command -v "$1" 2>/dev/null) || p=$("${SHELL:-/bin/sh}" -lic "command -v $1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
-    hc::sh(machine, look, &[program], 20)
+    hc::sh(machine, PROGRAM_LOOK, &[program], 20)
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
 }
+
+/// Finds an executable file on PATH, skipping shell functions and aliases:
+/// `command -v` names a function (a `codex` wrapper in .zshrc) rather than
+/// the file it runs. Failing that, asks the login shell for the real file
+/// (`whence -p` in zsh, `type -P` in bash), since its PATH is the one the
+/// user has. Prints the answer after SHEEPY-PATH:, or nothing.
+const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$("${SHELL:-/bin/sh}" -lic 'whence -p "$1" 2>/dev/null || type -P "$1" 2>/dev/null' sh "$1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
@@ -2209,6 +2215,36 @@ mod tests {
             codex_flags(None, Some("ultra")).unwrap(),
             vec!["-c", "model_reasoning_effort=ultra"]
         );
+    }
+
+    #[test]
+    fn the_program_is_found_as_a_file_not_a_function() {
+        let dir = std::env::temp_dir().join(format!("sheepy-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("codex");
+        // Not executable yet: it must not be taken for the program.
+        std::fs::write(&exe, "").unwrap();
+        let run = |path: &str| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(PROGRAM_LOOK)
+                .arg("sh")
+                .arg("codex")
+                .env("PATH", path)
+                .env("SHELL", "/nonexistent")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        assert_eq!(program_path(&run(dir.to_str().unwrap()), "codex"), None);
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        assert_eq!(
+            program_path(&run(dir.to_str().unwrap()), "codex").as_deref(),
+            Some(exe.to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
