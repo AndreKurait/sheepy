@@ -112,7 +112,12 @@ export const core = {
   restartSession: (address: string, log: string, model: string | null = null, effort: string | null = null) =>
     invoke<string>("restart_session", { address, log, model, effort }),
   // A new session with this one's conversation so far (src-tauri/src/lib.rs: fork_session).
-  forkSession: (address: string, log: string, title: string) => invoke<string>("fork_session", { address, log, title }),
+  // `at`: from a point in the conversation (Transcript.forkPoint), else all of it.
+  forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
+  // Which sessions are forks of which (src-tauri/src/store.rs).
+  storeForks: () => invoke<any[]>("store_forks"),
+  storeFork: (fork: { session: string; machine: string | null; parent: string; at: string | null; agent: string | null; cwd: string | null; title: string | null }) =>
+    invoke<void>("store_fork", { fork }),
   logDir: () => invoke<string>("log_dir"),
   // A development build runs under its dev server, which quitting stops: a
   // new copy would have nothing to load. It reloads its window instead.

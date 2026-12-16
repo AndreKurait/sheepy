@@ -97,3 +97,40 @@ test("a plain resume shows the conversation's own log", async () => {
   const { state } = await run(["--resume", id], { HOME: home });
   assert.equal(state.log, join(project, `${id}.jsonl`));
 });
+
+test("a fork from a point: Claude Code resumes through that reply, and the fork shows the conversation up to it", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const project = join(home, ".claude", "projects", "-srv-api");
+  mkdirSync(project, { recursive: true });
+  const lines = [
+    { type: "user", uuid: "u1", message: { content: "Find it" } },
+    { type: "assistant", uuid: "a1", message: { content: [{ type: "text", text: "Found" }] } },
+    { type: "system", uuid: "x1", subtype: "turn_duration" },
+    { type: "user", uuid: "u2", message: { content: "Fix it" } },
+    { type: "assistant", uuid: "a2", message: { content: [{ type: "text", text: "Fixed" }] } },
+  ].map((r) => JSON.stringify(r) + "\n");
+  writeFileSync(join(project, `${id}.jsonl`), lines.join(""));
+  const { args, state } = await run(["--resume", id, "--fork", "1", "--fork-at", "a1", "--name", "Brie Otter (fork)"], { HOME: home });
+  const at = args.indexOf("--resume-session-at");
+  assert.ok(args.includes("--fork-session"));
+  assert.equal(args[at + 1], "a1", "through that reply");
+  assert.equal(state.fork, id);
+  assert.equal(state.fork_at, "a1");
+  assert.equal(readFileSync(state.log, "utf8"), lines.slice(0, 2).join(""), "the conversation through it, nothing after");
+});
+
+test("a fork from a point that isn't in the log shows all of it; a point without a fork is no fork", async () => {
+  const home = mkdtempSync(join(tmpdir(), "sheepy-home-"));
+  const id = "0412402d-2239-43de-b2a4-2e360538da88";
+  const project = join(home, ".claude", "projects", "-srv-api");
+  mkdirSync(project, { recursive: true });
+  const all = '{"type":"user","uuid":"u1"}\n{"type":"assistant","uuid":"a1"}\n';
+  writeFileSync(join(project, `${id}.jsonl`), all);
+  const { state } = await run(["--resume", id, "--fork", "1", "--fork-at", "gone", "--name", "Brie Otter (fork)"], { HOME: home });
+  assert.equal(readFileSync(state.log, "utf8"), all);
+  const plain = await run(["--resume", id, "--fork-at", "a1"], { HOME: home });
+  assert.ok(!plain.args.includes("--resume-session-at"));
+  assert.ok(!plain.args.includes("--fork-session"));
+  assert.equal(plain.state.fork_at, null);
+});

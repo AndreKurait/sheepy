@@ -78,6 +78,42 @@ export class Transcript {
     // Tokens the session used, per model, from its replies (each counted once).
     this.tokens = {};
     this.counted = new Set();
+    // Where the conversation can be forked from (forkPoint). Claude Code: its
+    // latest reply that's text alone (a cut there leaves no tool call
+    // unanswered). Codex: whole turns, by id, once they're over.
+    this.safe = null;
+    this.turn = null;
+    this.done = null;
+    this.finished = new Set();
+    // How many entries there were where each point ends: a fork from one
+    // shows where it began.
+    this.ends = {};
+  }
+
+  /**
+   * Where a fork from entry `i` starts from: { at, draft }. A reply: the
+   * conversation through it (Codex: through its turn, once that's over). A
+   * message of the person's: the conversation before it, the message in the
+   * fork's message box to send again or change. Null where there's none.
+   */
+  forkPoint(i) {
+    const e = this.entries[i];
+    if (!e) return null;
+    if (e.kind === "user") return e.command || !e.before ? null : { at: e.before, draft: e.text ?? "" };
+    if (e.kind !== "assistant") return null;
+    if (this.kind === "codex") return e.turn && this.finished.has(e.turn) ? { at: e.turn, draft: null } : null;
+    return e.point ? { at: e.point, draft: null } : null;
+  }
+
+  /** The latest point to fork from: Claude Code's latest text reply, Codex's latest finished turn. */
+  latestPoint() { return this.kind === "codex" ? this.done : this.safe; }
+
+  // Codex: a turn is over; what's shown so far is where a fork through it starts.
+  endTurn(id) {
+    if (!id || this.finished.has(id)) return;
+    this.finished.add(id);
+    this.done = id;
+    this.ends[id] = this.entries.length;
   }
 
   push(entry) {
@@ -139,7 +175,8 @@ export class Transcript {
     const taken = text.replace(/\s+/g, " ").trim();
     const at = this.queue.findIndex((q) => String(q ?? "").replace(/<\/?pasted_content[^>]*>/g, " ").replace(/\s+/g, " ").trim() === taken);
     if (at >= 0) this.queue.splice(at, 1);
-    this.push({ kind: "user", text, images });
+    // A fork from here: the conversation before this message.
+    this.push({ kind: "user", text, images, before: this.latestPoint() });
   }
 
   // The context card, in place of the terminal's drawing of the same numbers.
@@ -163,7 +200,7 @@ export class Transcript {
     if (!text?.trim()) return;
     const prev = this.last();
     if (prev?.kind === "assistant") { prev.text += "\n\n" + text; prev.to = this.at ?? prev.to; }
-    else this.push({ kind: "assistant", text });
+    else this.push({ kind: "assistant", text, turn: this.turn });
   }
 
   toolUse(id, name, input) {
@@ -275,15 +312,33 @@ export class Transcript {
         m.input += (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
         m.output += u.output_tokens ?? 0;
       }
-      for (const b of d.message?.content ?? []) {
+      const blocks = d.message?.content ?? [];
+      for (const b of blocks) {
         if (b.type === "text") this.assistant(b.text);
         else if (b.type === "tool_use") this.toolUse(b.id, b.name, b.input);
+      }
+      // A reply that's text alone: a fork can go through it.
+      if (d.uuid && blocks.some((b) => b.type === "text" && b.text?.trim()) && !blocks.some((b) => b.type === "tool_use")) {
+        this.safe = d.uuid;
+        const last = this.last();
+        if (last?.kind === "assistant") last.point = d.uuid;
+        this.ends[d.uuid] = this.entries.length;
       }
     }
   }
 
   codex(d) {
     const p = d.payload ?? {};
+    // Turns, for forking: one starting ends the one before.
+    if (d.type === "event_msg" && p.type === "task_started") {
+      this.endTurn(this.turn);
+      this.turn = p.turn_id ?? p.turn_attribution?.turn_id ?? null;
+    } else if (d.type === "event_msg" && (p.type === "task_complete" || p.type === "turn_aborted")) {
+      // How it ended (interrupted, or its error) goes with it.
+      if (p.type === "turn_aborted") this.note("Interrupted");
+      else if (p.error?.message) this.push({ kind: "note", error: true, text: codexError(p.error.message) });
+      return this.endTurn(p.turn_id ?? this.turn);
+    }
     if (d.type === "compacted") return this.note("Conversation compacted");
     if (d.type === "turn_context") {
       this.model = p.model ?? this.model;

@@ -157,11 +157,18 @@ function PlainText({ text, words }: { text: string; words?: string[] }) {
   return <div className="plain">{parts}</div>;
 }
 
-/** Copies a whole message (its text as written, Markdown included). */
-function CopyMessage({ text, side }: { text: string; side: "mine" | "theirs" }) {
+/**
+ * A message's actions, shown on hover: copy it (its text as written,
+ * Markdown included), and fork the conversation from it when it can be.
+ */
+function MessageActions({ text, side, onFork }: { text: string; side: "mine" | "theirs"; onFork?: () => void }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className={`msg-actions ${side}`}>
+      {onFork && (
+        <button title={side === "mine" ? "Fork from before this message: a new session with the conversation up to here, this message in its message box" : "Fork from here: a new session with the conversation up to this reply"}
+          onClick={onFork}>Fork</button>
+      )}
       <button className={copied ? "done" : ""} title="Copy this message"
         onClick={async () => { await copyToClipboard(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
         {copied ? "Copied" : "Copy"}
@@ -170,7 +177,20 @@ function CopyMessage({ text, side }: { text: string; side: "mine" | "theirs" }) 
   );
 }
 
-function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void; words?: string[] }) {
+/** Where a fork begins: the conversation it came from, to open (or resume). */
+function ForkedFrom({ title, onOpen }: { title: string | null; onOpen?: () => void }) {
+  return (
+    <div className="forked-from" role="note">
+      <span className="line" aria-hidden="true" />
+      <span>Forked from{" "}
+        {onOpen ? <button className="link" onClick={onOpen}>{title ?? "the original conversation"}</button> : <b>{title ?? "the original conversation"}</b>}
+      </span>
+      <span className="line" aria-hidden="true" />
+    </div>
+  );
+}
+
+function EntryView({ e, subagents, onOpenSubagent, words, onFork }: { e: Entry; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void; words?: string[]; onFork?: () => void }) {
   const mark = (t: string) => (words?.length ? markWords(t, words) : t);
   switch (e.kind) {
     case "user":
@@ -180,11 +200,11 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
             {e.text && (e.command ? <code>{e.text}</code> : words?.length ? <PlainText text={e.text} words={words} /> : <Markdown text={e.text} typed />)}
             {(e.images ?? []).map((im: any, i: number) => <img key={i} className="msg-img" src={`data:image/${im.ext ?? "png"};base64,${im.data}`} />)}
           </div>
-          {e.text && <CopyMessage text={e.text} side="mine" />}
+          {e.text && <MessageActions text={e.text} side="mine" onFork={onFork} />}
         </div>
       );
     case "assistant":
-      return <div className="msg-row theirs"><Markdown text={mark(e.text)} /><CopyMessage text={e.text} side="theirs" /></div>;
+      return <div className="msg-row theirs"><Markdown text={mark(e.text)} /><MessageActions text={e.text} side="theirs" onFork={onFork} /></div>;
     case "tools":
       return <ToolGroup items={e.items} subagents={subagents} onOpenSubagent={onOpenSubagent} />;
     case "note":
@@ -198,8 +218,11 @@ function EntryView({ e, subagents, onOpenSubagent, words }: { e: Entry; subagent
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent }: {
   target: Target; terminal: Terminal | null;
+  // The session this one was forked from (lib/forks.js), and a way to open it.
+  forkOf?: { parent: string; at: string | null; title: string | null } | null;
+  onOpenParent?: () => Promise<void>;
   outside?: any[];
   ended?: { session: string; machine: string | null; agent: "claude" | "codex"; cwd: string | null; title: string | null; group: string | null; state?: string; why?: string | null } | null;
   model: Shown; onModelChanged: (c: { model?: string; effort?: string }) => void;
@@ -370,10 +393,12 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
       onOpenSubagent({ kind: "session", address, title, resumed: true });
     } catch (e) { setRenameError(plainError(e)); } finally { setRestarting(false); }
   };
-  // Forking: a new session with this conversation so far; this one goes on as it was.
+  // Forking: a new session with this conversation, so far or up to a
+  // message (transcript.forkPoint); this one goes on as it was. From a
+  // message of the person's, that message waits in the fork's message box.
   const [forking, setForking] = useState(false);
   const canFork = !isSub && !ext && Boolean(file) && Boolean(terminal) && (agent === "claude" || agent === "codex");
-  const doFork = async () => {
+  const doFork = async (from: { at: string | null; draft: string | null } | null = null) => {
     if (!canFork || !file || forking) {
       if (!canFork) setRenameError(isSub ? "Fork the session itself, not one of its sub-agents." : "Only a running session in Sheepy can be forked.");
       return;
@@ -382,11 +407,26 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     setRenameError(null);
     try {
       const name = forkName(title);
-      const address = await core.forkSession(target.address, file, name);
+      const at = from ? from.at : transcript?.latestPoint() ?? null;
+      const address = await core.forkSession(target.address, file, name, at);
+      if (from?.draft) localStorage.setItem(`draft:${address}`, from.draft);
       core.refreshNow().catch(() => {});
       onOpenSubagent({ kind: "session", address, title: name });
     } catch (e) { setRenameError(plainError(e)); } finally { setForking(false); }
   };
+  const forkFrom = (i: number) => {
+    const p = canFork && !forking ? transcript?.forkPoint(i) : null;
+    return p ? () => doFork(p) : undefined;
+  };
+  // Where this fork begins in its conversation: after the entries through its
+  // point; at the top when the point isn't in what's shown.
+  const forkedAt = forkOf ? (forkOf.at != null && transcript?.ends?.[forkOf.at] != null ? transcript.ends[forkOf.at] : 0) : null;
+  const [openingParent, setOpeningParent] = useState(false);
+  const openParent = onOpenParent && !openingParent ? () => {
+    setOpeningParent(true);
+    onOpenParent().catch((e) => setRenameError(`Couldn't open the conversation this was forked from: ${plainError(e)}`)).finally(() => setOpeningParent(false));
+  } : undefined;
+  const forkedFrom = forkOf ? <ForkedFrom title={openingParent ? `${forkOf.title ?? "the original conversation"} (opening…)` : forkOf.title} onOpen={openParent} /> : null;
   const askRestart = () => {
     if (isSub || !file) return;
     if (status === "working" || status === "blocked") {
@@ -456,8 +496,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   });
   useEffect(() => {
     window.addEventListener("sheepy:restart-session", askRestart);
-    window.addEventListener("sheepy:fork-session", doFork);
-    return () => { window.removeEventListener("sheepy:restart-session", askRestart); window.removeEventListener("sheepy:fork-session", doFork); };
+    const fork = () => doFork();
+    window.addEventListener("sheepy:fork-session", fork);
+    return () => { window.removeEventListener("sheepy:restart-session", askRestart); window.removeEventListener("sheepy:fork-session", fork); };
   });
   const conv = useRef<HTMLDivElement>(null);
   // Just the searched-for words highlighted (where the window can; else the
@@ -626,7 +667,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         )}
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
         {canFork && (
-          <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is" aria-label="Fork this session" disabled={forking} onClick={doFork}>
+          <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." aria-label="Fork this session" disabled={forking} onClick={() => doFork()}>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="6" cy="5" r="2" /><circle cx="18" cy="5" r="2" /><circle cx="12" cy="19" r="2" /><path d="M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7M12 12v5" /></svg>
           </button>
         )}
@@ -708,13 +749,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           atBottomThreshold={80}
           increaseViewportBy={{ top: 800, bottom: 400 }}
           components={{
-            Header: () => (truncated ? (
-              <div className="hint center">
-                <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
-              </div>
-            ) : <div style={{ height: 12 }} />),
+            Header: () => (<>
+              {truncated ? (
+                <div className="hint center">
+                  <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
+                </div>
+              ) : <div style={{ height: 12 }} />}
+              {forkedAt === 0 && forkedFrom}
+            </>),
             Footer: () => (
               <div className="queued-list">
+                {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
                 {queuedView(pending, entries, transcript?.queue ?? [], busy).map((m: any) => (
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
@@ -733,7 +778,8 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           }}
           itemContent={(i, e) => (
             <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`} data-index={i}>
-              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} />
+              {forkedAt != null && forkedAt > 0 && forkedAt === i && forkedFrom}
+              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} onFork={forkFrom(i)} />
             </div>
           )}
           computeItemKey={(_, e) => e.key}

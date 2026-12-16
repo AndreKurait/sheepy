@@ -1047,3 +1047,11 @@ html, body, .app { background: var(--sidebar); }
 .history-btns { display: flex; gap: 2px; margin-left: -8px; flex: none; }
 .history-btns .head-btn { width: 26px; min-width: 26px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
 .history-btns .head-btn:disabled { opacity: 0.35; background: none; cursor: default; }
+
+/* A fork: a small tag on its sidebar row, and where its conversation begins
+   in its chat, linking to the one it came from. */
+.row-tag { flex: none; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; font-size: 9px; font-weight: 600; line-height: 14px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.row.on .row-tag { border-color: color-mix(in srgb, var(--fg) 18%, transparent); }
+.forked-from { display: flex; align-items: center; gap: 10px; margin: 14px 0; font-size: 12px; color: var(--muted); }
+.forked-from .line { flex: 1; height: 1px; background: var(--line); }
+.forked-from .link { font-size: 12px; }

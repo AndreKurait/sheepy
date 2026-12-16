@@ -90,8 +90,10 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
+export function Sidebar({ hosts, target, logs, forked, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
+  // The addresses of sessions that are forks of another (lib/forks.js).
+  forked?: Set<string>;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
   elsewhere?: Record<string, any[]>;
@@ -241,6 +243,7 @@ export function Sidebar({ hosts, target, logs, onSelect, onRegroup, unread = () 
                 {/* One sign per row: a dot only while it works or needs you; unread is bold. */}
                 {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
+                {forked?.has(s.address) && !isClosing && <span className="row-tag" title="A fork of another conversation">Forked</span>}
                 {isNew && <span className="unread-dot" aria-label="Unread" />}
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
