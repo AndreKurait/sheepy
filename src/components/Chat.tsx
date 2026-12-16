@@ -218,6 +218,15 @@ function EntryView({ e, subagents, onOpenSubagent, words, onFork }: { e: Entry; 
   }
 }
 
+// The conversation list's header and footer: the same components every
+// render (made anew each time, the list would remount them and measure
+// again), their content passed in.
+type ListParts = { header: React.ReactNode; footer: React.ReactNode };
+const LIST_PARTS = {
+  Header: ({ context }: { context?: ListParts }) => <>{context?.header}</>,
+  Footer: ({ context }: { context?: ListParts }) => <>{context?.footer}</>,
+};
+
 export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
   target: Target; terminal: Terminal | null;
   // The names sessions have now: a fork's name is one that isn't taken.
@@ -756,9 +765,14 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           followOutput={(bottom) => (bottom ? "smooth" : false)}
           atBottomStateChange={setAtBottom}
           atBottomThreshold={80}
-          increaseViewportBy={{ top: 800, bottom: 400 }}
-          components={{
-            Header: () => (<>
+          // Drawn well ahead, above most: a fast scroll up (WebKit scrolls
+          // ahead of what's drawn) doesn't come to blank space.
+          increaseViewportBy={{ top: 3000, bottom: 800 }}
+          minOverscanItemCount={{ top: 12, bottom: 4 }}
+          defaultItemHeight={120}
+          components={LIST_PARTS}
+          context={{
+            header: (<>
               {truncated ? (
                 <div className="hint center">
                   <button className="link" disabled={earlier} onClick={() => loadEarlier()}>{earlier ? "Loading earlier messages…" : "Load earlier messages"}</button>
@@ -766,7 +780,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
               ) : <div style={{ height: 12 }} />}
               {forkedAt === 0 && forkedFrom}
             </>),
-            Footer: () => (
+            footer: (
               <div className="queued-list">
                 {forkedAt != null && forkedAt > 0 && forkedAt >= entries.length && forkedFrom}
                 {queuedView(pending, entries, transcript?.queue ?? [], busy).map((m: any) => (

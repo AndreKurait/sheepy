@@ -24,12 +24,14 @@ vi.mock("react-virtuoso", async () => {
   const React = await import("react");
   const Virtuoso = React.forwardRef(function Virtuoso(props: any, ref: any) {
     React.useImperativeHandle(ref, () => ({ scrollToIndex() {}, scrollTo() {}, scrollBy() {} }));
-    const { data = [], itemContent, components = {}, className } = props;
+    const { data = [], itemContent, components = {}, className, context } = props;
     const { Header, Footer } = components;
+    // What it was last given, for tests of how the list is set up.
+    (globalThis as any).__virtuoso = props;
     return React.createElement("div", { className, "data-virtuoso-scroller": true },
-      Header ? React.createElement(Header) : null,
+      Header ? React.createElement(Header, { context }) : null,
       data.map((item: any, i: number) => React.createElement("div", { key: i }, itemContent(i, item))),
-      Footer ? React.createElement(Footer) : null);
+      Footer ? React.createElement(Footer, { context }) : null);
   });
   return { Virtuoso };
 });
