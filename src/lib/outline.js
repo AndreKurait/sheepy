@@ -34,3 +34,14 @@ export function currentOf(items, top) {
   }
   return at;
 }
+
+/**
+ * How to go to a prompt `distance` px from the top of a view `height` px
+ * tall: "glide" (a smooth scroll) when it's near, within two and a half
+ * views either way, else "fade" (out, there, in: a long scroll through
+ * messages not drawn yet can't be smooth). Not drawn yet (null): "fade".
+ */
+export function jumpKind(distance, height) {
+  if (distance == null || !Number.isFinite(distance) || !(height > 0)) return distance === 0 ? "glide" : "fade";
+  return Math.abs(distance) <= height * 2.5 ? "glide" : "fade";
+}

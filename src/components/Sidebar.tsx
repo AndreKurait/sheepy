@@ -8,6 +8,7 @@ import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
 import { nestForks } from "../lib/forks.js";
+import { feature } from "../lib/features.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon } from "./icons";
@@ -258,7 +259,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 <span className="row-x" title="Close this session…" aria-label={`Close ${s.title}`}
                   {...pressable(() => closeSessions([s], `“${s.title}”`))}><CloseIcon size={11} /></span>
               </button>
-              {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
+              {on && logs[s.address] && s.agent !== "codex" && feature("sidebarSubagents") && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
           );
         })}</div>}

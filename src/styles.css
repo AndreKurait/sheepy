@@ -1109,3 +1109,22 @@ html, body, .app { background: var(--sidebar); }
    sits and its name. */
 .sidebar { container-type: inline-size; container-name: sidebar; }
 @container sidebar (max-width: 250px) { .row-tag { display: none; } }
+
+/* Motion: quick and quiet. Reduced motion turns it all off (above). */
+.virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }
+.conversation.fading .virtuoso { opacity: 0; }
+@keyframes chat-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+/* A prompt gone to from the outline glows a moment. */
+.entry.landed .bubble, .entry.landed .msg-row.theirs { animation: landed 1.6s ease-out; border-radius: 18px; }
+@keyframes landed {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 45%, transparent); }
+  18% { box-shadow: 0 0 0 6px color-mix(in srgb, var(--accent) 28%, transparent); }
+  100% { box-shadow: 0 0 0 10px transparent; }
+}
+.row, .window-head, .host-head, .outline-item, .head-btn, .to-latest { transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease; }
+.window-rows { animation: rows-in 0.18s ease-out; }
+@keyframes rows-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
+.palette { animation: pop-in 0.14s ease-out; transform-origin: top center; }
+@keyframes pop-in { from { opacity: 0; transform: scale(0.985) translateY(-4px); } to { opacity: 1; transform: none; } }
+.to-latest { animation: fade-in 0.16s ease-out; }
+@keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }

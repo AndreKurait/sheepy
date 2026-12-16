@@ -4,7 +4,7 @@ import { ChevronIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
-import { outlineOf, currentOf } from "../lib/outline.js";
+import { outlineOf, currentOf, jumpKind } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
@@ -311,15 +311,20 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const list = useRef<VirtuosoHandle>(null);
   // Entering a conversation: at its latest message. Rows are measured as they
   // draw, so the end moves for a moment; go there again once it has settled.
+  // Once the person scrolls or goes somewhere, the going again stops: it
+  // would take them back to the end.
   const landedFor = useRef<string | null>(null);
+  const settling = useRef<number[]>([]);
+  const stopSettling = useCallback(() => { settling.current.forEach((t) => clearTimeout(t)); settling.current = []; }, []);
   useEffect(() => {
     if (loading || !entries.length || landedFor.current === file) return;
     landedFor.current = file;
+    stopSettling();
     const end = () => list.current?.scrollToIndex({ index: "LAST", align: "end" });
     // Not cleared when more lines arrive meanwhile (that reruns this effect);
     // after the chat closes, list.current is null and they do nothing.
-    [50, 250, 700].forEach((ms) => setTimeout(end, ms));
-  }, [loading, entries.length, file]);
+    settling.current = [50, 250, 700].map((ms) => window.setTimeout(end, ms));
+  }, [loading, entries.length, file, stopSettling]);
   const [atBottom, setAtBottom] = useState(true);
   // The outline: the person's prompts, and the one the view is in (the
   // first message showing at the top of the list).
@@ -339,10 +344,41 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     };
     const onScroll = () => { if (!frame) frame = requestAnimationFrame(find); };
     scroller.addEventListener("scroll", onScroll, { passive: true });
+    // The person scrolling themselves (not the list settling): stop going to the end.
+    const moved = ["wheel", "touchmove", "keydown", "pointerdown"];
+    moved.forEach((ev) => scroller.addEventListener(ev, stopSettling, { passive: true }));
     onScroll();
-    return () => { scroller.removeEventListener("scroll", onScroll); cancelAnimationFrame(frame); };
-  }, [scroller, entries.length]);
-  const jumpTo = useCallback((index: number) => list.current?.scrollToIndex({ index, align: "start", behavior: "auto" }), []);
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      moved.forEach((ev) => scroller.removeEventListener(ev, stopSettling));
+      cancelAnimationFrame(frame);
+    };
+  }, [scroller, entries.length, stopSettling]);
+  // Going to a prompt from the outline: a smooth scroll when it's near; else
+  // the conversation fades out, goes there, and fades back in. Either way
+  // the prompt glows a moment where it lands.
+  const [landed, setLanded] = useState<number | null>(null);
+  const [fading, setFading] = useState(false);
+  const jumpTo = useCallback((index: number) => {
+    stopSettling();
+    const el = scroller?.querySelector<HTMLElement>(`.entry[data-index="${index}"]`);
+    const distance = el && scroller ? el.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null;
+    const land = () => {
+      setLanded(index);
+      window.setTimeout(() => setLanded((l) => (l === index ? null : l)), 1600);
+    };
+    if (jumpKind(distance, scroller?.clientHeight ?? 0) === "glide") {
+      list.current?.scrollToIndex({ index, align: "start", behavior: "smooth", offset: -12 });
+      land();
+      return;
+    }
+    setFading(true);
+    window.setTimeout(() => {
+      list.current?.scrollToIndex({ index, align: "start", behavior: "auto", offset: -12 });
+      // Back in once it's drawn there.
+      requestAnimationFrame(() => requestAnimationFrame(() => { setFading(false); land(); }));
+    }, 140);
+  }, [scroller, stopSettling]);
   const status = terminal ? statusOf(terminal) : "idle";
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
@@ -766,7 +802,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           {truncated && <span className="find-note">Searches what's loaded</span>}
         </div>
       )}
-      {showTerminal ? <TerminalView address={target.address} /> : (<div className="conversation" ref={conv}>
+      {showTerminal ? <TerminalView address={target.address} /> : (<div className={`conversation ${fading ? "fading" : ""}`} ref={conv}>
         {!isSub && !ext && <QuoteLayer root={conv} onAdd={notes.add} />}
         {(locateError || error || renameError) && <div className="banner">{error ?? locateError ?? renameError}</div>}
         {loading && file && <div className="hint center">Loading…</div>}
@@ -825,7 +861,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
             ),
           }}
           itemContent={(i, e) => (
-            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""}`} data-index={i}>
+            <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""} ${landed === i ? "landed" : ""}`} data-index={i}>
               {forkedAt != null && forkedAt > 0 && forkedAt === i && forkedFrom}
               <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} onFork={forkFrom(i)} />
             </div>
