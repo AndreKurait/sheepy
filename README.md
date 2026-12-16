@@ -38,7 +38,8 @@ for it. Downloading the zip from the releases page by hand, run
 
 ## Using it
 
-- **Sidebar**: sessions by host, then group (drag a session onto a group;
+- **Sidebar**: sessions by host, then group, nested under it; a fork sits
+  under the session it came from (drag a session onto a group;
   double-click a group to rename it; drag groups to reorder). Hover a host
   for its CPU, memory and disk. Hide the sidebar with ⌃⌘S, resize it by
   dragging its edge.
@@ -54,6 +55,9 @@ for it. Downloading the zip from the releases page by hand, run
   card, or type your own answer. Stop with Esc. ⌘F finds in the
   conversation; select text to quote it with a comment. The header shows the
   model and effort, and for Claude Code changes them (`/model`, `/effort`).
+- **Outline**: hover the conversation, then the ticks at its right edge,
+  for a list of your prompts; the one in view is marked, and clicking one
+  goes to it.
 - **Files** an agent names are links: they open beside the conversation,
   Markdown drawn as GitHub draws it, redrawn as the file changes.
 - **Comments on a file**: select text in it and *Comment*. Drafts are kept

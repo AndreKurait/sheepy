@@ -50,7 +50,9 @@ const conversation = (address = "t1", records = [say("u1", "Find the slow query"
 // The conversation's own log is followed (not just the helper's events),
 // so what's sent for it is taken.
 const following = (address: string) => waitFor(() => expect(callsOf("follow").some((c: any) => c.id === `session:${address}` && !c.plain)).toBe(true));
-const rowOf = (text: string) => screen.getByText(text).closest(".msg-row") as HTMLElement;
+// The conversation's own messages, not the outline's list of prompts.
+const NOT_OUTLINE = { ignore: "script, style, .outline *" };
+const rowOf = (text: string) => screen.getByText(text, NOT_OUTLINE).closest(".msg-row") as HTMLElement;
 
 describe("forking from a point in the conversation", () => {
   it("a reply forks through it; the header's Fork, from the latest reply", async () => {
@@ -74,7 +76,7 @@ describe("forking from a point in the conversation", () => {
     fireEvent.click(await side().findByText("Tune cache"));
     await following("t1");
     conversation();
-    await screen.findByText("Fix it");
+    await screen.findByText("Fix it", NOT_OUTLINE);
     expect(within(rowOf("Find the slow query")).queryByRole("button", { name: "Fork" })).toBeNull();
     fireEvent.click(within(rowOf("Fix it")).getByRole("button", { name: "Fork" }));
     await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a1" }]));
@@ -168,7 +170,7 @@ describe("a fork, shown as one", () => {
     fireEvent.click(await side().findByText("Brie Otter (fork)"));
     await following("devdesk/t2");
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u3", "Try an index instead")]);
-    await screen.findByText("Try an index instead");
+    await screen.findByText("Try an index instead", NOT_OUTLINE);
     const divider = document.querySelector(".forked-from") as HTMLElement;
     expect(divider.textContent).toMatch(/Forked from Brie Otter/);
     // After the reply it was forked through, before the fork's own messages.
