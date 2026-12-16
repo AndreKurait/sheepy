@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { isNarrow } from "../lib/placeholder.js";
-import { ChevronIcon, TerminalIcon } from "./icons";
+import { CheckIcon, ChevronIcon, CopyIcon, ForkIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { Outline } from "./Outline";
@@ -199,8 +199,9 @@ function PlainText({ text, words }: { text: string; words?: string[] }) {
 }
 
 /**
- * A message's actions, shown on hover: copy it (its text as written,
- * Markdown included), and fork the conversation from it when it can be.
+ * A message's actions, shown on hover as icons: copy it (its text as
+ * written, Markdown included; a check once copied), and fork the
+ * conversation from it when it can be.
  */
 function MessageActions({ text, side, onFork }: { text: string; side: "mine" | "theirs"; onFork?: () => void }) {
   const [copied, setCopied] = useState(false);
@@ -208,11 +209,11 @@ function MessageActions({ text, side, onFork }: { text: string; side: "mine" | "
     <div className={`msg-actions ${side}`}>
       {onFork && (
         <button title={side === "mine" ? "Fork from before this message: a new session with the conversation up to here, this message in its message box" : "Fork from here: a new session with the conversation up to this reply"}
-          onClick={onFork}>Fork</button>
+          aria-label="Fork" onClick={onFork}><ForkIcon size={13} /></button>
       )}
-      <button className={copied ? "done" : ""} title="Copy this message"
+      <button className={copied ? "done" : ""} title={copied ? "Copied" : "Copy this message"} aria-label={copied ? "Copied" : "Copy"}
         onClick={async () => { await copyToClipboard(text); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
-        {copied ? "Copied" : "Copy"}
+        {copied ? <CheckIcon size={13} /> : <CopyIcon size={13} />}
       </button>
     </div>
   );
@@ -787,7 +788,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
         {moving && !helper && !ended && <span className="chat-sub" role="status">{moving}</span>}
         {canFork && (
           <button className="head-btn" title="Fork: a new session with this conversation so far; this one goes on as it is. To fork from earlier, use Fork on a message." aria-label="Fork this session" disabled={forking} onClick={() => doFork()}>
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round"><circle cx="6" cy="5" r="2" /><circle cx="18" cy="5" r="2" /><circle cx="12" cy="19" r="2" /><path d="M6 7v2a3 3 0 0 0 3 3h6a3 3 0 0 0 3-3V7M12 12v5" /></svg>
+            <ForkIcon />
           </button>
         )}
         {forking && <span className="chat-sub" role="status">Forking…</span>}

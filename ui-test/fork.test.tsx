@@ -56,6 +56,34 @@ const following = (address: string) => waitFor(() => expect(callsOf("follow").so
 const NOT_OUTLINE = { ignore: "script, style, .outline *" };
 const rowOf = (text: string) => screen.getByText(text, NOT_OUTLINE).closest(".msg-row") as HTMLElement;
 
+describe("a message's actions", () => {
+  it("are icons, named for what they do; Copy copies the message and shows a check", async () => {
+    localStorage.removeItem("target");
+    serve();
+    const wrote: string[] = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (t: string) => { wrote.push(t); } } });
+    render(<App />);
+    fireEvent.click(await side().findByText("Tune cache"));
+    await following("t1");
+    conversation();
+    await screen.findByText("It's the join on orders.");
+    const actions = rowOf("It's the join on orders.").querySelector(".msg-actions") as HTMLElement;
+    const fork = within(actions).getByRole("button", { name: "Fork" });
+    const copy = within(actions).getByRole("button", { name: "Copy" });
+    for (const b of [fork, copy]) {
+      expect(b.textContent).toBe("");
+      expect(b.querySelector("svg")).toBeTruthy();
+      expect(b.title).not.toBe("");
+    }
+    fireEvent.click(copy);
+    await waitFor(() => expect(within(actions).getByRole("button", { name: "Copied" })).toBeTruthy());
+    expect(wrote).toEqual(["It's the join on orders."]);
+    expect(within(actions).getByRole("button", { name: "Copied" }).classList.contains("done")).toBe(true);
+    // Back to Copy after a moment.
+    await waitFor(() => expect(within(actions).getByRole("button", { name: "Copy" })).toBeTruthy(), { timeout: 2500 });
+  });
+});
+
 describe("forking from a point in the conversation", () => {
   it("a reply forks through it; the header's Fork, from the latest reply", async () => {
     localStorage.removeItem("target");
