@@ -88,7 +88,11 @@ for it. Downloading the zip from the releases page by hand, run
   key. Drag its top edge to resize it; hiding it leaves the shell running
   until Sheepy quits.
 - **⌘K**: every action and every session. *Check setup…* reopens the setup
-  screen; *Show logs* opens Sheepy's log.
+  screen; *Show logs* opens Sheepy's log. *How long things take…* shows,
+  for each machine over the last 30 days, how long starting, resuming,
+  forking, restarting and opening sessions took: the typical time, the
+  slow one in ten, the slowest, and each step's typical time. Each one is
+  also in the log as a `timing:` line, with its steps.
 
 ## How it works
 

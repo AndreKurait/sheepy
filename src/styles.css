@@ -527,6 +527,13 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 
 /* Agent settings: a palette with a row per common setting, or the file. */
 .agent-settings { width: min(600px, 92vw); }
+.timings { width: min(720px, 94vw); }
+.timings table { width: 100%; border-collapse: collapse; font-size: 12.5px; margin: 4px 0 8px; }
+.timings th { text-align: left; font-weight: 600; color: var(--dim); font-size: 11.5px; padding: 6px 14px; border-bottom: 1px solid var(--border); }
+.timings td { padding: 7px 14px; vertical-align: top; font-variant-numeric: tabular-nums; }
+.timing-steps { font-size: 11px; color: var(--dim); margin-top: 2px; }
+.timing-failed { color: var(--blocked); }
+.timings .form-actions { padding: 8px 12px 12px; justify-content: flex-end; }
 .settings-list { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px 12px; }
 .settings-row { display: flex; align-items: center; gap: 12px; padding: 6px 2px; }
 .settings-name { flex: 1; display: flex; flex-direction: column; font-size: 13px; font-weight: 600; }

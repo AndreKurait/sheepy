@@ -8,11 +8,14 @@
 //! ending), closed, quit (ended while its machine's herdr-core kept
 //! running), lost (its terminals went with herdr-core or the machine: to
 //! reopen). And which sessions are forks of which (never forgotten: a
-//! fork names its parent as long as it's around).
+//! fork names its parent as long as it's around). And how long things
+//! took (src/timing.rs), for a month.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
+
+use crate::timing::{KINDS, Summary, Timing, summarize};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sessions (
@@ -49,6 +52,15 @@ CREATE TABLE IF NOT EXISTS forks (
   title   TEXT,
   made    INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS timings (
+  at      INTEGER NOT NULL,
+  kind    TEXT NOT NULL,
+  machine TEXT NOT NULL DEFAULT '',
+  ms      INTEGER NOT NULL,
+  steps   TEXT NOT NULL DEFAULT '[]',
+  ok      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS timings_at ON timings (at);
 "#;
 
 const STATES: [&str; 5] = ["open", "closing", "closed", "quit", "lost"];
@@ -275,6 +287,48 @@ pub fn add_fork(conn: &Connection, f: &Fork, now: i64) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Keeps a timing (of a kind in timing::KINDS).
+pub fn add_timing(conn: &Connection, t: &Timing) -> Result<(), String> {
+    if !KINDS.contains(&t.kind.as_str()) {
+        return Err(format!("not a kind of timing: {}", t.kind));
+    }
+    let steps = serde_json::to_string(&t.steps).map_err(|e| e.to_string())?;
+    conn.execute(
+        "INSERT INTO timings (at, kind, machine, ms, steps, ok) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            t.at,
+            t.kind,
+            machine_key(&t.machine),
+            t.ms as i64,
+            steps,
+            t.ok
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// The timings since `since` (Unix ms), oldest first.
+pub fn timings(conn: &Connection, since: i64) -> rusqlite::Result<Vec<Timing>> {
+    let mut q = conn.prepare(
+        "SELECT at, kind, machine, ms, steps, ok FROM timings WHERE at >= ?1 ORDER BY at",
+    )?;
+    let rows = q.query_map([since], |r| {
+        let machine: String = r.get(2)?;
+        let steps: String = r.get(4)?;
+        let ms: i64 = r.get(3)?;
+        Ok(Timing {
+            at: r.get(0)?,
+            kind: r.get(1)?,
+            machine: (!machine.is_empty()).then_some(machine),
+            ms: ms.max(0) as u64,
+            steps: serde_json::from_str(&steps).unwrap_or_default(),
+            ok: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
 /// Sessions no longer open and unchanged since `before` are forgotten,
 /// and events older than `events_before`.
 pub fn prune(conn: &Connection, before: i64, events_before: i64) -> rusqlite::Result<usize> {
@@ -283,6 +337,7 @@ pub fn prune(conn: &Connection, before: i64, events_before: i64) -> rusqlite::Re
         [before],
     )?;
     conn.execute("DELETE FROM events WHERE at < ?1", [events_before])?;
+    conn.execute("DELETE FROM timings WHERE at < ?1", [events_before])?;
     Ok(n)
 }
 
@@ -365,6 +420,29 @@ pub fn store_forks(store: tauri::State<'_, Store>) -> Result<Vec<Fork>, String> 
 #[tauri::command]
 pub fn store_fork(store: tauri::State<'_, Store>, fork: Fork) -> Result<(), String> {
     with(&store, |c| add_fork(c, &fork, now_ms()))
+}
+
+/// Keeps a timing, if the store is there (nothing is lost but the timing
+/// when it isn't).
+pub fn keep_timing(store: &Store, t: &Timing) {
+    if let Err(e) = with(store, |c| add_timing(c, t)) {
+        log::debug!("couldn't keep a timing: {e}");
+    }
+}
+
+pub fn now() -> i64 {
+    now_ms()
+}
+
+/// How long things took over the last month, summed up.
+#[tauri::command]
+pub fn store_timings(store: tauri::State<'_, Store>) -> Result<Vec<Summary>, String> {
+    with(&store, |c| {
+        let since = now_ms() - 30 * 24 * 3600 * 1000;
+        timings(c, since)
+            .map(|t| summarize(&t))
+            .map_err(|e| e.to_string())
+    })
 }
 
 #[cfg(test)]
@@ -598,5 +676,61 @@ mod tests {
         let c = open(&path).unwrap();
         assert_eq!(load(&c).unwrap()[0].state, "lost");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn timing(kind: &str, machine: Option<&str>, at: i64, ms: u64, ok: bool) -> Timing {
+        Timing {
+            at,
+            kind: kind.into(),
+            machine: machine.map(String::from),
+            ms,
+            steps: vec![
+                ("start".into(), 100),
+                ("ready".into(), ms.saturating_sub(100)),
+            ],
+            ok,
+        }
+    }
+
+    #[test]
+    fn timings_are_kept_with_their_steps_and_read_back_since_a_time() {
+        let c = mem();
+        add_timing(&c, &timing("new", None, 10, 3000, true)).unwrap();
+        add_timing(&c, &timing("new", Some("devdesk"), 20, 1600, true)).unwrap();
+        add_timing(&c, &timing("fork", None, 30, 20000, false)).unwrap();
+        let all = timings(&c, 0).unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].machine, None, "this computer: no machine");
+        assert_eq!(all[1].machine.as_deref(), Some("devdesk"));
+        assert_eq!(
+            all[0].steps,
+            vec![("start".to_string(), 100), ("ready".to_string(), 2900)]
+        );
+        assert!(!all[2].ok);
+        let later: Vec<i64> = timings(&c, 20).unwrap().iter().map(|t| t.at).collect();
+        assert_eq!(later, vec![20, 30]);
+    }
+
+    #[test]
+    fn a_timing_of_no_known_kind_is_refused() {
+        let c = mem();
+        assert!(add_timing(&c, &timing("teleport", None, 1, 5, true)).is_err());
+        assert!(add_timing(&c, &timing("", None, 1, 5, true)).is_err());
+        assert!(timings(&c, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn steps_that_dont_read_are_none_and_old_timings_go_with_old_events() {
+        let c = mem();
+        c.execute(
+            "INSERT INTO timings (at, kind, machine, ms, steps, ok) VALUES (5, 'open', '', 40, 'not json', 1)",
+            [],
+        )
+        .unwrap();
+        add_timing(&c, &timing("open", None, 2000, 40, true)).unwrap();
+        assert!(timings(&c, 0).unwrap()[0].steps.is_empty());
+        prune(&c, 0, 1000).unwrap();
+        let left: Vec<i64> = timings(&c, 0).unwrap().iter().map(|t| t.at).collect();
+        assert_eq!(left, vec![2000]);
     }
 }

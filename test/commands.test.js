@@ -63,3 +63,9 @@ test("moving a session between its terminal and Sheepy's chat is in ⌘K, found 
   assert.ok(filterCommands(all, "move chat").some((c) => c.id === "move-to-chat"));
   assert.ok(filterCommands(all, "terminal").some((c) => c.id === "move-to-terminal"));
 });
+
+test("⌘K has how long things take, as an event the window opens", () => {
+  const t = commandList([], {}).find((c) => c.id === "timings");
+  assert.equal(t.title, "How long things take…");
+  assert.deepEqual(t.run, { kind: "event", name: "sheepy:timings" });
+});

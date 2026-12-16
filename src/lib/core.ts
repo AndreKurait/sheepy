@@ -116,6 +116,7 @@ export const core = {
   forkSession: (address: string, log: string, title: string, at: string | null = null) => invoke<string>("fork_session", { address, log, title, at }),
   // Which sessions are forks of which (src-tauri/src/store.rs).
   storeForks: () => invoke<any[]>("store_forks"),
+  storeTimings: () => invoke<{ kind: string; machine: string | null; count: number; failed: number; p50: number; p90: number; max: number; last: number; steps: [string, number][] }[]>("store_timings"),
   storeFork: (fork: { session: string; machine: string | null; parent: string; at: string | null; agent: string | null; cwd: string | null; title: string | null }) =>
     invoke<void>("store_fork", { fork }),
   logDir: () => invoke<string>("log_dir"),

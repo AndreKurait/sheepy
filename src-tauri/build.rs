@@ -33,6 +33,7 @@ const COMMANDS: &[&str] = &[
     "store_events",
     "store_forks",
     "store_fork",
+    "store_timings",
     "herdr_holder",
     "terminal_open",
     "terminal_input",

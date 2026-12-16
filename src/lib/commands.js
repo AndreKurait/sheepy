@@ -25,6 +25,7 @@ export function commandList(hosts, view) {
     { id: "forward", title: "Forward", group: "View", keys: "⌘]", run: { kind: "event", name: "sheepy:forward" } },
     { id: "shell", title: "Show or hide the terminal", detail: "a shell where the session runs", group: "View", keys: "⌃`", run: { kind: "event", name: "sheepy:toggle-shell" } },
     { id: "logs", title: "Show logs", group: "Help", run: { kind: "logs" } },
+    { id: "timings", title: "How long things take…", detail: "starting, resuming, forking, opening", group: "Help", run: { kind: "event", name: "sheepy:timings" } },
     { id: "setup", title: "Check setup…", group: "Help", run: { kind: "event", name: "sheepy:setup" } },
     { id: "agent-settings", title: "Agent settings…", group: "Sessions", run: { kind: "event", name: "sheepy:agent-settings" } },
     { id: "reload", title: "Reload window", group: "Help", keys: "⌘R", run: { kind: "reload" } },

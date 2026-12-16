@@ -309,7 +309,21 @@ pub fn follow(
         // After an error, the first good read says so ("ok"), so the window
         // takes the error away even when there's nothing new to show.
         let failed = std::sync::atomic::AtomicBool::new(false);
+        // How long a conversation's first page took to read (not a helper's
+        // events or a sub-agent's log, read as they are).
+        let opened = std::sync::Mutex::new((!plain).then(crate::timing::Clock::new));
         let emit = |v: Value| {
+            if v.get("first").and_then(Value::as_bool) == Some(true)
+                && let Some(mut clock) = opened.lock().ok().and_then(|mut c| c.take())
+            {
+                clock.step("read");
+                let bytes = v["to"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    .saturating_sub(v["from"].as_u64().unwrap_or(0));
+                log::info!("{task_id}: first page, {} KB", bytes / 1024);
+                crate::timing::timed(&app, "open", on.as_deref(), &Ok::<(), String>(()), &clock);
+            }
             if let Some(e) = v.get("error") {
                 log::warn!("reading {}: {}", task_id, e);
                 failed.store(true, std::sync::atomic::Ordering::Relaxed);
