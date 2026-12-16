@@ -20,6 +20,7 @@ import { AgentSettings } from "./components/AgentSettings";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
+import { newLinks, forkOf, forkedAddresses, parentAddress, sessionOf } from "./lib/forks.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -332,6 +333,37 @@ export default function App() {
     return () => clearInterval(t);
   }, [reachable.join(",")]);
   const openNow = useMemo(() => openSessions(terms, logs, found), [terms, logs, found]);
+  // Which sessions are forks of which (lib/forks.js): kept once a fork has
+  // its own id; its sidebar row says it's one, its chat links to its parent.
+  const [forks, setForks] = useState<Record<string, any>>({});
+  useEffect(() => {
+    core.storeForks().then((list) => setForks((f) => ({ ...Object.fromEntries((list ?? []).map((x: any) => [x.session, x])), ...f })))
+      .catch((e) => console.warn("couldn't read the forks", e));
+  }, []);
+  useEffect(() => {
+    const links = newLinks(terms, forks, recordsNow.current);
+    if (!links.length) return;
+    setForks((f) => ({ ...f, ...Object.fromEntries(links.map((l) => [l.session, l])) }));
+    for (const l of links) core.storeFork(l).catch((e) => console.warn("couldn't keep the fork", l.session, e));
+  }, [terms]);
+  const forked = useMemo(() => forkedAddresses(terms, logs, forks), [terms, logs, forks]);
+  // The open conversation's parent, when it's a fork: opened where it runs,
+  // else resumed (in its folder and group), as a step Back returns from.
+  const targetSession = target?.kind === "session"
+    ? (terminal ? sessionOf(terminal, logs) : records ? recordAt(records, target.address)?.session ?? null : null) : null;
+  const forkLink = target?.kind === "session" ? forkOf(targetSession, terminal, forks, records ?? {}) : null;
+  const openParent = async () => {
+    if (!forkLink) return;
+    const here = parentAddress(forkLink, openNow);
+    const r = recordsNow.current[forkLink.parent];
+    const title = r?.title ?? forkLink.title ?? "";
+    if (here) return go({ kind: "session", address: here, title: (openNow as Record<string, any>)[forkLink.parent]?.title ?? title });
+    const address = await core.resume(forkLink.machine, r?.cwd ?? forkLink.cwd ?? "", forkLink.parent, title || undefined,
+      (r?.agent ?? forkLink.agent) === "codex" ? "codex" : undefined);
+    if (r?.group) await core.setGroup(address, r.group).catch(() => {});
+    core.refreshNow().catch(() => {});
+    go({ kind: "session", address, title });
+  };
   useEffect(() => { if (facts && records) commit(observe(recordsNow.current, openNow, holders)); }, [openNow, holders, records !== null]);
   // A machine's sessions are known once discovery and its helpers' states are.
   const known = (m: string | null) => {
@@ -476,6 +508,7 @@ export default function App() {
         hosts={list}
         target={target}
         logs={logs}
+        forked={forked}
         onSelect={go}
         onRegroup={regroup}
         unread={(t) => isUnread(t, seen)}
@@ -517,6 +550,8 @@ export default function App() {
             // A session that's no longer running there (its terminal gone, or a
             // shell now): what Sheepy remembered of it, to resume it.
             ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? recordAt(records, target.address) : null}
+            forkOf={forkLink}
+            onOpenParent={openParent}
           />
           </ErrorBoundary>
         ) : (

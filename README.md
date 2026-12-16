@@ -64,7 +64,12 @@ for it. Downloading the zip from the releases page by hand, run
 - **Fork** (the header's fork button, or ⌘K): a new session with the
   conversation so far, in the same folder, machine and group, named
   "… (fork)"; the original goes on as it was (Claude Code's
-  `--fork-session`, Codex's `thread/fork`).
+  `--fork-session`, Codex's `thread/fork`). Or from any point: **Fork** on
+  a reply (hover it) forks through that reply (Codex: through its turn);
+  on a message of yours, from before it, with the message in the fork's
+  message box to send again or change. A fork's sidebar row says
+  **Forked**, and its chat shows where it began, linking to the
+  conversation it came from (resumed if it isn't running any more).
 - **Sub-agents** fold under their session to the running ones; unfold for
   the newest, or all.
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a

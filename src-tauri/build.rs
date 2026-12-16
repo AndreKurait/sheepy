@@ -31,6 +31,8 @@ const COMMANDS: &[&str] = &[
     "store_sessions",
     "store_apply",
     "store_events",
+    "store_forks",
+    "store_fork",
     "herdr_holder",
     "terminal_open",
     "terminal_input",

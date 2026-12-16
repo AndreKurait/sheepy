@@ -40,6 +40,8 @@
     "allow-store-sessions",
     "allow-store-apply",
     "allow-store-events",
+    "allow-store-forks",
+    "allow-store-fork",
     "allow-herdr-holder",
     "allow-terminal-open",
     "allow-terminal-input",

@@ -27,7 +27,10 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].turn, 3, "finished turns, for unread");
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
-  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1 });
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1 });
+  const fork = withHelperStates([ts[1]], { "": [{ key: "bbbb2222", fork: "p1", fork_at: "T1" }] })[0].helper;
+  assert.equal(fork.fork, "p1", "a fork names the session it came from");
+  assert.equal(fork.forkAt, "T1", "and where in it");
   assert.equal(got[1].status.state, "working");
   assert.equal(got[1].title, "Run tests");
   assert.equal(got[2], ts[2], "other terminals as they were");

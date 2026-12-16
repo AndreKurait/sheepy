@@ -711,10 +711,21 @@ async fn restart_session(
 /// Forks a session: a new one in Sheepy's chat with its conversation so far
 /// (Claude Code's --fork-session, Codex's thread/fork), in the same folder,
 /// machine and group, named `title`. The original goes on as it was.
-/// `log`: the session's log, whose name is its id. The new address.
+/// `log`: the session's log, whose name is its id. `at`: where in the
+/// conversation to fork from (a Claude Code reply's uuid, a Codex turn's
+/// id), else all of it. The new address.
 #[tauri::command]
-async fn fork_session(address: String, log: String, title: String) -> Result<String, String> {
+async fn fork_session(
+    address: String,
+    log: String,
+    title: String,
+    at: Option<String>,
+) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    let at = at.filter(|a| !a.is_empty());
+    if at.as_deref().is_some_and(|a| !valid_point(a)) {
+        return Err("not a point in the conversation".into());
+    }
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
     let machine = hc::machine_of(&address).map(String::from);
@@ -734,7 +745,7 @@ async fn fork_session(address: String, log: String, title: String) -> Result<Str
         agent,
         &session,
         name.as_deref(),
-        true,
+        Some(at.as_deref().unwrap_or("")),
     )
     .await?;
     if let Err(e) = agentd::wait_ready(machine.as_deref(), &key, 20).await {
@@ -998,7 +1009,7 @@ async fn resume(
             kind,
             &session,
             None,
-            false,
+            None,
         )
         .await
         {
@@ -1019,6 +1030,12 @@ async fn resume(
 /// A conversation's id as the agents make them: letters, digits, dashes.
 fn valid_session_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A point to fork a conversation from: a message's or a turn's id (a
+/// uuid), never one that reads as an option.
+fn valid_point(s: &str) -> bool {
+    s.len() <= 64 && !s.starts_with('-') && valid_session_id(s)
 }
 
 /// Resumes a session in a terminal of its own (its agent's own screen).
@@ -1334,7 +1351,8 @@ async fn start_helper(
     agent: Agent,
     session: &str,
     title: Option<&str>,
-    fork: bool,
+    // A fork (Some): of the whole conversation (""), or through a point in it.
+    fork: Option<&str>,
 ) -> Result<(String, String), String> {
     let program = agent_argv(machine, agent).await;
     let key = agentd::new_key();
@@ -1372,10 +1390,13 @@ async fn start_helper(
         None,
         None,
         // A resumed conversation keeps the name in its log; a fork has its own.
-        if fork { title } else { None },
+        if fork.is_some() { title } else { None },
     ));
-    if fork {
+    if let Some(at) = fork {
         args.extend(["--fork".into(), "1".into()]);
+        if !at.is_empty() {
+            args.extend(["--fork-at".into(), at.into()]);
+        }
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
@@ -1428,7 +1449,7 @@ async fn agent_restart(
         kind,
         &session,
         title.as_deref(),
-        false,
+        None,
     )
     .await?;
     log::info!("restarted {address}'s helper on this Sheepy's: {new}");
@@ -1505,7 +1526,7 @@ async fn agent_from_terminal(
         kind,
         &session,
         title.as_deref(),
-        false,
+        None,
     )
     .await?;
     log::info!(
@@ -1881,6 +1902,8 @@ pub fn run() {
             store::store_sessions,
             store::store_apply,
             store::store_events,
+            store::store_forks,
+            store::store_fork,
             herdr_holder,
             pty::terminal_open,
             pty::terminal_input,
@@ -1923,6 +1946,16 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_fork_point_is_an_id() {
+        assert!(valid_point("ce8d6c6f-2c24-47b2-81a4-87101703756b"));
+        assert!(valid_point("01a251ba-8ede-7d11-979c-5c31e566a22b"));
+        assert!(!valid_point(""));
+        assert!(!valid_point("--model"), "not an option");
+        assert!(!valid_point("a b"));
+        assert!(!valid_point(&"a".repeat(65)));
+    }
+
     #[test]
     fn a_session_name_is_one_short_line_never_an_option() {
         assert_eq!(

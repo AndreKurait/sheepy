@@ -7,7 +7,8 @@
 //! States: open (running), closing (closed in Sheepy, its terminal still
 //! ending), closed, quit (ended while its machine's herdr-core kept
 //! running), lost (its terminals went with herdr-core or the machine: to
-//! reopen).
+//! reopen). And which sessions are forks of which (never forgotten: a
+//! fork names its parent as long as it's around).
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,16 @@ CREATE TABLE IF NOT EXISTS events (
   why        TEXT
 );
 CREATE INDEX IF NOT EXISTS events_session ON events (session, at);
+CREATE TABLE IF NOT EXISTS forks (
+  session TEXT PRIMARY KEY,
+  machine TEXT NOT NULL DEFAULT '',
+  parent  TEXT NOT NULL,
+  at      TEXT,
+  agent   TEXT,
+  cwd     TEXT,
+  title   TEXT,
+  made    INTEGER NOT NULL DEFAULT 0
+);
 "#;
 
 const STATES: [&str; 5] = ["open", "closing", "closed", "quit", "lost"];
@@ -77,6 +88,22 @@ pub struct Event {
     pub from: Option<String>,
     pub to: String,
     pub why: Option<String>,
+}
+
+/// A fork: `session`, started from `parent`'s conversation (through `at`,
+/// a message's or a turn's id, when from a point in it), in the same folder
+/// on the same machine. `title`: the parent's name when it was forked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Fork {
+    pub session: String,
+    pub machine: Option<String>,
+    pub parent: String,
+    pub at: Option<String>,
+    pub agent: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    #[serde(default)]
+    pub made: i64,
 }
 
 pub struct Store(pub Mutex<Option<Connection>>);
@@ -201,6 +228,53 @@ pub fn apply(conn: &mut Connection, changes: &[Change], now: i64) -> Result<(), 
     tx.commit().map_err(|e| e.to_string())
 }
 
+pub fn forks(conn: &Connection) -> rusqlite::Result<Vec<Fork>> {
+    let mut q = conn.prepare(
+        "SELECT session, machine, parent, at, agent, cwd, title, made FROM forks ORDER BY made",
+    )?;
+    let rows = q.query_map([], |r| {
+        let machine: String = r.get(1)?;
+        Ok(Fork {
+            session: r.get(0)?,
+            machine: (!machine.is_empty()).then_some(machine),
+            parent: r.get(2)?,
+            at: r.get(3)?,
+            agent: r.get(4)?,
+            cwd: r.get(5)?,
+            title: r.get(6)?,
+            made: r.get(7)?,
+        })
+    })?;
+    rows.collect()
+}
+
+/// Keeps that `f.session` is a fork of `f.parent`. A session is forked once:
+/// what's known of it already stays.
+pub fn add_fork(conn: &Connection, f: &Fork, now: i64) -> Result<(), String> {
+    if f.session.trim().is_empty() || f.parent.trim().is_empty() {
+        return Err("a fork without its session or its parent".into());
+    }
+    if f.session == f.parent {
+        return Err("a session isn't a fork of itself".into());
+    }
+    conn.execute(
+        "INSERT INTO forks (session, machine, parent, at, agent, cwd, title, made)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (session) DO NOTHING",
+        params![
+            f.session,
+            machine_key(&f.machine),
+            f.parent,
+            f.at,
+            f.agent,
+            f.cwd,
+            f.title,
+            if f.made > 0 { f.made } else { now },
+        ],
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 /// Sessions no longer open and unchanged since `before` are forgotten,
 /// and events older than `events_before`.
 pub fn prune(conn: &Connection, before: i64, events_before: i64) -> rusqlite::Result<usize> {
@@ -283,9 +357,69 @@ pub fn store_events(
     })
 }
 
+#[tauri::command]
+pub fn store_forks(store: tauri::State<'_, Store>) -> Result<Vec<Fork>, String> {
+    with(&store, |c| forks(c).map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+pub fn store_fork(store: tauri::State<'_, Store>, fork: Fork) -> Result<(), String> {
+    with(&store, |c| add_fork(c, &fork, now_ms()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fork(session: &str, parent: &str) -> Fork {
+        Fork {
+            session: session.into(),
+            machine: Some("devdesk".into()),
+            parent: parent.into(),
+            at: Some("a1".into()),
+            agent: Some("claude".into()),
+            cwd: Some("/srv/shop".into()),
+            title: Some("Brie Otter".into()),
+            made: 0,
+        }
+    }
+
+    #[test]
+    fn a_fork_names_its_parent_and_keeps_what_was_first_known() {
+        let c = mem();
+        add_fork(&c, &fork("f1", "p1"), 10).unwrap();
+        let mut again = fork("f1", "p2");
+        again.title = None;
+        add_fork(&c, &again, 20).unwrap();
+        let mut local = fork("f2", "f1");
+        local.machine = None;
+        local.at = None;
+        add_fork(&c, &local, 30).unwrap();
+        let got = forks(&c).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].parent, "p1", "a session is forked once");
+        assert_eq!(got[0].title.as_deref(), Some("Brie Otter"));
+        assert_eq!(got[0].made, 10);
+        assert_eq!(got[1].machine, None, "this computer is no machine");
+        assert_eq!(got[1].at, None, "a fork of all of it");
+    }
+
+    #[test]
+    fn a_fork_needs_its_session_and_another_parent() {
+        let c = mem();
+        assert!(add_fork(&c, &fork("", "p1"), 1).is_err());
+        assert!(add_fork(&c, &fork("f1", " "), 1).is_err());
+        assert!(add_fork(&c, &fork("f1", "f1"), 1).is_err());
+        assert!(forks(&c).unwrap().is_empty());
+    }
+
+    #[test]
+    fn forks_outlive_pruning() {
+        let c = mem();
+        add_fork(&c, &fork("f1", "p1"), 1).unwrap();
+        prune(&c, i64::MAX, i64::MAX).unwrap();
+        assert_eq!(forks(&c).unwrap().len(), 1);
+    }
 
     fn rec(session: &str, state: &str) -> Record {
         Record {
