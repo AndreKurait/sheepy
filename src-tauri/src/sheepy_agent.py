@@ -27,7 +27,7 @@ import glob, json, os, subprocess, sys, threading, time
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 5
+VERSION = 6
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -783,6 +783,52 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     h.set(state="exited", **ended(h, p, refused[0] or said[0]))
 
 
+# What a shell's environment has that the agent shouldn't take: its own state.
+SHELL_ONLY = {"PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "TERM", "COLUMNS", "LINES"}
+
+
+def shell_env(timeout=10):
+    """The person's environment as their own shell makes it (an interactive
+    login shell: ~/.zshrc, ~/.bashrc and the like, where version managers put
+    node, python and the rest on PATH). Sheepy starts this helper without one,
+    so the agent, and the MCP servers it starts, would miss them. None when it
+    can't be had (no shell, or one that took too long)."""
+    if os.environ.get("SHEEPY_SHELL_ENV") == "0":
+        return None
+    shell = os.environ.get("SHELL") or ""
+    if not shell or not os.path.exists(shell):
+        return None
+    mark = "__sheepy_env_%d__" % os.getpid()
+    dump = "%s -c %s" % (sh_quote(sys.executable), sh_quote(
+        "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark, mark)))
+    try:
+        p = subprocess.Popen([shell, "-i", "-l", "-c", dump], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, universal_newlines=True, start_new_session=True)
+    except OSError:
+        return None
+    try:
+        out, _ = p.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(p.pid, 9)
+        except OSError:
+            pass
+        p.wait()
+        return None
+    parts = out.split(mark)
+    if len(parts) < 3:
+        return None
+    try:
+        env = json.loads(parts[1])
+    except ValueError:
+        return None
+    return {k: v for k, v in env.items() if k not in SHELL_ONLY and isinstance(v, str)}
+
+
+def sh_quote(s):
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
 def main(argv):
     if len(argv) < 4 or argv[1] not in ("claude", "codex"):
         sys.stderr.write("usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n]\n")
@@ -794,6 +840,9 @@ def main(argv):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
     h = Helper(os.path.expanduser(folder), agent)
+    env = shell_env()
+    if env:
+        os.environ.update(env)
     fork = bool(opts["--resume"] and opts["--fork"] == "1")
     try:
         (run_claude if agent == "claude" else run_codex)(h, os.path.expanduser(cwd), program,

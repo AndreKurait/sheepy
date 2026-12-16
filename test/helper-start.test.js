@@ -31,7 +31,7 @@ async function start(agent, script, extra = []) {
   writeFileSync(program, script);
   chmodSync(program, 0o755);
   const began = Date.now();
-  const p = spawn("python3", [HELPER, join(dir, "agent"), agent, dir, program, ...extra], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), agent, dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   let ended = false;
   p.on("exit", () => { ended = true; });
   const file = join(dir, "agent", "state");
@@ -73,7 +73,7 @@ test("Claude Code quitting as it starts, silently: exited at once, with its exit
 
 test("a program that isn't there: exited, saying so", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-start-"));
-  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, join(dir, "no-such-codex")], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, join(dir, "agent"), "codex", dir, join(dir, "no-such-codex")], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   await new Promise((r) => p.on("exit", r));
   const state = JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8"));
   assert.equal(state.state, "exited");
