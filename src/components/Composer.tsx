@@ -1,12 +1,15 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { placeholder } from "../lib/placeholder.js";
-import { core } from "../lib/core";
+import { core, machineOf } from "../lib/core";
 import { annotationMessage } from "../lib/anno.js";
 import { parsePrompt, freeTextOption, toFreeText } from "../lib/prompt.js";
 import type { Anno } from "./Annotations";
 import { slashMatches, unfinishedSlash } from "../lib/slash.js";
 import { plainError } from "../lib/errors.js";
 import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../lib/editing.js";
+import { imageFiles, readImage, withImagePaths } from "../lib/images.js";
+
+export type PastedImage = { ext: string; data: string };
 
 // The message box: Enter sends, Shift+Enter starts a new line, Escape (or
 // Stop) interrupts a working agent. What's typed and not sent is kept per
@@ -22,6 +25,10 @@ import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../l
 // make the selection bold, italic or code (again: back), and a web address
 // pasted over selected text makes a link. They edit as typing would, so ⌘Z
 // undoes them.
+//
+// Images pasted (⌘V) or dropped in go with the message, shown above it until
+// it's sent (× takes one off). Through `sendVia` they're sent as images; to
+// an agent in a terminal, they're saved on its machine and their paths added.
 // `sendVia` and `stopVia`: a session Sheepy's helper runs takes messages and
 // interruptions through it; `commands`: that agent's own slash commands.
 // `local`: commands Sheepy answers itself (in its chat, /status and the
@@ -29,7 +36,7 @@ import { continueList, indentList, toggleMark, pasteLink, applyEdit } from "../l
 export function Composer({ agent = "claude", agentName = "Claude", address, working, blocked = false, annos = [], onSentAnnos, onSent, sendVia, stopVia, commands = null, local, narrow = false }: {
   agent?: "claude" | "codex"; agentName?: string; address: string; working: boolean; blocked?: boolean; annos?: Anno[];
   onSentAnnos?: () => void; onSent?: (text: string, working: boolean) => void;
-  sendVia?: (text: string) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
+  sendVia?: (text: string, images: PastedImage[]) => Promise<void>; stopVia?: () => Promise<void>; commands?: { name: string; help: string; args?: string }[] | null;
   local?: (text: string) => boolean; narrow?: boolean;
 }) {
   const key = `draft:${address}`;
@@ -39,6 +46,15 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const box = useRef<HTMLTextAreaElement>(null);
   const [pick, setPick] = useState(0);
   const [hidden, setHidden] = useState(false);
+  const [images, setImages] = useState<(PastedImage & { id: number })[]>([]);
+  const nextImage = useRef(0);
+  const addImages = (files: File[]) => {
+    for (const f of files) {
+      readImage(f).then((img: PastedImage) => setImages((all) => [...all, { ...img, id: nextImage.current++ }]))
+        .catch((e: unknown) => setError(plainError(String(e).replace(/^Error: /, ""))));
+    }
+  };
+  useEffect(() => { setImages([]); }, [address]);
   useEffect(() => { setPick(0); setHidden(false); }, [text]);
   const suggestions = hidden || annos.length ? [] : slashMatches(agent, text, commands);
 
@@ -90,24 +106,28 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const send = async (typed?: string) => {
     // Queued annotations go with it: each quote and its comment, then what's typed.
     const message = typed ?? (annos.length ? annotationMessage(annos, text) : text.trim());
-    if (!message || sending) return;
-    if (!annos.length && local?.(message)) { setText(""); return; }
+    const pics = typed ? [] : images.map(({ ext, data }) => ({ ext, data }));
+    if ((!message && !pics.length) || sending) return;
+    if (!annos.length && !pics.length && local?.(message)) { setText(""); return; }
     // Never half a command: the agent would complete it to one of its own.
-    const unfinished = annos.length ? null : unfinishedSlash(agent, message, commands);
+    const unfinished = annos.length || pics.length ? null : unfinishedSlash(agent, message, commands);
     if (unfinished) { setError(unfinished); setHidden(false); return; }
     setSending(true);
     setError(null);
     try {
-      if (sendVia) await sendVia(message);
+      if (sendVia) await sendVia(message, pics);
       else {
+        const paths = await Promise.all(pics.map((p) => core.saveImage(machineOf(address), p.ext, p.data)));
+        const said = withImagePaths(message, paths);
         try {
-          await core.send(address, message);
+          await core.send(address, said);
         } catch (e) {
           if (!String(e).startsWith("blocked:")) throw e;
-          await answerWith(message);
+          await answerWith(said);
         }
       }
       setText("");
+      if (pics.length) setImages([]);
       onSent?.(message, working);
       if (annos.length) onSentAnnos?.();
     } catch (e) {
@@ -136,7 +156,15 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
   const stop = () => (stopVia ? stopVia() : core.interrupt(address)).catch((e) => setError(plainError(e)));
 
   return (
-    <div className="composer-wrap">
+    <div className="composer-wrap"
+      onDragOver={(e) => { if (Array.from(e.dataTransfer.types).includes("Files")) e.preventDefault(); }}
+      onDrop={(e) => {
+        const files = imageFiles(e.dataTransfer);
+        if (!files.length) return;
+        e.preventDefault();
+        addImages(files);
+        box.current?.focus();
+      }}>
       {error && <div className="banner">{error}</div>}
       {suggestions.length > 0 && (
         <div className="slash-list" role="listbox" aria-label="Slash commands">
@@ -149,6 +177,16 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
           ))}
         </div>
       )}
+      {images.length > 0 && (
+        <div className="composer-images" aria-label="Images to send">
+          {images.map((im, i) => (
+            <div key={im.id} className="composer-image">
+              <img src={`data:image/${im.ext};base64,${im.data}`} alt={`Image ${i + 1}`} />
+              <button aria-label={`Remove image ${i + 1}`} title="Remove" onClick={() => setImages((all) => all.filter((x) => x.id !== im.id))}>×</button>
+            </div>
+          ))}
+        </div>
+      )}
       <div className="composer">
         <textarea
           ref={box}
@@ -158,6 +196,13 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
           spellCheck
           onChange={(e) => setText(e.target.value)}
           onPaste={(e) => {
+            const files = imageFiles(e.clipboardData);
+            if (files.length) {
+              addImages(files);
+              // A picture copied from a page comes with its address too: not that.
+              e.preventDefault();
+              return;
+            }
             const el = e.currentTarget;
             const edit = pasteLink(el.value, el.selectionStart, el.selectionEnd, e.clipboardData.getData("text/plain"));
             if (edit) { e.preventDefault(); apply(edit); }
@@ -182,10 +227,10 @@ export function Composer({ agent = "claude", agentName = "Claude", address, work
             else if (e.key === "Escape" && working) { e.preventDefault(); stop(); }
           }}
         />
-        {working && !text.trim() && !annos.length ? (
+        {working && !text.trim() && !annos.length && !images.length ? (
           <button className="send stop" title="Stop (Esc)" onClick={stop}>■</button>
         ) : (
-          <button className="send" title="Send (Enter)" disabled={(!text.trim() && !annos.length) || sending} onClick={() => send()}>↑</button>
+          <button className="send" title="Send (Enter)" disabled={(!text.trim() && !annos.length && !images.length) || sending} onClick={() => send()}>↑</button>
         )}
       </div>
     </div>

@@ -54,3 +54,9 @@ test("a message already in the conversation isn't queued, whatever the log's que
   const view = queuedView([], entries, ["could the bullet points become a narrative paragraph", "Even the scope part"], true);
   assert.deepEqual(view.map((v) => v.text), ["Even the scope part"]);
 });
+
+test("a message with a pasted image's path is taken when Claude Code logs it with the image instead", () => {
+  const pending = [{ id: "p1", text: "what's this? /Users/me/.sheepy/images/pasted-17.png", at: 0, working: true }];
+  assert.equal(queuedView(pending, [], []).length, 1);
+  assert.deepEqual(queuedView(pending, [user("what's this?")], []), []);
+});

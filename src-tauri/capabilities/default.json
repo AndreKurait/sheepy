@@ -32,6 +32,7 @@
     "allow-discover",
     "allow-codex-tasks",
     "allow-agent-command",
+    "allow-save-image",
     "allow-agent-states",
     "allow-agent-events",
     "allow-agent-to-terminal",

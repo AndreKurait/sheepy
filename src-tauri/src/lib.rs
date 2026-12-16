@@ -1525,6 +1525,53 @@ async fn start_helper(
     Ok((started(&out, machine, None)?, key))
 }
 
+/// The extension a pasted image is saved with: only pictures' own.
+fn image_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("png"),
+        "jpg" | "jpeg" => Some("jpeg"),
+        "gif" => Some("gif"),
+        "webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+const SAVE_IMAGE: &str = r#"mkdir -p "$HOME/.sheepy/images" && cat > "$HOME/.sheepy/images/$1" && echo "$HOME/.sheepy/images/$1""#;
+
+/// Saves an image pasted into a session's message box (`data`: base64) on
+/// that session's machine, for an agent in a terminal to read: its path.
+#[tauri::command]
+async fn save_image(machine: Option<String>, ext: String, data: String) -> Result<String, String> {
+    use base64::Engine;
+    let ext = image_ext(&ext).ok_or("not an image")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|_| "not an image".to_string())?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let name = format!("pasted-{stamp}.{ext}");
+    match machine.as_deref() {
+        None => {
+            let home = std::env::var("HOME").map_err(|_| "no home folder".to_string())?;
+            let dir = std::path::Path::new(&home).join(".sheepy").join("images");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join(&name);
+            std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+            Ok(path.to_string_lossy().into_owned())
+        }
+        Some(m) => {
+            let code =
+                hc::exec_with_input(m, &["sh", "-c", SAVE_IMAGE, "sh", &name], &bytes, 60).await?;
+            if code != 0 {
+                return Err(format!("couldn't save the image on {m}"));
+            }
+            Ok(format!("~/.sheepy/images/{name}"))
+        }
+    }
+}
+
 /// A command for the helper running a session (send, answer, interrupt,
 /// model, effort, mode, stop).
 #[tauri::command]
@@ -2016,6 +2063,7 @@ pub fn run() {
             discover,
             codex_tasks,
             agent_command,
+            save_image,
             agent_states,
             agent_events,
             agent_to_terminal,
@@ -2078,6 +2126,15 @@ mod tests {
         assert!(!valid_point("--model"), "not an option");
         assert!(!valid_point("a b"));
         assert!(!valid_point(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn a_pasted_image_keeps_only_a_pictures_extension() {
+        assert_eq!(super::image_ext("PNG"), Some("png"));
+        assert_eq!(super::image_ext("jpg"), Some("jpeg"));
+        assert_eq!(super::image_ext("webp"), Some("webp"));
+        assert_eq!(super::image_ext("sh"), None);
+        assert_eq!(super::image_ext("png/../../x"), None);
     }
 
     #[test]

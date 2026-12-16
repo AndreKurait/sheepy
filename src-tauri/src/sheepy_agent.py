@@ -27,7 +27,7 @@ import glob, json, os, subprocess, sys, threading, time
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 3
+VERSION = 4
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -361,7 +361,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     naming["named"] = True
                     h.set(title=content[8:].strip())
                 if cmd.get("images"):
-                    content = [{"type": "text", "text": content}] + [
+                    content = ([{"type": "text", "text": content}] if content else []) + [
                         {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
                         for i in cmd["images"]]
                 send({"type": "user", "message": {"role": "user", "content": content}})
@@ -431,6 +431,23 @@ CODEX_ASKS = {
 }
 
 
+IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
+
+
+def save_images(folder, images):
+    """Pasted images, as files in this session's folder: Codex takes a path."""
+    import base64
+    paths = []
+    for i in images or []:
+        ext = i.get("ext") if i.get("ext") in IMAGE_EXTS else "png"
+        os.makedirs(os.path.join(folder, "images"), exist_ok=True)
+        path = os.path.join(folder, "images", "%d-%d.%s" % (time.time() * 1000, len(paths), ext))
+        with open(path, "wb") as f:
+            f.write(base64.b64decode(i.get("data") or ""))
+        paths.append(path)
+    return paths
+
+
 def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, fork_at=None):
     p = subprocess.Popen([program, "app-server"], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, universal_newlines=True, bufsize=1)
@@ -455,8 +472,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         pending[seq[0]] = what or method
         write({"jsonrpc": "2.0", "id": seq[0], "method": method, "params": params})
 
-    def start_turn(text):
-        params = {"threadId": thread[0], "input": [{"type": "text", "text": text}]}
+    def start_turn(text, images=()):
+        inputs = [{"type": "text", "text": text}] if text else []
+        params = {"threadId": thread[0], "input": inputs + [{"type": "localImage", "path": i} for i in images]}
         if settings["model"]:
             params["model"] = settings["model"]
         if settings["effort"]:
@@ -466,8 +484,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
     def next_turn():
         if queue and turn[0] is None and thread[0]:
-            start_turn(queue.pop(0))
-            h.emit("queue", texts=list(queue))
+            text, images = queue.pop(0)
+            start_turn(text, images)
+            h.emit("queue", texts=[t for t, _ in queue])
 
     def read():
         for line in p.stdout:
@@ -577,14 +596,15 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     else:
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
                     continue
-                if first[0] and not h.state.get("title"):
+                images = save_images(h.dir, cmd.get("images"))
+                if first[0] and not h.state.get("title") and text:
                     h.set(title=short(text))
                 first[0] = False
                 if turn[0] is None and thread[0] and not queue:
-                    start_turn(text)
+                    start_turn(text, images)
                 else:
-                    queue.append(text)
-                    h.emit("queue", texts=list(queue))
+                    queue.append((text, images))
+                    h.emit("queue", texts=[t for t, _ in queue])
             elif c == "answer":
                 rid = cmd.get("id")
                 method = asks.pop(rid, None)

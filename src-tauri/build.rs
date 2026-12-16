@@ -23,6 +23,7 @@ const COMMANDS: &[&str] = &[
     "discover",
     "codex_tasks",
     "agent_command",
+    "save_image",
     "agent_states",
     "agent_events",
     "agent_to_terminal",

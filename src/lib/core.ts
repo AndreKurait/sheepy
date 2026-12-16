@@ -91,6 +91,7 @@ export const core = {
     invoke<string>("new_session", { machine, folder, group, model, effort, create, agent, structured, title }),
   // Sessions run through the agent's own protocol (src-tauri/src/agentd.rs).
   agentCommand: (machine: string | null, key: string, command: Record<string, unknown>) => invoke<void>("agent_command", { machine, key, command }),
+  saveImage: (machine: string | null, ext: string, data: string) => invoke<string>("save_image", { machine, ext, data }),
   agentStates: (machine: string | null) => invoke<any[]>("agent_states", { machine }),
   agentEvents: (machine: string | null, key: string) => invoke<string>("agent_events", { machine, key }),
   agentClean: (machine: string | null, running: string[]) => invoke<string[]>("agent_clean", { machine, running }),
