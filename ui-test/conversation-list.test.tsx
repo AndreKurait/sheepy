@@ -53,3 +53,21 @@ describe("the conversation's list", () => {
     expect(props.defaultItemHeight).toBeGreaterThan(0);
   });
 });
+
+describe("a message's Markdown", () => {
+  it("is made once, and taken as kept when the message comes back into view", async () => {
+    const { Markdown, markdownBuilds } = await import("../src/components/Markdown");
+    const text = "A `join` on **orders**:\n\n```sql\nselect 1;\n```\n";
+    const before = markdownBuilds();
+    const first = render(<Markdown text={text} />);
+    expect(first.container.querySelector("strong")?.textContent).toBe("orders");
+    first.unmount();
+    const again = render(<Markdown text={text} />);
+    expect(again.container.querySelector("code.hljs, pre code")).toBeTruthy();
+    expect(markdownBuilds() - before).toBe(1);
+    // The person's own message is its own (as typed: no emphasis).
+    const typed = render(<Markdown text={text} typed />);
+    expect(typed.container.querySelector("strong")).toBeNull();
+    expect(markdownBuilds() - before).toBe(2);
+  });
+});
