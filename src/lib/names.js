@@ -51,13 +51,24 @@ export const NAMINGS = [
 ];
 
 /**
- * A fork's name: its session's, marked as a fork, short enough to keep the
- * mark (names are cut at 60 characters). A fork of a fork is marked once more.
+ * A fork's name: the session's own, numbered among its forks, so forks of
+ * forks read as such. Forks of "Fontina Gecko" are "Fontina Gecko (fork 1)",
+ * "(fork 2)"…; a fork of "Fontina Gecko (fork 1)" is "Fontina Gecko (fork 1.1)".
+ * `taken`: the names sessions have now; the first number free is used. Cut
+ * to keep within 60 characters, the mark whole. (An older "… (fork)" name
+ * counts as its session's.)
  */
-export function forkName(title) {
-  const base = String(title ?? "").split(/\s+/).filter(Boolean).join(" ") || "Session";
-  const mark = " (fork)";
-  const room = 60 - mark.length;
-  const cut = base.length > room ? `${base.slice(0, room - 1).trimEnd()}…` : base;
-  return cut + mark;
+export function forkName(title, taken = []) {
+  let base = String(title ?? "").split(/\s+/).filter(Boolean).join(" ") || "Session";
+  let path = "";
+  const numbered = /^(.*?) \(fork (\d+(?:\.\d+)*)\)$/.exec(base);
+  if (numbered) { base = numbered[1]; path = `${numbered[2]}.`; }
+  else base = base.replace(/(?:^| )\(fork\)(?: \(fork\))*$/, "") || "Session";
+  const used = new Set((taken ?? []).map((t) => String(t ?? "").trim().toLowerCase()));
+  for (let n = 1; ; n += 1) {
+    const mark = ` (fork ${path}${n})`;
+    const room = 60 - mark.length;
+    const cut = base.length > room ? `${base.slice(0, room - 1).trimEnd()}…` : base;
+    if (!used.has(`${cut}${mark}`.toLowerCase())) return `${cut}${mark}`;
+  }
 }

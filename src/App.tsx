@@ -347,6 +347,9 @@ export default function App() {
     for (const l of links) core.storeFork(l).catch((e) => console.warn("couldn't keep the fork", l.session, e));
   }, [terms]);
   const forked = useMemo(() => forkedAddresses(terms, logs, forks), [terms, logs, forks]);
+  // Every session's name now (running, and remembered): a fork's is a new one.
+  const names = useMemo(() => [...terms.map((t: any) => t.title), ...Object.values(records ?? {}).map((r: any) => r.title)].filter(Boolean) as string[],
+    [terms, records]);
   // The open conversation's parent, when it's a fork: opened where it runs,
   // else resumed (in its folder and group), as a step Back returns from.
   const targetSession = target?.kind === "session"
@@ -551,6 +554,7 @@ export default function App() {
             // shell now): what Sheepy remembered of it, to resume it.
             ended={target.kind === "session" && facts && !(terminal && agentOf(terminal)) ? recordAt(records, target.address) : null}
             forkOf={forkLink}
+            names={names}
             onOpenParent={openParent}
           />
           </ErrorBoundary>

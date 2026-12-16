@@ -117,22 +117,24 @@ def upto(data, at):
     return data
 
 
-def fork_point(log, folder, at=None):
+def fork_point(log, folder, at=None, name=None):
     """A copy of a log as it is now, in `folder`: what a fork shows until it
     has its own, so it doesn't follow the original on (Claude Code reads the
     conversation when it starts, and a fork gets its own log with its first
     message). Whole lines only, through record `at` when the fork is from
-    there; its sub-agents' folder linked beside it. The copy's path, or the
-    log itself if it can't be copied."""
+    there; its sub-agents' folder linked beside it. `name`: the fork's, after
+    the conversation's own (the copy is the fork's, not Claude Code's). The
+    copy's path, or the log itself if it can't be copied."""
     if not log:
         return log
-    name = os.path.basename(log)
-    copy = os.path.join(folder, name)
+    copy = os.path.join(folder, os.path.basename(log))
     try:
         with open(log, "rb") as f:
             data = f.read()
         with open(copy, "wb") as f:
             f.write(upto(data, at))
+            if name:
+                f.write((json.dumps({"type": "custom-title", "customTitle": name}, separators=(",", ":")) + "\n").encode())
         subs = log[:-len(".jsonl")] if log.endswith(".jsonl") else None
         link = copy[:-len(".jsonl")] if copy.endswith(".jsonl") else None
         if subs and link and os.path.isdir(subs) and not os.path.lexists(link):
@@ -206,6 +208,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
         # `fork`, and its log the one it came from).
         if fork:
             argv += ["--fork-session"]
+            # Its own name, kept in its own log (else it has its parent's).
+            if name:
+                argv += ["--name", name]
             # From a point in it: the conversation through that reply only.
             if fork_at:
                 argv += ["--resume-session-at", fork_at]
@@ -218,7 +223,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     if effort:
         argv += ["--effort", effort]
     # A fork's conversation as it is now, before Claude Code starts on it.
-    frozen = fork_point(claude_log(resume), h.dir, fork_at) if fork else None
+    frozen = fork_point(claude_log(resume), h.dir, fork_at, name) if fork else None
     p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True, bufsize=1)
     out_lock = threading.Lock()
