@@ -47,6 +47,9 @@ const say = (uuid: string, text: string) => ({ type: "user", uuid, message: { ro
 const reply = (uuid: string, text: string) => ({ type: "assistant", uuid, message: { role: "assistant", content: [{ type: "text", text }] } });
 const conversation = (address = "t1", records = [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u2", "Fix it"), reply("a2", "Fixed.")]) =>
   emit("log", { id: `session:${address}`, first: true, from: 0, to: 100, lines: records.map((r, i) => ({ at: i, line: JSON.stringify(r) })) });
+// The conversation's own log is followed (not just the helper's events),
+// so what's sent for it is taken.
+const following = (address: string) => waitFor(() => expect(callsOf("follow").some((c: any) => c.id === `session:${address}` && !c.plain)).toBe(true));
 const rowOf = (text: string) => screen.getByText(text).closest(".msg-row") as HTMLElement;
 
 describe("forking from a point in the conversation", () => {
@@ -55,7 +58,7 @@ describe("forking from a point in the conversation", () => {
     serve();
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("t1");
     conversation();
     await screen.findByText("It's the join on orders.");
     fireEvent.click(within(rowOf("It's the join on orders.")).getByRole("button", { name: "Fork" }));
@@ -69,7 +72,7 @@ describe("forking from a point in the conversation", () => {
     serve();
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("t1");
     conversation();
     await screen.findByText("Fix it");
     expect(within(rowOf("Find the slow query")).queryByRole("button", { name: "Fork" })).toBeNull();
@@ -83,7 +86,7 @@ describe("forking from a point in the conversation", () => {
     serve();
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("t1");
     conversation();
     await screen.findByText("Fixed.");
     fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
@@ -143,7 +146,7 @@ describe("a fork, shown as one", () => {
     serveForks();
     render(<App />);
     fireEvent.click(await side().findByText("Brie Otter (fork)"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("devdesk/t2");
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u3", "Try an index instead")]);
     await screen.findByText("Try an index instead");
     const divider = document.querySelector(".forked-from") as HTMLElement;
@@ -161,7 +164,7 @@ describe("a fork, shown as one", () => {
     serveForks({ parentOpen: false });
     render(<App />);
     fireEvent.click(await side().findByText("Brie Otter (fork)"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("devdesk/t2");
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     const divider = await waitFor(() => { const d = document.querySelector(".forked-from"); if (!d) throw new Error("no divider yet"); return d as HTMLElement; });
     fireEvent.click(within(divider).getByRole("button", { name: "Brie Otter" }));
@@ -183,7 +186,7 @@ describe("a fork's name", () => {
     handlers.fork_session = () => "devdesk/t9";
     render(<App />);
     fireEvent.click(await side().findByText("Brie Otter (fork 1)"));
-    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    await following("devdesk/t2");
     conversation("devdesk/t2", [{ type: "custom-title", customTitle: "Brie Otter" } as any, say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     await screen.findByText("It's the join on orders.");
     fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
