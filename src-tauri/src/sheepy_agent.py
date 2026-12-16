@@ -66,10 +66,13 @@ class Helper:
         if changed:
             self.emit("status", state=fields["state"])
 
-    def commands(self):
-        """Sheepy's commands, oldest first, each read once."""
+    def commands(self, alive=None):
+        """Sheepy's commands, oldest first, each read once; done when
+        `alive()` says the agent is gone (it quit, or wouldn't start)."""
         inbox = os.path.join(self.dir, "inbox")
         while True:
+            if alive is not None and not alive():
+                return
             for name in sorted(os.listdir(inbox)):
                 if not name.endswith(".json"):
                     continue
@@ -340,17 +343,22 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 name_it()
         h.emit("exit", code=p.wait())
 
+    said = [None]  # its latest line on stderr: why, when it quits as it starts
+
     def errors():
         for line in p.stderr:
             line = line.strip()
             if line:
+                said[0] = line[:500]
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
     threading.Thread(target=errors, daemon=True).start()
     say("Sheepy runs Claude Code here%s. Open it in a terminal from Sheepy to use it here." % (" (session %s)" % resume if resume else ""))
 
-    for cmd in h.commands():
+    # Claude Code quitting is noticed at once, not at the next message:
+    # Sheepy waits for this helper to start, and stops waiting then.
+    for cmd in h.commands(alive=lambda: p.poll() is None):
         if p.poll() is not None:
             break
         c = cmd.get("c")
@@ -399,7 +407,16 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             h.emit("error", text="the agent stopped taking input: %s" % e)
             break
     stop(p)
-    h.set(state="exited")
+    h.set(state="exited", **ended(h, p, said[0]))
+
+
+def ended(h, p, why):
+    """Why it ended, when it never got going: Sheepy says so, and starts the
+    session in a terminal at once rather than waiting."""
+    if h.state.get("state") != "starting":
+        return {}
+    code = p.poll()
+    return {"error": why or ("it quit as it started (exit code %s)" % code if code is not None else "it didn't start")}
 
 
 def stop(p):
@@ -461,6 +478,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     settings = {"model": model, "effort": effort}
     changes = {}   # a proposed change's item id -> the files it touches
     first = [True]
+    refused = [None]  # why Codex wouldn't start or resume the thread
 
     def write(obj):
         with out_lock:
@@ -511,9 +529,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             if "id" in m:  # an answer to us
                 what = pending.pop(m["id"], None)
                 if "error" in m:
-                    h.emit("error", text=(m["error"] or {}).get("message") or "Codex refused %s" % what)
+                    text = (m["error"] or {}).get("message") or "Codex refused %s" % what
+                    h.emit("error", text=text)
                     if what == "turn/start":
                         h.set(state="idle")
+                    # Without these there's no conversation: this helper is done.
+                    if what in ("initialize", "thread"):
+                        refused[0] = text
                     continue
                 res = m.get("result") or {}
                 if what == "initialize":
@@ -567,10 +589,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 h.emit("error", text=((par.get("error") or {}).get("message")) or "Codex hit an error")
         h.emit("exit", code=p.wait())
 
+    said = [None]  # its latest line on stderr: why, when it quits as it starts
+
     def errors():
         for line in p.stderr:
             line = line.strip()
             if line:
+                said[0] = line[:500]
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
@@ -580,7 +605,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
           fork_at=fork_at if fork else None, model=model, effort=effort)
     say("Sheepy runs Codex here%s. Open it in a terminal from Sheepy to use it here." % (" (thread %s)" % resume if resume else ""))
 
-    for cmd in h.commands():
+    # Codex quitting, or refusing the thread, is noticed at once.
+    for cmd in h.commands(alive=lambda: p.poll() is None and not refused[0]):
         if p.poll() is not None:
             break
         c = cmd.get("c")
@@ -637,7 +663,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             h.emit("error", text="Codex stopped taking input: %s" % e)
             break
     stop(p)
-    h.set(state="exited")
+    h.set(state="exited", **ended(h, p, refused[0] or said[0]))
 
 
 def main(argv):
@@ -658,7 +684,12 @@ def main(argv):
                                                           fork=fork, fork_at=opts["--fork-at"] if fork else None)
     except FileNotFoundError:
         h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
-        h.set(state="exited")
+        h.set(state="exited", error="%s isn't installed there (%s)" % (agent, program))
+        return 1
+    except Exception as e:
+        # Whatever it was, Sheepy hears of it now, not after its wait.
+        h.emit("error", text="the helper stopped: %s" % e)
+        h.set(state="exited", error="the helper stopped: %s" % e)
         return 1
     return 0
 
