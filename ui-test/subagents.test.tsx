@@ -1,6 +1,6 @@
 // A session's sub-agents under it in the sidebar: folded to what's running.
 import { describe, expect, it } from "vitest";
-import { render, screen, fireEvent, within } from "@testing-library/react";
+import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers } from "./tauri";
 
@@ -21,10 +21,23 @@ function serve(subagents: any[]) {
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 
 async function openSession() {
+  // Off by default for now (lib/features.js): these tests turn it on.
+  localStorage.setItem("feature:sidebarSubagents", "on");
   render(<App />);
   fireEvent.click(await screen.findByText("Fix checkout"));
   return await side().findByText(/^\d+ sub-agents?$/);
 }
+
+describe("sub-agents in the sidebar, while turned off", () => {
+  it("aren't listed under their session", async () => {
+    serve([agent(1, false), agent(2, true)]);
+    render(<App />);
+    fireEvent.click(await screen.findByText("Fix checkout"));
+    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Fix checkout"));
+    await new Promise((r) => setTimeout(r, 100));
+    expect(side().queryByText(/sub-agents?$/)).toBeNull();
+  });
+});
 
 describe("sub-agents in the sidebar", () => {
   it("are hidden until listed: only the counts, running ones too", async () => {
