@@ -28,7 +28,8 @@ vi.mock("react-virtuoso", async () => {
     const { Header, Footer } = components;
     // What it was last given, for tests of how the list is set up.
     (globalThis as any).__virtuoso = props;
-    return React.createElement("div", { className, "data-virtuoso-scroller": true },
+    // Its scroller, given to whoever asks, as the real one does.
+    return React.createElement("div", { className, "data-virtuoso-scroller": true, ref: props.scrollerRef },
       Header ? React.createElement(Header, { context }) : null,
       data.map((item: any, i: number) => React.createElement("div", { key: i }, itemContent(i, item))),
       Footer ? React.createElement(Footer, { context }) : null);
