@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "locate",
     "subagents",
     "page",
+    "log_line_of",
     "search",
     "follow",
     "unfollow",

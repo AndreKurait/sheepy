@@ -26,6 +26,7 @@ import { readEvents, NO_EVENTS } from "../lib/helper.js";
 import { toolNames } from "../lib/tools.js";
 import { plainError } from "../lib/errors.js";
 import { randomName } from "../lib/names.js";
+import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
@@ -56,7 +57,7 @@ function useHelperEvents(machine: string | null, key: string | null) {
   return state;
 }
 
-function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude") {
+function useTranscript(id: string, machine: string | null, file: string | null, sidechain: boolean, kind: "claude" | "codex" = "claude", parent: string | null = null) {
   const t = useRef<any>(null);
   // Every line read so far, oldest first: rebuilding the transcript with
   // earlier history in front needs them.
@@ -64,10 +65,37 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
   const [version, setVersion] = useState(0);
   const [state, setState] = useState<{ loading: boolean; error: string | null; truncated: boolean; from: number; earlier: boolean }>({ loading: true, error: null, truncated: false, from: 0, earlier: false });
   const fromRef = useRef(0);
+  // A Claude Code fork: where its log joins its parent's (lib/forkjoin.js),
+  // once its own log is all loaded. Earlier history then goes on into the
+  // parent's log, its lines at offsets below 0 (view only).
+  const join = useRef<{ file: string; end: number } | null>(null);
+  const joinAsked = useRef<string | null>(null);
+  const more = (from: number) => from > 0 || (join.current != null && from > -join.current.end);
+  const findJoin = async () => {
+    const p = parentNow.current, file = fileNow.current;
+    const log = kind === "claude" && !sidechain && file && p ? parentLog(file, p) : null;
+    if (!log || fromRef.current !== 0 || joinAsked.current === `${file}:${log}`) return;
+    joinAsked.current = `${file}:${log}`;
+    const boundary = forkBoundary(raw.current);
+    if (!boundary) return;
+    const asked = file;
+    const end = await core.logLineOf(machine, log, boundary).catch(() => null);
+    if (asked !== fileNow.current || typeof end !== "number" || end <= 0) return;
+    join.current = { file: log, end };
+    setState((s) => ({ ...s, truncated: more(fromRef.current) }));
+  };
+  const fileNow = useRef(file);
+  fileNow.current = file;
+  const parentNow = useRef(parent);
+  parentNow.current = parent;
+  // Known as a fork after its log was read (Sheepy's record of its forks).
+  useEffect(() => { if (parent && raw.current.length && fromRef.current === 0) findJoin(); }, [parent, file]);
   useEffect(() => {
     if (!file) return;
     t.current = new Transcript(kind, { sidechain });
     raw.current = [];
+    join.current = null;
+    joinAsked.current = null;
     setState({ loading: true, error: null, truncated: false, from: 0, earlier: false });
     let alive = true;
     const off = core.onLog((e) => {
@@ -75,7 +103,11 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
       if (e.error) return setState((s) => ({ ...s, loading: false, error: plainError(e.error) }));
       if (e.reset || e.first) { t.current = new Transcript(kind, { sidechain }); raw.current = []; }
       for (const l of e.lines ?? []) { t.current.feed(l.line, l.at); raw.current.push(l); }
-      if (e.first) { fromRef.current = e.from ?? 0; setState({ loading: false, error: null, truncated: Boolean(e.truncated), from: e.from ?? 0, earlier: false }); }
+      if (e.first) {
+        fromRef.current = e.from ?? 0;
+        setState({ loading: false, error: null, truncated: Boolean(e.truncated) || more(fromRef.current), from: e.from ?? 0, earlier: false });
+        if (fromRef.current === 0) findJoin();
+      }
       else setState((s) => (s.error ? { ...s, error: null } : s));
       setVersion((v) => v + 1);
     });
@@ -87,28 +119,35 @@ function useTranscript(id: string, machine: string | null, file: string | null, 
 
   // Earlier history, page by page (each within encontra's output budget),
   // back to `target` (a log offset) or about 2 MB further. At most 40 pages.
+  // A fork's, past the top of its own log: its parent's, before the join.
   const loadEarlier = async (target?: number) => {
-    if (!file || sidechain || fromRef.current <= 0) return;
+    if (!file || sidechain || !more(fromRef.current)) return;
+    const j = fromRef.current > 0 ? null : join.current;
+    // In the parent's log, offsets are its own: the fork's plus the join's.
+    const shift = j ? j.end : 0;
+    const log = j ? j.file : file;
     setState((s) => ({ ...s, earlier: true }));
     try {
-      let to = fromRef.current;
-      const goal = Math.max(0, target ?? to - 2_000_000);
+      let to = fromRef.current + shift;
+      const goal = Math.max(0, target != null ? target + shift : to - 2_000_000);
       let got: { line: string; at: number }[] = [];
       for (let pages = 0; to > goal && pages < 40; pages++) {
-        const p = await core.page(machine, file, goal, to);
+        const p = await core.page(machine, log, goal, to);
         if (!p?.lines?.length || p.from >= to) { to = Math.min(to, p?.from ?? to); break; }
         got = [...p.lines, ...got];
         to = p.from;
       }
-      raw.current = [...got, ...raw.current];
+      if (file !== fileNow.current) return;
+      raw.current = [...(j ? asEarlier(got, shift) : got), ...raw.current];
       const tr: any = new Transcript(kind, { sidechain });
       for (const l of raw.current) tr.feed(l.line, l.at);
       t.current = tr;
-      fromRef.current = to;
-      setState((s) => ({ ...s, from: to, truncated: to > 0, earlier: false }));
+      fromRef.current = to - shift;
+      setState((s) => ({ ...s, from: fromRef.current, truncated: more(fromRef.current), earlier: false }));
       setVersion((v) => v + 1);
+      if (fromRef.current === 0) findJoin();
     } catch (e) {
-      setState((s) => ({ ...s, earlier: false, error: String(e) }));
+      setState((s) => ({ ...s, earlier: false, error: j ? `Couldn't read the earlier conversation it was forked from: ${plainError(e)}` : String(e) }));
     }
   };
   return { transcript: t.current, version, loadEarlier, ...state };
@@ -295,7 +334,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // Which agent this is: Claude Code (sub-agents are Claude's) or Codex.
   const agent: "claude" | "codex" = ext ? (ext.agent === "codex" ? "codex" : "claude") : !isSub && agentOf(terminal) === "codex" ? "codex" : "claude";
   const agentName = agent === "codex" ? "Codex" : "Claude";
-  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent);
+  const { transcript, version, loading, error, truncated, from: loadedFrom, earlier, loadEarlier } = useTranscript(followId, machine, file, isSub, agent, forkOf?.parent ?? null);
   const entries: Entry[] = useMemo(() => (transcript?.entries ?? []).slice(), [transcript, version]);
 
   // The session's sub-agents, to link each Task call to its own transcript.
@@ -493,7 +532,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   };
   // Where this fork begins in its conversation: after the entries through its
   // point; at the top when the point isn't in what's shown.
-  const forkedAt = forkOf ? (forkOf.at != null && transcript?.ends?.[forkOf.at] != null ? transcript.ends[forkOf.at] : 0) : null;
+  // Where it was forked: after its point; else where its own log begins
+  // (its parent's earlier conversation above, when that's loaded).
+  const forkedAt = forkOf ? (forkOf.at != null && transcript?.ends?.[forkOf.at] != null ? transcript.ends[forkOf.at] : transcript?.ownFrom?.() ?? 0) : null;
   const [openingParent, setOpeningParent] = useState(false);
   const openParent = onOpenParent && !openingParent ? () => {
     setOpeningParent(true);

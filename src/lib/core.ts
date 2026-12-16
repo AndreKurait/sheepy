@@ -50,6 +50,7 @@ export const core = {
   subagents: (machine: string | null, file: string) => invoke<SubAgent[]>("subagents", { machine, file }),
   page: (machine: string | null, file: string, from: number, to: number) =>
     invoke<{ lines: LogLine[]; from: number; to: number }>("page", { machine, file, from, to }),
+  logLineOf: (machine: string | null, file: string, uuid: string) => invoke<number | null>("log_line_of", { machine, file, uuid }),
   search: (machine: string | null, args: string[]) => invoke<any>("search", { machine, args }),
   follow: (id: string, machine: string | null, file: string, plain = false) => invoke<void>("follow", { id, machine, file, plain }),
   unfollow: (id: string) => invoke<void>("unfollow", { id }),

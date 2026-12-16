@@ -22,6 +22,7 @@
     "allow-locate",
     "allow-subagents",
     "allow-page",
+    "allow-log-line-of",
     "allow-search",
     "allow-follow",
     "allow-unfollow",
