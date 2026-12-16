@@ -17,6 +17,7 @@ import { Setup } from "./components/Setup";
 import { Markdown, OpenFile } from "./components/Markdown";
 import { Viewer, useViewer } from "./components/Viewer";
 import { AgentSettings } from "./components/AgentSettings";
+import { Timings } from "./components/Timings";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
@@ -251,6 +252,12 @@ export default function App() {
   }, []);
   // The agents' own settings, per machine (⌘K or the sidebar's gear).
   const [settings, setSettings] = useState(false);
+  const [timings, setTimings] = useState(false);
+  useEffect(() => {
+    const open = () => setTimings(true);
+    window.addEventListener("sheepy:timings", open);
+    return () => window.removeEventListener("sheepy:timings", open);
+  }, []);
   useEffect(() => {
     const open = () => setSettings(true);
     window.addEventListener("sheepy:agent-settings", open);
@@ -503,6 +510,7 @@ export default function App() {
         </div>
       )}
       {settings && <AgentSettings machines={reachable} onClose={() => setSettings(false)} />}
+      {timings && <Timings onClose={() => setTimings(false)} />}
       <Palette open={search !== null} tab={search ?? "search"} onClose={() => setSearch(null)} machines={reachable} known={machines} terminals={facts?.terminals ?? []} onOpen={go} />
       <CommandPalette open={commands} onClose={() => setCommands(false)} hosts={list} view={view} setView={setView}
         onOpen={go} onSearch={(tab) => { setCommands(false); setSearch(tab); }} />

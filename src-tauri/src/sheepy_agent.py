@@ -28,6 +28,13 @@ POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
 VERSION = 3
+# When this helper started: how long its agent took to take messages is
+# kept in its state (ready_ms), for Sheepy's timings.
+STARTED = time.time()
+
+
+def since_start():
+    return int((time.time() - STARTED) * 1000)
 
 
 class Helper:
@@ -299,7 +306,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             elif t == "control_response":
                 r = m.get("response") or {}
                 if r.get("request_id") == init and r.get("subtype") == "success":
-                    h.set(state="idle")
+                    h.set(state="idle", ready_ms=since_start())
                     if resume:
                         h.set(log=frozen or claude_log(resume))
                         name_it()
@@ -508,7 +515,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     thread[0] = t.get("id")
                     settings["model"] = settings["model"] or res.get("model")
                     h.set(session=t.get("id"), log=t.get("path"), model=res.get("model"),
-                          effort=settings["effort"] or res.get("reasoningEffort"), title=t.get("name"), state="idle")
+                          effort=settings["effort"] or res.get("reasoningEffort"), title=t.get("name"), state="idle",
+                          ready_ms=since_start())
                     h.emit("ready", session=t.get("id"), log=t.get("path"), model=res.get("model"),
                            effort=res.get("reasoningEffort"), mode=res.get("approvalPolicy"))
                     h.emit("session", session=t.get("id"), log=t.get("path"), model=res.get("model"))

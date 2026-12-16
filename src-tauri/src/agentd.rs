@@ -218,25 +218,47 @@ pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<Stri
         .collect())
 }
 
-/// Waits up to `secs` for the helper of `key` to take messages. An error
-/// when it stopped (no agent there, say) or didn't get going: the session
-/// then starts in a terminal instead.
-pub async fn wait_ready(machine: Option<&str>, key: &str, secs: u64) -> Result<(), String> {
+// One helper's state ($1, a key), or nothing yet.
+const STATE_OF: &str = r#"cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null"#;
+
+/// Waits up to `secs` for the helper of `key` to take messages: its state,
+/// read often (a session starts as soon as it can). How long its agent took
+/// to get going, as the helper saw it, when it says. An error when it
+/// stopped (no agent there, say) or didn't get going: the session then
+/// starts in a terminal instead.
+pub async fn wait_ready(
+    machine: Option<&str>,
+    key: &str,
+    secs: u64,
+) -> Result<Option<u64>, String> {
+    if !valid_key(key) {
+        return Err("not a helper's key".into());
+    }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
     while std::time::Instant::now() < until {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let all = states(machine).await.unwrap_or_default();
-        let state = all
-            .iter()
-            .find(|s| s.get("key").and_then(Value::as_str) == Some(key))
-            .and_then(|s| s.get("state").and_then(Value::as_str).map(String::from));
-        match state.as_deref() {
-            Some("idle" | "working" | "waiting") => return Ok(()),
-            Some("exited") => return Err("the chat stopped as it started".into()),
-            _ => {}
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        let out = match hc::sh(machine, STATE_OF, &[key], 10).await {
+            Ok(o) => o,
+            Err(_) => continue,
+        };
+        match ready_of(&out.stdout) {
+            Some(Ok(ms)) => return Ok(ms),
+            Some(Err(e)) => return Err(e),
+            None => {}
         }
     }
     Err(format!("the chat didn't start in {secs} s"))
+}
+
+/// What a helper's state says of its start: taking messages (with how long
+/// its agent took, when it says), stopped, or not yet (None).
+pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
+    let v: Value = serde_json::from_str(state.trim()).ok()?;
+    match v.get("state").and_then(Value::as_str)? {
+        "idle" | "working" | "waiting" => Some(Ok(v.get("ready_ms").and_then(Value::as_u64))),
+        "exited" => Some(Err("the chat stopped as it started".into())),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -247,6 +269,28 @@ mod tests {
 
     /// Ended helpers' folders go (stopped, or silent an hour); a running
     /// one's stays, whatever its state says.
+    #[test]
+    fn a_helpers_start_read_from_its_state() {
+        assert_eq!(ready_of(""), None, "no state yet");
+        assert_eq!(ready_of("{\"state\": \"start"), None, "half written");
+        assert_eq!(ready_of(r#"{"state": "starting"}"#), None);
+        assert_eq!(
+            ready_of(r#"{"state": "idle", "ready_ms": 2140}"#),
+            Some(Ok(Some(2140)))
+        );
+        assert_eq!(
+            ready_of(r#"{"state": "working"}"#),
+            Some(Ok(None)),
+            "an older helper doesn't say"
+        );
+        assert_eq!(
+            ready_of(r#"{"state": "waiting", "ready_ms": -3}"#),
+            Some(Ok(None))
+        );
+        assert!(matches!(ready_of(r#"{"state": "exited"}"#), Some(Err(_))));
+        assert_eq!(ready_of(r#"{"ready_ms": 5}"#), None, "no state: not yet");
+    }
+
     #[test]
     fn ended_helpers_folders_are_cleared() {
         let home = std::env::temp_dir().join(format!("sheepy-clean-{}", std::process::id()));

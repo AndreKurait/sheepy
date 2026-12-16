@@ -49,6 +49,12 @@ test("a resumed session keeps the name in its log: no --name", async () => {
   assert.ok(args.includes("--resume"));
 });
 
+test("ready: the helper says how long its agent took to take messages", async () => {
+  const { state } = await run([]);
+  assert.equal(state.state, "idle");
+  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0 && state.ready_ms < 5000, `ready_ms ${state.ready_ms}`);
+});
+
 test("no name: none given", async () => {
   const { args, state } = await run([]);
   assert.ok(!args.includes("--name"));

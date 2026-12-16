@@ -42,6 +42,7 @@
     "allow-store-events",
     "allow-store-forks",
     "allow-store-fork",
+    "allow-store-timings",
     "allow-herdr-holder",
     "allow-terminal-open",
     "allow-terminal-input",

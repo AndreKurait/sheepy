@@ -11,6 +11,7 @@ mod settings;
 mod setup;
 mod stay;
 mod store;
+mod timing;
 
 use serde_json::Value;
 use std::sync::Mutex;
@@ -643,6 +644,21 @@ async fn close_session(address: String) -> Result<(), String> {
 /// labels. `log`: the session's log, whose name is its id. The new address.
 #[tauri::command]
 async fn restart_session(
+    app: AppHandle,
+    address: String,
+    log: String,
+    model: Option<String>,
+    effort: Option<String>,
+) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = hc::machine_of(&address).map(String::from);
+    let r = restart_timed(&mut clock, address, log, model, effort).await;
+    timing::timed(&app, "restart", on.as_deref(), &r, &clock);
+    r
+}
+
+async fn restart_timed(
+    clock: &mut timing::Clock,
     address: String,
     log: String,
     model: Option<String>,
@@ -676,7 +692,9 @@ async fn restart_session(
                 .collect()
         })
         .unwrap_or_default();
+    clock.step("look");
     close_session(address.clone()).await?;
+    clock.step("close");
     let mut args: Vec<String> = vec![
         "run".into(),
         "--bg".into(),
@@ -704,6 +722,7 @@ async fn restart_session(
         machine.as_deref(),
         (!folder.is_empty()).then_some(folder.as_str()),
     )?;
+    clock.step("start");
     log::info!("restarted {address} as {new} (session {session})");
     Ok(new)
 }
@@ -716,6 +735,21 @@ async fn restart_session(
 /// id), else all of it. The new address.
 #[tauri::command]
 async fn fork_session(
+    app: AppHandle,
+    address: String,
+    log: String,
+    title: String,
+    at: Option<String>,
+) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = hc::machine_of(&address).map(String::from);
+    let r = fork_timed(&mut clock, address, log, title, at).await;
+    timing::timed(&app, "fork", on.as_deref(), &r, &clock);
+    r
+}
+
+async fn fork_timed(
+    clock: &mut timing::Clock,
     address: String,
     log: String,
     title: String,
@@ -738,6 +772,7 @@ async fn fork_session(
         .to_string();
     let group = t.pointer("/labels/sheepy.group").and_then(Value::as_str);
     let name = session_name(&title);
+    clock.step("look");
     let (new, key) = start_helper(
         machine.as_deref(),
         &folder,
@@ -748,7 +783,8 @@ async fn fork_session(
         Some(at.as_deref().unwrap_or("")),
     )
     .await?;
-    if let Err(e) = agentd::wait_ready(machine.as_deref(), &key, 20).await {
+    clock.step("start");
+    if let Err(e) = ready(clock, machine.as_deref(), &key).await {
         let _ = hc::run(&["kill", &new]).await;
         let _ = hc::run(&["rm", &new]).await;
         return Err(format!("the fork didn't start: {e}"));
@@ -942,6 +978,7 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
 /// folder. The new address.
 #[tauri::command]
 async fn take_over(
+    app: AppHandle,
     machine: Option<String>,
     pid: u64,
     agent: String,
@@ -962,7 +999,7 @@ async fn take_over(
         _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
     }
     log::info!("took over {} {pid} ({session})", kind.program());
-    resume(machine, cwd, session, title, Some(agent)).await
+    resume(app, machine, cwd, session, title, Some(agent)).await
 }
 
 /// Where Sheepy writes its log./// Where Sheepy writes its log.
@@ -993,6 +1030,22 @@ fn program_path(out: &str, program: &str) -> Option<String> {
 /// herdr-core terminal that stays alive. Its address.
 #[tauri::command]
 async fn resume(
+    app: AppHandle,
+    machine: Option<String>,
+    project: String,
+    session: String,
+    title: Option<String>,
+    agent: Option<String>,
+) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = machine.clone();
+    let r = resume_timed(&mut clock, machine, project, session, title, agent).await;
+    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
+    r
+}
+
+async fn resume_timed(
+    clock: &mut timing::Clock,
     machine: Option<String>,
     project: String,
     session: String,
@@ -1013,18 +1066,23 @@ async fn resume(
         )
         .await
         {
-            Ok((address, key)) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
-                Ok(()) => return Ok(address),
-                Err(e) => {
-                    log::warn!("{address}: {e}; resuming in a terminal");
-                    let _ = hc::run(&["kill", &address]).await;
-                    let _ = hc::run(&["rm", &address]).await;
+            Ok((address, key)) => {
+                clock.step("start");
+                match ready(clock, machine.as_deref(), &key).await {
+                    Ok(()) => return Ok(address),
+                    Err(e) => {
+                        log::warn!("{address}: {e}; resuming in a terminal");
+                        let _ = hc::run(&["kill", &address]).await;
+                        let _ = hc::run(&["rm", &address]).await;
+                    }
                 }
-            },
+            }
             Err(e) => log::warn!("the chat couldn't start ({e}); resuming in a terminal"),
         }
     }
-    resume_in_terminal(machine, project, session, title, agent).await
+    let r = resume_in_terminal(machine, project, session, title, agent).await;
+    clock.step("terminal");
+    r
 }
 
 /// A conversation's id as the agents make them: letters, digits, dashes.
@@ -1106,6 +1164,30 @@ async fn set_group(address: String, group: String) -> Result<(), String> {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the window's named fields, one each
 async fn new_session(
+    app: AppHandle,
+    machine: Option<String>,
+    folder: Option<String>,
+    group: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    create: Option<bool>,
+    agent: Option<String>,
+    structured: Option<bool>,
+    title: Option<String>,
+) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = machine.clone();
+    let r = start_session(
+        &mut clock, machine, folder, group, model, effort, create, agent, structured, title,
+    )
+    .await;
+    timing::timed(&app, "new", on.as_deref(), &r, &clock);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_session(
+    clock: &mut timing::Clock,
     machine: Option<String>,
     folder: Option<String>,
     group: Option<String>,
@@ -1147,6 +1229,7 @@ async fn new_session(
                 ));
             }
         }
+        clock.step("machine");
     }
     let mut args: Vec<String> = vec![
         "run".into(),
@@ -1167,7 +1250,6 @@ async fn new_session(
                 None
             }
         });
-    let t0 = std::time::Instant::now();
     if folder.as_deref().is_some_and(|f| f.starts_with('-')) {
         return Err("not a folder".into());
     }
@@ -1183,7 +1265,7 @@ async fn new_session(
         },
         agent_argv(machine.as_deref(), agent)
     );
-    let looked = t0.elapsed().as_millis();
+    clock.step("look");
     if let Some(f) = &folder {
         // The folder as it is on that machine: there, a file, or not yet.
         let place = machine.as_deref().unwrap_or("this computer");
@@ -1202,6 +1284,7 @@ async fn new_session(
                     ));
                 }
                 log::info!("created {path} on {place}");
+                clock.step("create");
             }
             _ => return Err(format!("{MISSING_FOLDER}{path}")),
         }
@@ -1248,11 +1331,12 @@ async fn new_session(
             name.as_deref(),
         ));
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        match hc::run(&refs)
+        let run = hc::run(&refs)
             .await
-            .and_then(|out| started(&out, machine.as_deref(), folder.as_deref()))
-        {
-            Ok(a) => match agentd::wait_ready(machine.as_deref(), &key, 20).await {
+            .and_then(|out| started(&out, machine.as_deref(), folder.as_deref()));
+        clock.step("start");
+        match run {
+            Ok(a) => match ready(clock, machine.as_deref(), &key).await {
                 Ok(()) => {
                     in_chat = true;
                     address = Some(a);
@@ -1271,14 +1355,15 @@ async fn new_session(
         None => {
             let refs: Vec<&str> = terminal_args.iter().map(String::as_str).collect();
             let out = hc::run(&refs).await?;
-            started(&out, machine.as_deref(), folder.as_deref())?
+            let a = started(&out, machine.as_deref(), folder.as_deref())?;
+            clock.step("terminal");
+            a
         }
     };
     log::info!(
-        "started {address} on {} in {} ({} ms: folder and program {looked} ms)",
+        "started {address} on {} in {}",
         machine.as_deref().unwrap_or("this computer"),
         folder.as_deref().unwrap_or("~"),
-        t0.elapsed().as_millis()
     );
     if agent == Agent::Claude && !in_chat {
         tauri::async_runtime::spawn(trust_folder(address.clone()));
@@ -1340,6 +1425,17 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
         "--label".into(),
         format!("{}={}", agentd::AGENT_LABEL, agent.program()),
     ]
+}
+
+/// Waits for a helper to take messages (20 s at most), timing it: "ready",
+/// of which "agent" was its agent getting going, as the helper saw it.
+async fn ready(clock: &mut timing::Clock, machine: Option<&str>, key: &str) -> Result<(), String> {
+    let r = agentd::wait_ready(machine, key, 20).await;
+    clock.step("ready");
+    if let Ok(Some(ms)) = r {
+        clock.add("agent", ms);
+    }
+    r.map(|_| ())
 }
 
 /// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
@@ -1904,6 +2000,7 @@ pub fn run() {
             store::store_events,
             store::store_forks,
             store::store_fork,
+            store::store_timings,
             herdr_holder,
             pty::terminal_open,
             pty::terminal_input,

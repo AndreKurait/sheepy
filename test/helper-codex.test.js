@@ -55,6 +55,8 @@ test("a Codex fork from a turn: thread/fork through it, the new thread named as 
   assert.deepEqual(params(requests, "thread/name/set"), { threadId: "new-thread", name: "Brie Otter (fork)" });
   assert.equal(state.fork, "old-thread");
   assert.equal(state.fork_at, "T1");
+  assert.equal(state.state, "idle");
+  assert.ok(Number.isInteger(state.ready_ms) && state.ready_ms > 0, "how long Codex took to take messages");
 });
 
 test("a Codex fork of all of it has no turn; a resume isn't a fork", async () => {
