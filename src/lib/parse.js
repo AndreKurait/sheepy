@@ -99,6 +99,8 @@ export class Transcript {
   forkPoint(i) {
     const e = this.entries[i];
     if (!e) return null;
+    // A fork's parent's earlier conversation (offsets below 0): view only.
+    if (e.from != null && e.from < 0) return null;
     if (e.kind === "user") return e.command || !e.before ? null : { at: e.before, draft: e.text ?? "" };
     if (e.kind !== "assistant") return null;
     if (this.kind === "codex") return e.turn && this.finished.has(e.turn) ? { at: e.turn, draft: null } : null;
@@ -127,6 +129,12 @@ export class Transcript {
   last() { return this.entries[this.entries.length - 1]; }
 
   // The entry a log offset falls in: the last one starting at or before it.
+  /** The first entry of the log's own (not a fork's parent's earlier conversation); 0 when there's none of that. */
+  ownFrom() {
+    const i = this.entries.findIndex((e) => e.from == null || e.from >= 0);
+    return i < 0 ? this.entries.length : i;
+  }
+
   entryAt(offset) {
     let found = -1;
     for (let i = 0; i < this.entries.length; i++) {
@@ -306,7 +314,8 @@ export class Transcript {
         if (this.base == null) this.base = (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
         this.context = { used: (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0) + (u.output_tokens ?? 0), window: this.context?.window ?? null };
       }
-      if (u && id && !this.counted.has(id) && !d.message.model?.startsWith("<")) {
+      // Not the parent's earlier conversation's: the fork didn't spend those.
+      if (u && id && !(this.at < 0) && !this.counted.has(id) && !d.message.model?.startsWith("<")) {
         this.counted.add(id);
         const m = (this.tokens[d.message.model] ??= { input: 0, output: 0 });
         m.input += (u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0);
@@ -318,7 +327,7 @@ export class Transcript {
         else if (b.type === "tool_use") this.toolUse(b.id, b.name, b.input);
       }
       // A reply that's text alone: a fork can go through it.
-      if (d.uuid && blocks.some((b) => b.type === "text" && b.text?.trim()) && !blocks.some((b) => b.type === "tool_use")) {
+      if (d.uuid && !(this.at < 0) && blocks.some((b) => b.type === "text" && b.text?.trim()) && !blocks.some((b) => b.type === "tool_use")) {
         this.safe = d.uuid;
         const last = this.last();
         if (last?.kind === "assistant") last.point = d.uuid;

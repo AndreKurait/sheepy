@@ -1,6 +1,6 @@
 // Forking a session: a new one with the conversation so far, opened in its place.
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
 import { HELPER_VERSION } from "../src/lib/helper.js";
@@ -209,6 +209,63 @@ describe("a fork, shown as one", () => {
     fireEvent.click(within(divider).getByRole("button", { name: "Brie Otter" }));
     await waitFor(() => expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "devdesk/t1" }));
     expect(callsOf("resume")).toEqual([]);
+  });
+
+  it("carries its parent's earlier conversation, before the parent's last compaction, view only", async () => {
+    localStorage.removeItem("target");
+    serveForks();
+    const B = "b0b0b0b0-0000-4000-8000-000000000001";
+    const PARENT_LOG = `/h/.claude/projects/-srv-shop/${P1}.jsonl`;
+    handlers.log_line_of = () => 500;
+    handlers.page = ({ file, from, to }: any) => file === PARENT_LOG
+      ? { from: 0, to, lines: [say("p1", "Earlier question"), reply("p2", "Earlier answer")].map((r, i) => ({ at: i * 200, line: JSON.stringify(r) })).filter((l) => l.at >= from && l.at < to) }
+      : { from, to, lines: [] };
+    render(<App />);
+    fireEvent.click(await side().findByText("Gouda Heron"));
+    await following("devdesk/t2");
+    conversation("devdesk/t2", [{ type: "custom-title", customTitle: "Gouda Heron" } as any, { type: "system", subtype: "compact_boundary", uuid: B, logicalParentUuid: "p2" } as any,
+      say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u3", "Try an index instead")]);
+    await screen.findByText("Try an index instead", NOT_OUTLINE);
+    // Its own log is all here, and begins at the parent's compaction: the rest is in the parent's.
+    await waitFor(() => expect(callsOf("log_line_of")).toEqual([{ machine: "devdesk", file: PARENT_LOG, uuid: B }]));
+    fireEvent.click(await screen.findByRole("button", { name: "Load earlier messages" }));
+    expect(await screen.findByText("Earlier answer", NOT_OUTLINE)).toBeTruthy();
+    expect(callsOf("page").filter((c: any) => c.file === PARENT_LOG).map((c: any) => c.to)).toEqual([500]);
+    // All of it now: nothing earlier to load.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull());
+    // The parent's part: copied from, never forked from (the fork's agent has only the summary of it).
+    expect(within(rowOf("Earlier answer")).queryByRole("button", { name: "Fork" })).toBeNull();
+    expect(within(rowOf("Earlier answer")).getByRole("button", { name: "Copy" })).toBeTruthy();
+    expect(within(rowOf("Earlier question")).queryByRole("button", { name: "Fork" })).toBeNull();
+    expect(within(rowOf("It's the join on orders.")).getByRole("button", { name: "Fork" })).toBeTruthy();
+    // In order: the parent's earlier conversation, then the fork's log, the divider after its point.
+    const order = [...document.querySelectorAll(".forked-from, .msg-row")].map((e) => e.classList.contains("forked-from") ? "|" : e.textContent?.slice(0, 8));
+    expect(order).toEqual(["Earlier ", "Earlier ", "Find the", "It's the", "|", "Try an i"]);
+  });
+
+  it("without the parent's log, or a fork log that begins with the conversation, there's nothing earlier", async () => {
+    localStorage.removeItem("target");
+    serveForks();
+    handlers.log_line_of = () => null;
+    render(<App />);
+    fireEvent.click(await side().findByText("Gouda Heron"));
+    await following("devdesk/t2");
+    conversation("devdesk/t2", [{ type: "system", subtype: "compact_boundary", uuid: "b0b0b0b0-0000-4000-8000-000000000002" } as any, say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
+    await screen.findByText("It's the join on orders.", NOT_OUTLINE);
+    await waitFor(() => expect(callsOf("log_line_of").length).toBe(1));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
+    cleanup();
+    localStorage.removeItem("target");
+    serveForks();
+    render(<App />);
+    fireEvent.click(await side().findByText("Gouda Heron"));
+    await following("devdesk/t2");
+    conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
+    await screen.findByText("It's the join on orders.", NOT_OUTLINE);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(callsOf("log_line_of").length).toBe(1);
+    expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
   });
 
   it("a parent that isn't running any more is resumed, in its folder and group", async () => {

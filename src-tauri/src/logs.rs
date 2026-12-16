@@ -280,6 +280,34 @@ pub async fn page(on: Option<&str>, file: &str, from: u64, to: u64) -> Result<Va
         })
 }
 
+/// Where a record starts in a Claude Code log: the byte offset of the first
+/// line whose record is `uuid` (not one naming it as a parent), or None when
+/// it isn't there or the log is gone. A fork's log begins at its parent's
+/// last compaction with a record copied from the parent's log: its offset
+/// there is where the fork's own history joins its parent's.
+const LINE_OF: &str = r#"[ -f "$1" ] || exit 0
+LC_ALL=C grep -b -m1 -F "\"uuid\":\"$2\"" "$1" | cut -d: -f1
+exit 0"#;
+
+/// A record's id (a uuid) and a log's path as Sheepy is given them; nothing
+/// else is looked up.
+pub fn line_of_ok(file: &str, uuid: &str) -> bool {
+    (8..=64).contains(&uuid.len())
+        && !uuid.starts_with('-')
+        && uuid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && file.starts_with('/')
+        && file.ends_with(".jsonl")
+        && !file.contains(['\n', '\0'])
+}
+
+pub async fn line_of(on: Option<&str>, file: &str, uuid: &str) -> Result<Option<u64>, String> {
+    if !line_of_ok(file, uuid) {
+        return Err("not a conversation's log and record".into());
+    }
+    let out = hc::sh(on, LINE_OF, &[file, uuid], 60).await?;
+    Ok(out.stdout.trim().parse().ok())
+}
+
 /// encontra with `args` on `on` (query, sessions, rename, …).
 pub async fn search_json(on: Option<&str>, args: Vec<String>) -> Result<Value, String> {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -516,6 +544,49 @@ pub fn split_lines(text: &str, offset: u64, skip_first: bool) -> (Vec<Value>, u6
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn line_of_takes_a_record_id_and_a_log_only() {
+        let log = "/h/.claude/projects/-srv-shop/p1.jsonl";
+        assert!(line_of_ok(log, "7f9ef299-73c1-4fbf-9953-a99535349db0"));
+        assert!(!line_of_ok(log, "-rf"));
+        assert!(!line_of_ok(log, "short"));
+        assert!(!line_of_ok(log, "7f9ef299\"; rm -rf ~"));
+        assert!(!line_of_ok(log, &"a".repeat(65)));
+        assert!(!line_of_ok("relative/p1.jsonl", "7f9ef299-73c1"));
+        assert!(!line_of_ok("/etc/passwd", "7f9ef299-73c1"));
+        assert!(!line_of_ok("/h/a\n.jsonl", "7f9ef299-73c1"));
+    }
+
+    #[tokio::test]
+    async fn line_of_finds_where_a_record_starts() {
+        let dir = std::env::temp_dir().join(format!("sheepy-line-of-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("parent.jsonl");
+        let a = r#"{"type":"user","uuid":"aaaa1111-0000","parentUuid":null}"#;
+        // Names the record as its parent first: not the record.
+        let b = r#"{"type":"assistant","parentUuid":"bbbb2222-0000","uuid":"cccc3333-0000"}"#;
+        let c = r#"{"type":"system","subtype":"compact_boundary","logicalParentUuid":"cccc3333-0000","uuid":"bbbb2222-0000"}"#;
+        std::fs::write(&log, format!("{a}\n{b}\n{c}\n{c}\n")).unwrap();
+        let file = log.to_str().unwrap();
+        assert_eq!(line_of(None, file, "aaaa1111-0000").await.unwrap(), Some(0));
+        let at = (a.len() + 1 + b.len() + 1) as u64;
+        assert_eq!(
+            line_of(None, file, "bbbb2222-0000").await.unwrap(),
+            Some(at),
+            "the first line that is it"
+        );
+        assert_eq!(line_of(None, file, "dddd4444-0000").await.unwrap(), None);
+        let gone = dir.join("gone.jsonl");
+        assert_eq!(
+            line_of(None, gone.to_str().unwrap(), "aaaa1111-0000")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(line_of(None, file, "--help").await.is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     use super::*;
 
     #[test]
