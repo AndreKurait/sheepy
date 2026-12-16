@@ -27,7 +27,7 @@ import glob, json, os, subprocess, sys, threading, time
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
 # helper on its own when it's older (src/lib/helper.js HELPER_VERSION).
-VERSION = 4
+VERSION = 5
 # When this helper started: how long its agent took to take messages is
 # kept in its state (ready_ms), for Sheepy's timings.
 STARTED = time.time()
@@ -154,6 +154,53 @@ def fork_point(log, folder, at=None, name=None):
         return log
 
 
+# How often, and how many times, the MCP servers are asked for again on their
+# own while any is still starting.
+MCP_RECHECK_SECS = 3
+MCP_RECHECKS = 5
+
+def later(secs, fn):
+    """`fn` in `secs` seconds, on its own thread, never keeping the helper from ending."""
+    t = threading.Timer(secs, fn)
+    t.daemon = True
+    t.start()
+
+
+# An MCP server's state, the same words for both agents.
+MCP_STATES = {"connected": "connected", "pending": "starting", "starting": "starting", "notStarted": "starting",
+              "failed": "failed", "cancelled": "failed", "needs-auth": "needs-auth",
+              "authenticationRequired": "needs-auth", "disabled": "disabled"}
+
+
+def mcp_claude(servers):
+    """Claude Code's mcp_status servers as the window shows them: name, state,
+    scope, tool count, error. Never their configuration (it can hold headers
+    and tokens)."""
+    out = []
+    for sv in servers or []:
+        if not isinstance(sv, dict) or not sv.get("name"):
+            continue
+        out.append({"name": sv["name"], "status": MCP_STATES.get(sv.get("status"), sv.get("status") or "unknown"),
+                    "scope": sv.get("scope"), "tools": len(sv.get("tools") or []),
+                    "error": sv.get("error") or None})
+    return out
+
+
+def mcp_codex(data):
+    """Codex's mcpServerStatus/list servers, the same way."""
+    out = []
+    for sv in data or []:
+        if not isinstance(sv, dict) or not sv.get("name"):
+            continue
+        status = sv.get("runtimeStatus")
+        if not status:
+            status = "needs-auth" if sv.get("authStatus") == "notLoggedIn" else "unknown"
+        out.append({"name": sv["name"], "status": MCP_STATES.get(status, status),
+                    "scope": "plugin" if sv.get("pluginId") else None, "tools": len(sv.get("tools") or {}),
+                    "error": sv.get("toolsError") or None})
+    return out
+
+
 def log_names(log):
     """A Claude Code log's name for its session, and its first message: the
     name the person gave (/rename, --name) or Claude Code's own title."""
@@ -245,11 +292,29 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             p.stdin.write(json.dumps(obj) + "\n")
             p.stdin.flush()
 
-    def control(subtype, **fields):
-        seq[0] += 1
-        rid = "sheepy-%d" % seq[0]
+    # Our MCP requests waiting for their answer: request id -> (what, server).
+    mcp_asked = {}
+    seq_lock = threading.Lock()
+
+    def control(subtype, track=None, **fields):
+        with seq_lock:
+            seq[0] += 1
+            rid = "sheepy-%d" % seq[0]
+        # Noted before it's sent, so an answer that comes at once is known.
+        if track:
+            mcp_asked[rid] = track
         send({"type": "control_request", "request_id": rid, "request": dict(fields, subtype=subtype)})
         return rid
+
+    # The MCP servers asked for on their own: once the session is ready, and
+    # again while any is still starting (a few times), so /mcp shows them at
+    # once instead of a round trip to the machine later.
+    rechecks = [0]
+
+    def ask_mcp(auto=False):
+        if not auto:
+            rechecks[0] = 0
+        control("mcp_status", track=("status", None))
 
     init = control("initialize", hooks=None)
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
@@ -308,7 +373,21 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 h.emit("session", session=session, log=log, model=m.get("model"), mode=m.get("permissionMode"))
             elif t == "control_response":
                 r = m.get("response") or {}
-                if r.get("request_id") == init and r.get("subtype") == "success":
+                asked = mcp_asked.pop(r.get("request_id"), None)
+                if asked:
+                    what, server = asked
+                    if r.get("subtype") != "success":
+                        h.emit("mcp", error=r.get("error") or "Claude Code refused it", server=server)
+                    elif what == "status":
+                        servers = mcp_claude((r.get("response") or {}).get("mcpServers"))
+                        h.emit("mcp", servers=servers)
+                        if any(sv["status"] == "starting" for sv in servers) and rechecks[0] < MCP_RECHECKS:
+                            rechecks[0] += 1
+                            later(MCP_RECHECK_SECS, lambda: ask_mcp(auto=True))
+                    else:
+                        # Reconnected: the list again, with its new state.
+                        ask_mcp()
+                elif r.get("request_id") == init and r.get("subtype") == "success":
                     h.set(state="idle", ready_ms=since_start())
                     if resume:
                         h.set(log=frozen or claude_log(resume))
@@ -316,6 +395,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     h.emit("ready", session=h.state.get("session"), log=h.state.get("log"), model=model)
                     cmds = (r.get("response") or {}).get("commands") or []
                     h.emit("commands", commands=[{"name": c.get("name"), "help": c.get("description"), "args": c.get("argumentHint")} for c in cmds])
+                    ask_mcp()
                 elif r.get("subtype") == "error":
                     h.emit("error", text=r.get("error") or "the agent refused a command")
             elif t == "control_request":
@@ -399,6 +479,11 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             elif c == "mode":
                 control("set_permission_mode", mode=cmd.get("mode"))
                 h.set(mode=cmd.get("mode"))
+            elif c == "mcp":
+                ask_mcp()
+            elif c == "mcp_reconnect" and cmd.get("name"):
+                rechecks[0] = 0
+                control("mcp_reconnect", track=("reconnect", cmd["name"]), serverName=cmd["name"])
             elif c == "stop":
                 break
             else:
@@ -485,10 +570,22 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             p.stdin.write(json.dumps(obj) + "\n")
             p.stdin.flush()
 
+    seq_lock = threading.Lock()
+
     def request(method, params, what=None):
-        seq[0] += 1
-        pending[seq[0]] = what or method
-        write({"jsonrpc": "2.0", "id": seq[0], "method": method, "params": params})
+        with seq_lock:
+            seq[0] += 1
+            rid = seq[0]
+        pending[rid] = what or method
+        write({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+
+    rechecks = [0]
+
+    def mcp_params():
+        params = {"detail": "toolsAndAuthOnly"}
+        if thread[0]:
+            params["threadId"] = thread[0]
+        return params
 
     def start_turn(text, images=()):
         inputs = [{"type": "text", "text": text}] if text else []
@@ -528,6 +625,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 continue
             if "id" in m:  # an answer to us
                 what = pending.pop(m["id"], None)
+                if "error" in m and what in ("mcp", "mcp_reload"):
+                    h.emit("mcp", error=(m["error"] or {}).get("message") or "Codex refused it")
+                    continue
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
                     h.emit("error", text=text)
@@ -565,7 +665,17 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     if name and (not resume or fork) and t.get("id") and (fork or not t.get("name")):
                         h.set(title=name)
                         request("thread/name/set", {"threadId": t["id"], "name": name}, "name")
+                    # Its MCP servers asked for on their own, so /mcp shows them at once.
+                    request("mcpServerStatus/list", mcp_params(), "mcp")
                     next_turn()
+                elif what == "mcp":
+                    servers = mcp_codex(res.get("data"))
+                    h.emit("mcp", servers=servers)
+                    if any(sv["status"] == "starting" for sv in servers) and rechecks[0] < MCP_RECHECKS:
+                        rechecks[0] += 1
+                        later(MCP_RECHECK_SECS, lambda: request("mcpServerStatus/list", mcp_params(), "mcp"))
+                elif what == "mcp_reload":
+                    request("mcpServerStatus/list", mcp_params(), "mcp")
                 elif what == "turn/start":
                     turn[0] = ((res.get("turn") or {}).get("id")) or turn[0]
                 continue
@@ -655,6 +765,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             elif c == "effort":
                 settings["effort"] = cmd.get("effort")
                 h.set(effort=cmd.get("effort"))
+            elif c == "mcp":
+                rechecks[0] = 0
+                request("mcpServerStatus/list", mcp_params(), "mcp")
+            elif c == "mcp_reconnect":
+                rechecks[0] = 0
+                # Codex reloads its servers all together.
+                request("config/mcpServer/reload", None, "mcp_reload")
             elif c == "stop":
                 break
             else:

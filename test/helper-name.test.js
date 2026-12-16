@@ -17,10 +17,20 @@ open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("type") == "control_request":
-        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {"commands": []}}}), flush=True)
+        sub = m["request"].get("subtype")
+        if sub == "mcp_status":
+            body = {"mcpServers": [{"name": "github", "status": "connected", "scope": "user", "tools": [{"name": "a"}, {"name": "b"}],
+                                    "config": {"headers": {"Authorization": "Bearer secret"}}},
+                                   {"name": "files", "status": "pending", "scope": "project", "tools": []}]}
+        elif sub == "mcp_reconnect":
+            open(sys.argv[0] + ".reconnected", "w").write(m["request"].get("serverName", ""))
+            body = None
+        else:
+            body = {"commands": []}
+        print(json.dumps({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": body}}), flush=True)
 `;
 
-async function run(extra, env = undefined) {
+async function run(extra, env = undefined, inbox = []) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-helper-"));
   const program = join(dir, "claude");
   writeFileSync(program, FAKE);
@@ -30,9 +40,15 @@ async function run(extra, env = undefined) {
   const deadline = Date.now() + 5000;
   while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await new Promise((r) => setTimeout(r, 300));
+  for (const [i, cmd] of inbox.entries()) {
+    writeFileSync(join(folder, "inbox", `${String(i).padStart(3, "0")}.json`), JSON.stringify(cmd));
+    await new Promise((r) => setTimeout(r, 900));
+  }
   p.kill();
   const state = JSON.parse(readFileSync(join(folder, "state"), "utf8"));
-  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state };
+  const events = readFileSync(join(folder, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const reconnected = existsSync(program + ".reconnected") ? readFileSync(program + ".reconnected", "utf8") : null;
+  return { args: JSON.parse(readFileSync(program + ".args", "utf8")), state, events, reconnected };
 }
 
 test("a new session's name: given to Claude Code, and its title from the start", async () => {
@@ -142,3 +158,21 @@ test("a fork from a point that isn't in the log shows all of it; a point without
   assert.ok(!plain.args.includes("--fork-session"));
   assert.equal(plain.state.fork_at, null);
 });
+
+test("/mcp: Claude Code's servers asked for on their own once it's ready, never their configuration", async () => {
+  const { events } = await run([]);
+  const lists = events.filter((e) => e.t === "mcp");
+  assert.ok(lists.length >= 1, "without being asked: /mcp shows them at once");
+  assert.deepEqual(lists[0].servers, [
+    { name: "github", status: "connected", scope: "user", tools: 2, error: null },
+    { name: "files", status: "starting", scope: "project", tools: 0, error: null },
+  ]);
+  assert.ok(!JSON.stringify(events).includes("secret"), "no server's headers or tokens");
+});
+
+test("/mcp: asked, and a server reconnected, then the list again", async () => {
+  const { events, reconnected } = await run([], undefined, [{ c: "mcp" }, { c: "mcp_reconnect", name: "files" }]);
+  assert.ok(events.filter((e) => e.t === "mcp").length >= 3, "on its own, when asked, after the reconnect");
+  assert.equal(reconnected, "files");
+});
+
