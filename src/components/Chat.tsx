@@ -3,6 +3,8 @@ import { isNarrow } from "../lib/placeholder.js";
 import { ChevronIcon, TerminalIcon } from "./icons";
 import { useFindHighlights, canHighlight } from "./findHighlights";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
+import { Outline } from "./Outline";
+import { outlineOf, currentOf } from "../lib/outline.js";
 import { core, machineOf, type Terminal, type SubAgent } from "../lib/core";
 import { Transcript } from "../lib/parse.js";
 import { statusOf, activityOf, subagentRow, agentOf, lockedElsewhere, sessionOfLog } from "../lib/sessions.js";
@@ -319,6 +321,28 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     [50, 250, 700].forEach((ms) => setTimeout(end, ms));
   }, [loading, entries.length, file]);
   const [atBottom, setAtBottom] = useState(true);
+  // The outline: the person's prompts, and the one the view is in (the
+  // first message showing at the top of the list).
+  const outline = useMemo(() => outlineOf(entries), [entries]);
+  const [topEntry, setTopEntry] = useState(0);
+  const [scroller, setScroller] = useState<HTMLElement | null>(null);
+  const scrollerRef = useCallback((el: HTMLElement | Window | null) => setScroller(el instanceof HTMLElement ? el : null), []);
+  useEffect(() => {
+    if (!scroller) return;
+    let frame = 0;
+    const find = () => {
+      frame = 0;
+      const top = scroller.getBoundingClientRect().top;
+      for (const el of scroller.querySelectorAll<HTMLElement>(".entry[data-index]")) {
+        if (el.getBoundingClientRect().bottom > top + 8) { setTopEntry(Number(el.dataset.index)); return; }
+      }
+    };
+    const onScroll = () => { if (!frame) frame = requestAnimationFrame(find); };
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    onScroll();
+    return () => { scroller.removeEventListener("scroll", onScroll); cancelAnimationFrame(frame); };
+  }, [scroller, entries.length]);
+  const jumpTo = useCallback((index: number) => list.current?.scrollToIndex({ index, align: "start", behavior: "auto" }), []);
   const status = terminal ? statusOf(terminal) : "idle";
   const title = isSub ? target.title : (transcript?.title ?? target.title);
 
@@ -764,6 +788,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           initialTopMostItemIndex={{ index: "LAST", align: "end" }}
           followOutput={(bottom) => (bottom ? "smooth" : false)}
           atBottomStateChange={setAtBottom}
+          scrollerRef={scrollerRef}
           atBottomThreshold={80}
           // Drawn well ahead, above most: a fast scroll up (WebKit scrolls
           // ahead of what's drawn) doesn't come to blank space.
@@ -807,6 +832,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           )}
           computeItemKey={(_, e) => e.key}
         />}
+        {!loading && <Outline items={outline} current={currentOf(outline, topEntry)} onJump={jumpTo} />}
         {!atBottom && (
           <button className="to-latest" onClick={() => list.current?.scrollToIndex({ index: entries.length - 1, behavior: "smooth", align: "end" })}>↓ Latest</button>
         )}

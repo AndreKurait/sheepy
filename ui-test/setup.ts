@@ -23,7 +23,7 @@ vi.mock("@tauri-apps/plugin-notification", () => ({
 vi.mock("react-virtuoso", async () => {
   const React = await import("react");
   const Virtuoso = React.forwardRef(function Virtuoso(props: any, ref: any) {
-    React.useImperativeHandle(ref, () => ({ scrollToIndex() {}, scrollTo() {}, scrollBy() {} }));
+    React.useImperativeHandle(ref, () => ({ scrollToIndex(to: any) { ((globalThis as any).__scrolledTo ??= []).push(to); }, scrollTo() {}, scrollBy() {} }));
     const { data = [], itemContent, components = {}, className, context } = props;
     const { Header, Footer } = components;
     // What it was last given, for tests of how the list is set up.
@@ -44,6 +44,7 @@ class NoResize { observe() {} unobserve() {} disconnect() {} }
 afterEach(() => {
   cleanup();
   reset();
+  (globalThis as any).__scrolledTo = [];
   localStorage.clear();
 });
 
