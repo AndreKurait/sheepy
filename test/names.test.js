@@ -35,26 +35,3 @@ test("plenty of names, each list without repeats", () => {
   assert.ok(CHEESES.length * ANIMALS.length >= 3000);
   for (const w of [...CHEESES, ...ANIMALS]) assert.match(w, /^[A-Z][a-z]+$/, `${w}: one plain word`);
 });
-
-import { forkName } from "../src/lib/names.js";
-test("a fork's name: the session's, numbered among its forks, never cut past its mark", () => {
-  assert.equal(forkName("Manchego Axolotl"), "Manchego Axolotl (fork 1)");
-  assert.equal(forkName("  Fix   checkout "), "Fix checkout (fork 1)");
-  assert.equal(forkName(""), "Session (fork 1)");
-  assert.equal(forkName(null), "Session (fork 1)");
-  const long = forkName("x".repeat(100));
-  assert.equal(long.length, 60);
-  assert.ok(long.endsWith("… (fork 1)"));
-  assert.ok(forkName("x".repeat(100), [long]).endsWith("… (fork 2)"), "a number that's taken, cut the same way");
-});
-
-test("forks of forks read as such; numbers already taken are skipped", () => {
-  const taken = ["Fontina Gecko", "Fontina Gecko (fork 1)", "fontina gecko (FORK 2)"];
-  assert.equal(forkName("Fontina Gecko", taken), "Fontina Gecko (fork 3)");
-  assert.equal(forkName("Fontina Gecko (fork 1)", taken), "Fontina Gecko (fork 1.1)");
-  assert.equal(forkName("Fontina Gecko (fork 1.1)", [...taken, "Fontina Gecko (fork 1.1.1)"]), "Fontina Gecko (fork 1.1.2)");
-  assert.equal(forkName("Fontina Gecko (fork)"), "Fontina Gecko (fork 1)", "an older name counts as its session's");
-  assert.equal(forkName("A (fork) (fork)", ["A (fork 1)"]), "A (fork 2)");
-  assert.equal(forkName(" (fork)"), "Session (fork 1)");
-  assert.equal(forkName("Notes (forked copy)"), "Notes (forked copy) (fork 1)", "only Sheepy's mark is read as one");
-});

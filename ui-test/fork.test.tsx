@@ -1,5 +1,5 @@
 // Forking a session: a new one with the conversation so far, opened in its place.
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf, emit } from "./tauri";
@@ -16,6 +16,8 @@ function serve() {
   handlers.locate = () => LOG;
   handlers.fork_session = () => "t9";
 }
+// A fork's name: a random cheese and animal, never its parent's.
+const A_NAME = expect.stringMatching(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
 const side = () => within(document.querySelector("aside.sidebar") as HTMLElement);
 
 describe("forking a session", () => {
@@ -25,8 +27,8 @@ describe("forking a session", () => {
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
     fireEvent.click(await screen.findByRole("button", { name: "Fork this session" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: null }]));
-    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Tune cache (fork 1)"));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: A_NAME, at: null }]));
+    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe(callsOf("fork_session")[0].title));
     expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ kind: "session", address: "t9" });
   });
 
@@ -64,7 +66,7 @@ describe("forking from a point in the conversation", () => {
     conversation();
     await screen.findByText("It's the join on orders.");
     fireEvent.click(within(rowOf("It's the join on orders.")).getByRole("button", { name: "Fork" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a1" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: A_NAME, at: "a1" }]));
     expect(localStorage.getItem("draft:t9")).toBeNull();
   });
 
@@ -79,7 +81,7 @@ describe("forking from a point in the conversation", () => {
     await screen.findByText("Fix it", NOT_OUTLINE);
     expect(within(rowOf("Find the slow query")).queryByRole("button", { name: "Fork" })).toBeNull();
     fireEvent.click(within(rowOf("Fix it")).getByRole("button", { name: "Fork" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a1" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: A_NAME, at: "a1" }]));
     await waitFor(() => expect(localStorage.getItem("draft:t9")).toBe("Fix it"));
   });
 
@@ -92,7 +94,7 @@ describe("forking from a point in the conversation", () => {
     conversation();
     await screen.findByText("Fixed.");
     fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a2" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: A_NAME, at: "a2" }]));
   });
 });
 
@@ -103,14 +105,14 @@ const helperTerm = (n: number, key: string, title: string) => ({ address: `devde
   labels: { "sheepy.helper": key, "sheepy.agent": "claude", "sheepy.title": title, "sheepy.group": "Shop" },
   foreground: { name: "Python", pid: 70 + n, cwd: "/srv/shop" } });
 function serveForks({ parentOpen = true, forkSession = F1 as string | null } = {}) {
-  handlers.terminals = () => ({ terminals: [...(parentOpen ? [helperTerm(1, KEY1, "Brie Otter")] : []), helperTerm(2, KEY2, "Brie Otter (fork)")] });
+  handlers.terminals = () => ({ terminals: [...(parentOpen ? [helperTerm(1, KEY1, "Brie Otter")] : []), helperTerm(2, KEY2, "Gouda Heron")] });
   handlers.machines = () => ({ machines: [{ name: "devdesk", state: "connected" }] });
   handlers.ssh_hosts = () => [];
   handlers.models = () => [];
   handlers.discover = () => ({ sessions: [] });
   handlers.agent_states = () => [
     ...(parentOpen ? [{ key: KEY1, state: "idle", session: P1, log: `/h/.claude/projects/-srv-shop/${P1}.jsonl`, version: HELPER_VERSION, title: "Brie Otter" }] : []),
-    { key: KEY2, state: "idle", session: forkSession, fork: P1, fork_at: "a1", log: `/h/.claude/projects/-srv-shop/${forkSession ?? P1}.jsonl`, version: HELPER_VERSION, title: "Brie Otter (fork)" },
+    { key: KEY2, state: "idle", session: forkSession, fork: P1, fork_at: "a1", log: `/h/.claude/projects/-srv-shop/${forkSession ?? P1}.jsonl`, version: HELPER_VERSION, title: "Gouda Heron" },
   ];
   handlers.agent_events = ({ key }: any) => `/h/.sheepy/agents/${key}/events.jsonl`;
   handlers.store_sessions = () => [{ session: P1, machine: "devdesk", agent: "claude", address: "devdesk/t1", cwd: "/srv/shop", title: "Brie Otter",
@@ -127,7 +129,7 @@ describe("a fork, shown as one", () => {
     localStorage.removeItem("target");
     serveForks();
     render(<App />);
-    const row = (await side().findByText("Brie Otter (fork)")).closest(".row") as HTMLElement;
+    const row = (await side().findByText("Gouda Heron")).closest(".row") as HTMLElement;
     await waitFor(() => expect(within(row).getByText("Forked")).toBeTruthy());
     const parent = side().getByText("Brie Otter").closest(".row") as HTMLElement;
     expect(within(parent).queryByText("Forked")).toBeNull();
@@ -144,11 +146,11 @@ describe("a fork, shown as one", () => {
       return { terminals: [parent, { ...helperTerm(3, "cccc3333cccc", "Tune queue"), address: "devdesk/t1b" }, fork] };
     };
     render(<App />);
-    await side().findByText("Brie Otter (fork)");
+    await side().findByText("Gouda Heron");
     const names = () => [...document.querySelectorAll("aside.sidebar .window-rows .row .label")].map((e) => e.textContent);
-    await waitFor(() => expect(names().indexOf("Brie Otter (fork)")).toBe(names().indexOf("Brie Otter") + 1));
+    await waitFor(() => expect(names().indexOf("Gouda Heron")).toBe(names().indexOf("Brie Otter") + 1));
     expect(names()).toContain("Tune queue");
-    const fork = side().getByText("Brie Otter (fork)").closest(".fork-child") as HTMLElement;
+    const fork = side().getByText("Gouda Heron").closest(".fork-child") as HTMLElement;
     expect(fork.style.getPropertyValue("--depth")).toBe("1");
     expect(side().getByText("Brie Otter").closest(".fork-child")).toBeNull();
     expect(side().getByText("Tune queue").closest(".window-rows")).toBeTruthy();
@@ -158,7 +160,7 @@ describe("a fork, shown as one", () => {
     localStorage.removeItem("target");
     serveForks({ forkSession: null });
     render(<App />);
-    const row = (await side().findByText("Brie Otter (fork)")).closest(".row") as HTMLElement;
+    const row = (await side().findByText("Gouda Heron")).closest(".row") as HTMLElement;
     await waitFor(() => expect(within(row).getByText("Forked")).toBeTruthy());
     expect(callsOf("store_fork")).toEqual([]);
   });
@@ -167,7 +169,7 @@ describe("a fork, shown as one", () => {
     localStorage.removeItem("target");
     serveForks();
     render(<App />);
-    fireEvent.click(await side().findByText("Brie Otter (fork)"));
+    fireEvent.click(await side().findByText("Gouda Heron"));
     await following("devdesk/t2");
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders."), say("u3", "Try an index instead")]);
     await screen.findByText("Try an index instead", NOT_OUTLINE);
@@ -185,7 +187,7 @@ describe("a fork, shown as one", () => {
     localStorage.removeItem("target");
     serveForks({ parentOpen: false });
     render(<App />);
-    fireEvent.click(await side().findByText("Brie Otter (fork)"));
+    fireEvent.click(await side().findByText("Gouda Heron"));
     await following("devdesk/t2");
     conversation("devdesk/t2", [say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     const divider = await waitFor(() => { const d = document.querySelector(".forked-from"); if (!d) throw new Error("no divider yet"); return d as HTMLElement; });
@@ -197,21 +199,27 @@ describe("a fork, shown as one", () => {
 });
 
 describe("a fork's name", () => {
-  it("a fork of a fork is numbered under it, from the name the sidebar shows, skipping names taken", async () => {
+  afterEach(() => vi.restoreAllMocks());
+  it("is a random one of its own, not its parent's, and not one a session has", async () => {
     localStorage.removeItem("target");
     serveForks();
-    // The fork's helper is named "Brie Otter (fork 1)"; its log, copied from its parent's, still says "Brie Otter".
+    // The first random pick is taken (the fork's own name); the next isn't.
+    const picks = [0, 0, 0.5, 0.5];
+    vi.spyOn(Math, "random").mockImplementation(() => picks.shift() ?? 0.25);
     const states = handlers.agent_states;
-    handlers.agent_states = () => states({}).map((s: any) => (s.key === KEY2 ? { ...s, title: "Brie Otter (fork 1)" } : s))
-      .concat([{ key: "cccc3333cccc", state: "idle", session: null, version: HELPER_VERSION, title: "Brie Otter (fork 1.1)" }]);
-    handlers.terminals = () => ({ terminals: [helperTerm(1, KEY1, "Brie Otter"), helperTerm(2, KEY2, "Brie Otter (fork 1)"), helperTerm(3, "cccc3333cccc", "Brie Otter (fork 1.1)")] });
+    handlers.agent_states = () => states({}).map((s: any) => (s.key === KEY2 ? { ...s, title: "Asiago Aardvark" } : s));
+    handlers.terminals = () => ({ terminals: [helperTerm(1, KEY1, "Brie Otter"), helperTerm(2, KEY2, "Asiago Aardvark")] });
     handlers.fork_session = () => "devdesk/t9";
     render(<App />);
-    fireEvent.click(await side().findByText("Brie Otter (fork 1)"));
+    fireEvent.click(await side().findByText("Asiago Aardvark"));
     await following("devdesk/t2");
     conversation("devdesk/t2", [{ type: "custom-title", customTitle: "Brie Otter" } as any, say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
     await screen.findByText("It's the join on orders.");
     fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
-    await waitFor(() => expect(callsOf("fork_session").map((c: any) => c.title)).toEqual(["Brie Otter (fork 1.2)"]));
+    await waitFor(() => expect(callsOf("fork_session")).toHaveLength(1));
+    const name = callsOf("fork_session")[0].title;
+    expect(name).toMatch(/^[A-Z][a-z]+ [A-Z][a-z]+$/);
+    expect(name).not.toBe("Asiago Aardvark");
+    expect(name).not.toMatch(/Brie|Otter|fork/i);
   });
 });
