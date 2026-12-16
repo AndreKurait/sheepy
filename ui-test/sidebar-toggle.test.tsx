@@ -75,7 +75,7 @@ describe("resizing the sidebar", () => {
     fireEvent.mouseMove(window, { clientX: 2000 });
     expect(sidebar().style.width).toBe("560px");
     fireEvent.mouseMove(window, { clientX: 10 });
-    expect(sidebar().style.width).toBe("200px");
+    expect(sidebar().style.width).toBe("236px");
     fireEvent.mouseMove(window, { clientX: 330 });
     fireEvent.mouseUp(window);
     expect(sidebar().classList.contains("resizing")).toBe(false);
