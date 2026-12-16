@@ -1,5 +1,5 @@
 // A newer release: offered, installed with one click, or put off.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { render, screen, fireEvent, waitFor } from "@testing-library/react";
 import App from "../src/App";
 import { handlers, callsOf } from "./tauri";
@@ -66,5 +66,38 @@ describe("updates", () => {
     render(<App />);
     await waitFor(() => expect(callsOf("update_check").length).toBe(2));
     expect(screen.queryByText(/is available/)).toBeNull();
+  });
+
+  it("asks again when the window comes to the front after 15 minutes, not sooner, and offers what's new then", async () => {
+    base();
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      handlers.update_check = () => ({ current: "0.2.6", latest: "v0.2.6", newer: false });
+      render(<App />);
+      await waitFor(() => expect(callsOf("update_check").length).toBe(1));
+      now += 14 * 60 * 1000;
+      fireEvent.focus(window);
+      expect(callsOf("update_check").length).toBe(1);
+      handlers.update_check = () => ({ current: "0.2.6", latest: "v0.2.7", newer: true });
+      now += 60 * 1000;
+      fireEvent.focus(window);
+      expect(await screen.findByText("Sheepy 0.2.7 is available.")).toBeTruthy();
+      expect(callsOf("update_check").length).toBe(2);
+      fireEvent.focus(window);
+      expect(callsOf("update_check").length).toBe(2);
+    } finally { clock.mockRestore(); }
+  });
+
+  it("asks every hour", async () => {
+    const every = vi.spyOn(window, "setInterval");
+    try {
+      base();
+      handlers.update_check = () => ({ current: "0.2.6", latest: "v0.2.6", newer: false });
+      render(<App />);
+      await waitFor(() => expect(callsOf("update_check").length).toBe(1));
+      expect(every.mock.calls.some((c) => c[1] === 3600000)).toBe(true);
+      expect(every.mock.calls.some((c) => c[1] === 6 * 3600000)).toBe(false);
+    } finally { every.mockRestore(); }
   });
 });
