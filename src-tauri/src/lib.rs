@@ -409,9 +409,10 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// Finds an executable file on PATH, skipping shell functions and aliases:
 /// `command -v` names a function (a `codex` wrapper in .zshrc) rather than
 /// the file it runs. Failing that, asks the login shell for the real file
-/// (`whence -p` in zsh, `type -P` in bash), since its PATH is the one the
-/// user has. Prints the answer after SHEEPY-PATH:, or nothing.
-const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$("${SHELL:-/bin/sh}" -lic 'whence -p "$1" 2>/dev/null || type -P "$1" 2>/dev/null' sh "$1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+/// (`whence -p` in zsh, `type -P` in bash, `command -v` in a shell with
+/// neither, like dash: a name that isn't a path is then refused), since its
+/// PATH is the one the user has. Prints the answer after SHEEPY-PATH:, or nothing.
+const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$("${SHELL:-/bin/sh}" -lic 'whence -p "$1" 2>/dev/null || type -P "$1" 2>/dev/null || command -v "$1" 2>/dev/null' sh "$1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
@@ -583,7 +584,8 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
         .unwrap_or("");
     // The program that failed to start is named in the message: cannot start "codex": ...
     let program = message.split('"').nth(1).unwrap_or("claude");
-    let name = match program {
+    // By its name, when it's a path (/opt/bin/codex: Codex).
+    let name = match program.rsplit('/').next().unwrap_or(program) {
         "claude" => "Claude Code",
         "codex" => "Codex",
         other => other,
@@ -2481,6 +2483,63 @@ mod tests {
             started(&o, None, None).unwrap_err(),
             "Claude Code isn't installed on this computer (claude wasn't found)."
         );
+    }
+
+    #[test]
+    fn a_missing_program_given_as_a_path_is_named_by_its_name() {
+        let o = out(
+            r#"{"error":{"kind":"spawn_failed","message":"cannot start \"/opt/bin/codex\": No such file or directory (os error 2)"}}"#,
+        );
+        assert_eq!(
+            started(&o, None, None).unwrap_err(),
+            "Codex isn't installed on this computer (/opt/bin/codex wasn't found)."
+        );
+        let o = out(
+            r#"{"error":{"kind":"spawn_failed","message":"cannot start \"/home/me/.local/bin/claude\": No such file or directory"}}"#,
+        );
+        assert_eq!(
+            started(&o, Some("vps"), Some("/srv/shop")).unwrap_err(),
+            "There's no folder /srv/shop on vps (or Claude Code isn't installed there)."
+        );
+    }
+
+    #[test]
+    fn a_login_shell_without_whence_or_type_p_still_finds_the_program() {
+        let dir = std::env::temp_dir().join(format!("sheepy-look-dash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("codex");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let shell = dir.join("dashlike");
+        // A login shell like dash: no whence, no type -P; its PATH has codex.
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        for f in [&exe, &shell] {
+            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(PROGRAM_LOOK)
+            .arg("sh")
+            .arg("codex")
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", &shell)
+            .output()
+            .unwrap();
+        let found = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            program_path(&found, "codex").as_deref(),
+            Some(exe.to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
