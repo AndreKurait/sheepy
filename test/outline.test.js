@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { promptLine, outlineOf, currentOf } from "../src/lib/outline.js";
+import { promptLine, outlineOf, currentOf, jumpKind } from "../src/lib/outline.js";
 
 test("a prompt's line: the first that says something, spaces single, cut short", () => {
   assert.equal(promptLine("Find the slow query"), "Find the slow query");
@@ -43,4 +43,15 @@ test("the prompt the view is in", () => {
   assert.equal(currentOf(items, 100), 2);
   assert.equal(currentOf([{ index: 3 }], 1), 0, "above the first prompt: the first");
   assert.equal(currentOf([], 4), -1);
+});
+
+test("a prompt near the view is glided to; one far off or not drawn yet, faded to", () => {
+  assert.equal(jumpKind(300, 800), "glide");
+  assert.equal(jumpKind(-1900, 800), "glide");
+  assert.equal(jumpKind(2001, 800), "fade");
+  assert.equal(jumpKind(-5000, 800), "fade");
+  assert.equal(jumpKind(null, 800), "fade", "not drawn yet");
+  assert.equal(jumpKind(0, 0), "glide", "already there");
+  assert.equal(jumpKind(40, 0), "fade", "no view to measure");
+  assert.equal(jumpKind(NaN, 800), "fade");
 });
