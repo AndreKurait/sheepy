@@ -29,10 +29,15 @@ jobs:
       - run: npm run test:logic
       - run: npm run test:ui
       - run: npm run build
+  # On Linux: the Rust side doesn't need a Mac to be checked, and Linux
+  # runners start at once (macOS ones were often unavailable, and the job
+  # cancelled). The release still builds the app on macOS.
   rust:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # What Tauri needs to compile on Linux: the webview and its GTK.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev
       - uses: actions/setup-node@v4
         with:
           node-version: 22
