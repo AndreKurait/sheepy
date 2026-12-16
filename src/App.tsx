@@ -21,7 +21,7 @@ import { Timings } from "./components/Timings";
 import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
-import { newLinks, forkOf, forkedAddresses, parentAddress, sessionOf } from "./lib/forks.js";
+import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -354,6 +354,7 @@ export default function App() {
     for (const l of links) core.storeFork(l).catch((e) => console.warn("couldn't keep the fork", l.session, e));
   }, [terms]);
   const forked = useMemo(() => forkedAddresses(terms, logs, forks), [terms, logs, forks]);
+  const parents = useMemo(() => forkParents(terms, logs, forks, openNow), [terms, logs, forks, openNow]);
   // Every session's name now (running, and remembered): a fork's is a new one.
   const names = useMemo(() => [...terms.map((t: any) => t.title), ...Object.values(records ?? {}).map((r: any) => r.title)].filter(Boolean) as string[],
     [terms, records]);
@@ -520,6 +521,7 @@ export default function App() {
         target={target}
         logs={logs}
         forked={forked}
+        forkParents={parents}
         onSelect={go}
         onRegroup={regroup}
         unread={(t) => isUnread(t, seen)}

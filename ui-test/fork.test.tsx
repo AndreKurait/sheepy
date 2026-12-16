@@ -132,6 +132,26 @@ describe("a fork, shown as one", () => {
     await waitFor(() => expect(callsOf("store_fork")).toEqual([{ fork: { session: F1, machine: "devdesk", parent: P1, at: "a1", agent: "claude", cwd: "/srv/shop", title: "Brie Otter" } }]));
   });
 
+  it("sits right under its parent in the sidebar, a step in, and the group's sessions are nested under it", async () => {
+    localStorage.removeItem("target");
+    serveForks();
+    // Another session in the group that started between them.
+    const base = handlers.terminals;
+    handlers.terminals = () => {
+      const [parent, fork] = base({}).terminals;
+      return { terminals: [parent, { ...helperTerm(3, "cccc3333cccc", "Tune queue"), address: "devdesk/t1b" }, fork] };
+    };
+    render(<App />);
+    await side().findByText("Brie Otter (fork)");
+    const names = () => [...document.querySelectorAll("aside.sidebar .window-rows .row .label")].map((e) => e.textContent);
+    await waitFor(() => expect(names().indexOf("Brie Otter (fork)")).toBe(names().indexOf("Brie Otter") + 1));
+    expect(names()).toContain("Tune queue");
+    const fork = side().getByText("Brie Otter (fork)").closest(".fork-child") as HTMLElement;
+    expect(fork.style.getPropertyValue("--depth")).toBe("1");
+    expect(side().getByText("Brie Otter").closest(".fork-child")).toBeNull();
+    expect(side().getByText("Tune queue").closest(".window-rows")).toBeTruthy();
+  });
+
   it("a fork with no id of its own yet is a fork too, and isn't kept as one until it has", async () => {
     localStorage.removeItem("target");
     serveForks({ forkSession: null });

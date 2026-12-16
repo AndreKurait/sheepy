@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type CSSProperties } from "react";
 import { pressable } from "./pressable";
 import { elsewhereTarget } from "../lib/elsewhere.js";
 import { clampSidebar, cardPlace, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
@@ -7,6 +7,7 @@ import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
 import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
+import { nestForks } from "../lib/forks.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
 import { PlusIcon, CloseIcon, SearchIcon, SidebarIcon, SlidersIcon, MailIcon, MailOpenIcon, ChevronIcon } from "./icons";
@@ -90,10 +91,12 @@ function SubAgents({ session, file, target, onSelect }: { session: Session; file
 
 interface Host { id: string; name: string; machine: string | null; status: string; groups: Win[] }
 
-export function Sidebar({ hosts, target, logs, forked, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
+export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, onRegroup, unread = () => false, onMarkRead, onMarkUnread, onClosed, onCloseFailed, error, machines, hidden = false, onHide, width = 280, onResize, elsewhere = {} }: {
   hosts: Host[]; target: Target | null; logs: Record<string, string>; onSelect: (t: Target) => void;
   // The addresses of sessions that are forks of another (lib/forks.js).
   forked?: Set<string>;
+  // Each open fork's parent's address: a fork is shown under its parent.
+  forkParents?: Map<string, string>;
   onRegroup: (addresses: string[], group: string) => Promise<void>;
   hidden?: boolean; onHide?: () => void; width?: number; onResize?: (px: number) => void;
   elsewhere?: Record<string, any[]>;
@@ -229,12 +232,12 @@ export function Sidebar({ hosts, target, logs, forked, onSelect, onRegroup, unre
               onClick={() => closeSessions(w.sessions, `the group “${w.name}”`)}><CloseIcon size={12} /></button>
           </span>
         </div>
-        {open && sessions.map((s) => {
+        {open && sessions.length > 0 && <div className="window-rows">{nestForks(sessions, forkParents).map(({ session: s, depth }) => {
           const on = target?.address === s.address;
           const isClosing = closing.has(s.address);
           const isNew = !on && unread(s.terminal);
           return (
-            <div key={s.address}>
+            <div key={s.address} className={depth ? "fork-child" : undefined} style={depth ? ({ "--depth": Math.min(depth, 4) } as CSSProperties) : undefined}>
               <button className={`row ${on && target?.kind === "session" ? "on" : ""} ${isClosing ? "closing" : ""} ${isNew ? "unread" : ""}`} title={s.activity ?? s.title}
                 draggable
                 onDragStart={(e) => { e.dataTransfer.setData("text/plain", s.address); e.dataTransfer.effectAllowed = "move"; setDragging(s); }}
@@ -258,7 +261,7 @@ export function Sidebar({ hosts, target, logs, forked, onSelect, onRegroup, unre
               {on && logs[s.address] && s.agent !== "codex" && <SubAgents session={s} file={logs[s.address]} target={target} onSelect={onSelect} />}
             </div>
           );
-        })}
+        })}</div>}
       </div>
     );
   };
@@ -338,14 +341,14 @@ export function Sidebar({ hosts, target, logs, forked, onSelect, onRegroup, unre
                         <span className="count">{busy ? `${busy} busy · ${list.length}` : list.length}</span>
                       </button>
                     </div>
-                    {shown && list.map((x: any) => (
+                    {shown && list.length > 0 && <div className="window-rows">{list.map((x: any) => (
                       <button key={x.address} className={`row ${target?.address === x.address ? "on" : ""}`} title={`${x.label} · ${x.app ?? "elsewhere"} · ${x.cwd ?? ""}`}
                         onClick={() => onSelect(elsewhereTarget(x) as Target)}>
                         <span className={`dot ${x.busy ? "dot-working" : "dot-idle"}`} />
                         <span className="label">{x.label}</span>
                         <span className={`row-model ${x.duplicate ? "warn" : ""}`}>{x.duplicate ? "Also open in Sheepy" : [x.agent === "codex" ? "Codex" : null, x.app].filter(Boolean).join(" · ")}</span>
                       </button>
-                    ))}
+                    ))}</div>}
                   </div>
                 );
               })()}
