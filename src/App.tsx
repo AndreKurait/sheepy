@@ -22,6 +22,7 @@ import { ShellPanel } from "./components/ShellPanel";
 import { isShellKey } from "./lib/view.js";
 import { EMPTY_HISTORY, navigate, goBack, goForward, forget, moved, historyKey } from "./lib/history.js";
 import { newLinks, forkOf, forkedAddresses, forkParents, parentAddress, sessionOf } from "./lib/forks.js";
+import { checkDue, UPDATE_EVERY } from "./lib/update.js";
 import type { Machine } from "./lib/core";
 
 export default function App() {
@@ -132,21 +133,28 @@ export default function App() {
     return () => clearInterval(t);
   }, []);
   // A newer release on GitHub: offered, installed with one click (the same
-  // checksum-checked installer), and restarted into. Asked at start and
-  // every 6 hours; "Later" hides that version until the next one. "What's
-  // new" shows the release's notes.
+  // checksum-checked installer), and restarted into. Asked at start, every
+  // hour, and when the window comes to the front after 15 minutes
+  // (lib/update.js); "Later" hides that version until the next one.
+  // "What's new" shows the release's notes.
   const [release, setRelease] = useState<{ latest: string; notes?: string | null; state: "offer" | "updating" | "failed"; error?: string } | null>(null);
   const [notesOpen, setNotesOpen] = useState(false);
   useEffect(() => {
-    const check = () => core.updateCheck()
-      .then((r) => {
-        if (!r?.newer || !r.latest || localStorage.getItem("update.later") === r.latest) return;
-        setRelease((x) => (x?.state === "updating" ? x : { latest: r.latest!, notes: r.notes ?? null, state: "offer" }));
-      })
-      .catch(() => {});
+    let last = 0;
+    const check = () => {
+      last = Date.now();
+      core.updateCheck()
+        .then((r) => {
+          if (!r?.newer || !r.latest || localStorage.getItem("update.later") === r.latest) return;
+          setRelease((x) => (x?.state === "updating" ? x : { latest: r.latest!, notes: r.notes ?? null, state: "offer" }));
+        })
+        .catch(() => {});
+    };
+    const focused = () => { if (checkDue(last, Date.now())) check(); };
     check();
-    const t = setInterval(check, 6 * 3600 * 1000);
-    return () => clearInterval(t);
+    const t = setInterval(check, UPDATE_EVERY);
+    window.addEventListener("focus", focused);
+    return () => { clearInterval(t); window.removeEventListener("focus", focused); };
   }, []);
   const update = async () => {
     if (!release) return;
