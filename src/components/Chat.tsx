@@ -498,12 +498,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     window.addEventListener("sheepy:move-to-terminal", toTerminal);
     return () => { window.removeEventListener("sheepy:move-to-chat", toChat); window.removeEventListener("sheepy:move-to-terminal", toTerminal); };
   });
+  // ⌘K's restart and fork reach this render's handlers, not an earlier one's
+  // (an event can come between a render and its effects).
+  const latest = useRef({ askRestart, doFork });
+  latest.current = { askRestart, doFork };
   useEffect(() => {
-    window.addEventListener("sheepy:restart-session", askRestart);
-    const fork = () => doFork();
+    const restart = () => latest.current.askRestart();
+    const fork = () => latest.current.doFork();
+    window.addEventListener("sheepy:restart-session", restart);
     window.addEventListener("sheepy:fork-session", fork);
-    return () => { window.removeEventListener("sheepy:restart-session", askRestart); window.removeEventListener("sheepy:fork-session", fork); };
-  });
+    return () => { window.removeEventListener("sheepy:restart-session", restart); window.removeEventListener("sheepy:fork-session", fork); };
+  }, []);
   const conv = useRef<HTMLDivElement>(null);
   // Just the searched-for words highlighted (where the window can; else the
   // matches are made bold).
