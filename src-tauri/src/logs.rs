@@ -328,6 +328,7 @@ pub fn follow(
             return plain_tail(&emit, &task_id, on, &file).await;
         }
         let tail = TAIL_BYTES.to_string();
+        let mut backoff = Backoff::new(3);
         loop {
             // The end of the log first.
             let first = match search(on, &["page", "--file", &file, "--tail", &tail], 120).await {
@@ -336,16 +337,17 @@ pub fn follow(
                     emit(
                         json!({ "id": task_id, "error": p.get("error").cloned().unwrap_or(json!("can't read the log")) }),
                     );
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(backoff.next_wait()).await;
                     continue;
                 }
                 Ok(None) => return plain_tail(&emit, &task_id, on, &file).await,
                 Err(e) => {
                     emit(json!({ "id": task_id, "error": e }));
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    tokio::time::sleep(backoff.next_wait()).await;
                     continue;
                 }
             };
+            backoff.reset();
             let mut offset = first["to"].as_u64().unwrap_or(0);
             emit(json!({
                 "id": task_id, "first": true, "lines": first["lines"], "from": first["from"], "to": offset,
@@ -367,6 +369,7 @@ pub fn follow(
                     }
                     Ok(Some(f)) if f.get("lines").is_some() => {
                         ok();
+                        backoff.reset();
                         let to = f["to"].as_u64().unwrap_or(offset);
                         if f["lines"].as_array().is_some_and(|l| !l.is_empty()) {
                             emit(
@@ -380,11 +383,11 @@ pub fn follow(
                             .and_then(|f| f.get("error").cloned())
                             .unwrap_or(json!("can't follow the log"));
                         emit(json!({ "id": task_id, "error": e }));
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        tokio::time::sleep(backoff.next_wait()).await;
                     }
                     Err(e) => {
                         emit(json!({ "id": task_id, "error": e }));
-                        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                        tokio::time::sleep(backoff.next_wait()).await;
                     }
                 }
             }
@@ -398,6 +401,33 @@ pub fn follow(
 pub fn unfollow(follows: &Follows, id: &str) {
     if let Some(h) = follows.0.lock().unwrap().remove(id) {
         h.abort();
+    }
+}
+
+/// How long a follow waits before it retries a failed read: doubles from
+/// `first` up to `CAP`, and starts over after a read that works. A machine
+/// that stays unreachable is then tried about once a minute, not every few seconds.
+struct Backoff {
+    first: u64,
+    next: u64,
+}
+
+impl Backoff {
+    const CAP: u64 = 60;
+
+    fn new(first: u64) -> Self {
+        Backoff { first, next: first }
+    }
+
+    /// The wait for the next retry; the one after it is twice as long, up to the cap.
+    fn next_wait(&mut self) -> std::time::Duration {
+        let wait = self.next;
+        self.next = (self.next * 2).min(Self::CAP);
+        std::time::Duration::from_secs(wait)
+    }
+
+    fn reset(&mut self) {
+        self.next = self.first;
     }
 }
 
@@ -470,6 +500,15 @@ pub fn split_lines(text: &str, offset: u64, skip_first: bool) -> (Vec<Value>, u6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_back_off_to_a_cap_and_start_over_after_a_good_read() {
+        let mut b = Backoff::new(3);
+        let waits: Vec<u64> = (0..7).map(|_| b.next_wait().as_secs()).collect();
+        assert_eq!(waits, vec![3, 6, 12, 24, 48, 60, 60]);
+        b.reset();
+        assert_eq!(b.next_wait().as_secs(), 3);
+    }
 
     #[tokio::test]
     async fn the_codex_helper_runs_and_finds_nothing_without_codex() {
