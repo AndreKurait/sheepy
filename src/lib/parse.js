@@ -176,6 +176,8 @@ export class Transcript {
     if (/^\[Request interrupted/.test(text)) return this.note("Interrupted");
     // Other tag-wrapped injections (task notifications, environment context).
     if (/^<([a-z_-]+)[^>]*>[\s\S]*<\/\1>$/.test(text)) return;
+    // An image Claude Code took from a pasted path is "[Image #2]" in the text: the picture shows instead.
+    if (images.length) text = text.replace(/\[Image #\d+\]/g, "").replace(/[ \t]{2,}/g, " ").trim();
     if (!text && !images.length) return;
     // A message of the person's in the conversation is no longer queued,
     // whatever the queue's records said (they drift over a long session: a

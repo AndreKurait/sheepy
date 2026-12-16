@@ -145,3 +145,13 @@ test("the queue doesn't drift: a message taken is out of it, though a dequeue to
   ]);
   assert.deepEqual(t.queue, ["Even the scope part"]);
 });
+
+test("an image Claude Code took from a pasted path: the picture, without its [Image #2]", () => {
+  const t = feed([
+    user([{ type: "text", text: "what's this? [Image #2]" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } }]),
+    user([{ type: "text", text: "[Image: source: /Users/me/.sheepy/images/pasted-17.png]" }], { isMeta: true }),
+    user([{ type: "text", text: "[Image #3]" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } }]),
+    user("the text [Image #4] stays without a picture"),
+  ]);
+  assert.deepEqual(t.entries.map((e) => [e.text, e.images.length]), [["what's this?", 1], ["", 1], ["the text [Image #4] stays without a picture", 0]]);
+});

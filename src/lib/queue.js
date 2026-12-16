@@ -1,7 +1,9 @@
 // Messages sent while the agent works: shown as queued until they're in the
 // conversation. Plain functions, tested in test/queue.test.js.
+import { savedImages } from "./images.js";
 
-const norm = (s) => String(s ?? "").replace(/<\/?pasted_content[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+// Without a pasted image's path (Claude Code logs the image, not the path).
+const norm = (s) => savedImages(String(s ?? "")).text.replace(/<\/?pasted_content[^>]*>/g, " ").replace(/\s+/g, " ").trim();
 
 // What Claude Code queues for itself (a background task's or monitor's
 // notification, another session's message): not the person's.

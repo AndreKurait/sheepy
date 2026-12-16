@@ -58,6 +58,9 @@ for it. Downloading the zip from the releases page by hand, run
 - **Outline**: hover the conversation, then the ticks at its right edge,
   for a list of your prompts; the one in view is marked, and clicking one
   goes to it.
+- **Images**: paste (⌘V) or drop a screenshot into the message box to send
+  it with the message. To an agent in a terminal, it's saved on the
+  session's machine (`~/.sheepy/images`) and its path added to the message.
 - **Files** an agent names are links: they open beside the conversation,
   Markdown drawn as GitHub draws it, redrawn as the file changes.
 - **Comments on a file**: select text in it and *Comment*. Drafts are kept

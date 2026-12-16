@@ -27,6 +27,7 @@ import { toolNames } from "../lib/tools.js";
 import { plainError } from "../lib/errors.js";
 import { randomName } from "../lib/names.js";
 import { asEarlier, forkBoundary, parentLog } from "../lib/forkjoin.js";
+import { savedImages } from "../lib/images.js";
 import { AskCard } from "./AskCard";
 import { StatusCard, contextText } from "./StatusCard";
 import { TerminalView } from "./TerminalView";
@@ -232,19 +233,46 @@ function ForkedFrom({ title, onOpen }: { title: string | null; onOpen?: () => vo
   );
 }
 
-function EntryView({ e, subagents, onOpenSubagent, words, onFork }: { e: Entry; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void; words?: string[]; onFork?: () => void }) {
+// An image pasted for an agent in a terminal, read back from the session's
+// machine to show in its message (once each: kept here); its path when it
+// can't be read.
+const savedPictures = new Map<string, string>();
+function SavedImage({ machine, path }: { machine: string | null; path: string }) {
+  const key = `${machine ?? ""}:${path}`;
+  const [src, setSrc] = useState<string | null>(() => savedPictures.get(key) ?? null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    if (savedPictures.has(key)) return;
+    let alive = true;
+    core.readFile(machine, path, null, true).then((f) => {
+      const ext = path.split(".").pop();
+      if (!f?.data) throw new Error("no image");
+      const url = `data:image/${ext};base64,${f.data}`;
+      savedPictures.set(key, url);
+      if (alive) setSrc(url);
+    }).catch(() => { if (alive) setFailed(true); });
+    return () => { alive = false; };
+  }, [key]);
+  if (failed) return <code className="msg-img-path">{path}</code>;
+  return src ? <img className="msg-img" src={src} alt="Pasted image" title={path} /> : <div className="msg-img loading" aria-label="Loading image" />;
+}
+
+function EntryView({ e, machine, subagents, onOpenSubagent, words, onFork }: { e: Entry; machine: string | null; subagents: SubAgent[]; onOpenSubagent: (s: SubAgent) => void; words?: string[]; onFork?: () => void }) {
   const mark = (t: string) => (words?.length ? markWords(t, words) : t);
   switch (e.kind) {
-    case "user":
+    case "user": {
+      const { text, paths } = e.command ? { text: e.text, paths: [] } : savedImages(e.text);
       return (
         <div className="msg-row mine">
           <div className={`bubble ${e.command ? "command" : ""}`}>
-            {e.text && (e.command ? <code>{e.text}</code> : words?.length ? <PlainText text={e.text} words={words} /> : <Markdown text={e.text} typed />)}
+            {text && (e.command ? <code>{text}</code> : words?.length ? <PlainText text={text} words={words} /> : <Markdown text={text} typed />)}
             {(e.images ?? []).map((im: any, i: number) => <img key={i} className="msg-img" src={`data:image/${im.ext ?? "png"};base64,${im.data}`} />)}
+            {paths.map((p: string) => <SavedImage key={p} machine={machine} path={p} />)}
           </div>
           {e.text && <MessageActions text={e.text} side="mine" onFork={onFork} />}
         </div>
       );
+    }
     case "assistant":
       return <div className="msg-row theirs"><Markdown text={mark(e.text)} /><MessageActions text={e.text} side="theirs" onFork={onFork} /></div>;
     case "tools":
@@ -890,7 +918,10 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
                   <div key={m.id} className="entry">
                     <div className="msg-row mine">
                       <div className={`bubble queued ${m.state}`}>
-                        <Markdown text={m.text} typed />
+                        {(() => {
+                          const { text, paths } = savedImages(m.text);
+                          return <>{text && <Markdown text={text} typed />}{paths.map((p: string) => <SavedImage key={p} machine={machine} path={p} />)}</>;
+                        })()}
                         <div className="queued-tag">
                           {m.state === "queued" ? <>◷ Queued · sends when {agentName} is ready</> : <>Sending…</>}
                         </div>
@@ -905,7 +936,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           itemContent={(i, e) => (
             <div className={`entry ${hit >= 0 && hits[hit] === i ? "found" : ""} ${landed === i ? "landed" : ""}`} data-index={i}>
               {forkedAt != null && forkedAt > 0 && forkedAt === i && forkedFrom}
-              <EntryView e={e} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} onFork={forkFrom(i)} />
+              <EntryView e={e} machine={machine} subagents={subagents} onOpenSubagent={openSub} words={!highlighting && hits.includes(i) ? words : undefined} onFork={forkFrom(i)} />
             </div>
           )}
           computeItemKey={(_, e) => e.key}
@@ -933,7 +964,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
           ]} />}
           <AnnotationTray {...notes} />
           <Composer agent={agent} agentName={agentName} address={target.address} narrow={narrow}
-            sendVia={helper ? (text) => tell({ c: "send", text }) : undefined}
+            sendVia={helper ? (text, images) => tell(images.length ? { c: "send", text, images } : { c: "send", text }) : undefined}
             stopVia={helper ? () => tell({ c: "interrupt" }) : undefined}
             commands={helper ? helped.commands ?? (agent === "codex" ? CODEX_IN_CHAT : null) : null}
             local={helper ? localCommand : undefined} working={status === "working"} blocked={status === "blocked"} annos={notes.annos} onSentAnnos={notes.clear}
