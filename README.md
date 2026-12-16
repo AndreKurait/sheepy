@@ -66,9 +66,9 @@ for it. Downloading the zip from the releases page by hand, run
   a margin beside their text (in a list when the viewer is narrow), can be
   resolved and reopened, and say so when their text was deleted.
 - **Fork** (the header's fork button, or ⌘K): a new session with the
-  conversation so far, in the same folder, machine and group, named
-  "… (fork 1)", "… (fork 2)", and a fork of that "… (fork 1.1)"; the
-  original goes on as it was (Claude Code's
+  conversation so far, in the same folder, machine and group, with a
+  random name of its own (its sidebar row says Forked and sits under its
+  parent's); the original goes on as it was (Claude Code's
   `--fork-session`, Codex's `thread/fork`). Or from any point: **Fork** on
   a reply (hover it) forks through that reply (Codex: through its turn);
   on a message of yours, from before it, with the message in the fork's

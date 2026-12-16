@@ -252,7 +252,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
-    # A fork's name is Sheepy's ("… (fork)"), not the log's it came from.
+    # A fork's name is the one Sheepy gave it, not the log's it came from.
     if name and (not resume or fork):
         naming["named"] = naming["done"] = True
         h.set(title=name)
