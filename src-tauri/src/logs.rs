@@ -311,8 +311,11 @@ pub fn follow(
         let failed = std::sync::atomic::AtomicBool::new(false);
         let emit = |v: Value| {
             if let Some(e) = v.get("error") {
-                log::warn!("reading {}: {}", task_id, e);
-                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Log the start of a failure, not each retry of it: a machine
+                // that stays unreachable would otherwise log every few seconds.
+                if !failed.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    log::warn!("reading {}: {}", task_id, e);
+                }
             } else {
                 failed.store(false, std::sync::atomic::Ordering::Relaxed);
             }
