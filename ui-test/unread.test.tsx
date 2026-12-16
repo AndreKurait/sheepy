@@ -103,3 +103,26 @@ describe("the read/unread button", () => {
     expect(row("Fix checkout").querySelector(".row-model")).toBeNull();
   });
 });
+
+describe("the sidebar's signs, lined up", () => {
+  it("a group's unread count and its sessions' unread dots sit in the same slot at the row's end, a folded group's sign before it", async () => {
+    serve([term("t1", "Fix checkout", "done", 5000, 3), term("t2", "Router work", "working", 6000, 2)]);
+    render(<App />);
+    await screen.findByText("Fix checkout");
+    await waitFor(() => expect(row("Fix checkout").classList.contains("unread")).toBe(true));
+    // Each row ends with its slot: the dot in it, nothing after it but the hover buttons.
+    const dot = row("Fix checkout").querySelector(".unread-dot") as HTMLElement;
+    expect(dot.parentElement?.classList.contains("slot")).toBe(true);
+    expect(row("Router work").querySelector(".slot")).toBeTruthy();
+    const head = document.querySelector("aside.sidebar .window-toggle") as HTMLElement;
+    const badge = head.querySelector(".count.unread-count") as HTMLElement;
+    expect(badge.textContent).toBe("1");
+    expect(badge.parentElement?.classList.contains("slot")).toBe(true);
+    expect(head.lastElementChild).toBe(badge.parentElement);
+    // Folded, the group's sign (one of its sessions works) comes before its count, not after.
+    fireEvent.click(head);
+    await waitFor(() => expect(head.querySelector(".dot")).toBeTruthy());
+    expect(head.lastElementChild?.classList.contains("slot")).toBe(true);
+    expect(head.lastElementChild?.querySelector(".dot")).toBeNull();
+  });
+});

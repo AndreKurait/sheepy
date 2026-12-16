@@ -1094,6 +1094,22 @@ html, body, .app { background: var(--sidebar); }
 .outline-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 720px) { .outline { display: none; } }
 
+/* The right end of every sidebar row: one slot, the same width and place,
+   for a group's unread count, a session's unread dot, a folded host's sign.
+   A group's badge then sits right over its sessions' dots. */
+.slot { flex: none; min-width: 22px; display: inline-flex; align-items: center; justify-content: center; }
+.slot:empty { visibility: hidden; }
+.window-head { padding-right: 0; }
+.window-toggle, .host-toggle { padding-right: 8px; }
+.row { padding-right: 8px; }
+.row:hover .slot { display: none; }
+.slot .unread-dot, .slot .dot { width: 7px; height: 7px; }
+.slot .count.unread-count { min-width: 18px; height: 17px; line-height: 17px; padding: 0 5px; }
+/* A narrow sidebar: the titles get the room; a fork shows it by where it
+   sits and its name. */
+.sidebar { container-type: inline-size; container-name: sidebar; }
+@container sidebar (max-width: 250px) { .row-tag { display: none; } }
+
 /* Motion: quick and quiet. Reduced motion turns it all off (above). */
 .virtuoso { transition: opacity 0.14s ease; animation: chat-in 0.22s ease-out; }
 .conversation.fading .virtuoso { opacity: 0; }

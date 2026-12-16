@@ -221,8 +221,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
               onDragEnd={() => { setDraggingGroup(null); setOver(null); }}>
               <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
               <span className="label">{w.name}</span>
-              {(() => { const n = sessions.filter((x) => !(target?.address === x.address) && unread(x.terminal)).length; return n ? <span className="count unread-count" title={`${n} unread`}>{n}</span> : <span className="count">{sessions.length}</span>; })()}
               {!open && w.status !== "idle" && <StatusDot status={w.status} />}
+              <span className="slot">{(() => { const n = sessions.filter((x) => !(target?.address === x.address) && unread(x.terminal)).length; return n ? <span className="count unread-count" title={`${n} unread`}>{n}</span> : <span className="count">{sessions.length}</span>; })()}</span>
             </button>
           )}
           {/* Shown on hover, over the row's right end (they take no room). */}
@@ -248,7 +248,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                 {s.status === "working" || s.status === "blocked" || s.status === "error" ? <StatusDot status={s.status} /> : <span className="dot-space" aria-hidden="true" />}
                 <span className="label">{isClosing ? `Closing ${s.title}…` : s.title}</span>
                 {forked?.has(s.address) && !isClosing && <span className="row-tag" title="A fork of another conversation">Forked</span>}
-                {isNew && <span className="unread-dot" aria-label="Unread" />}
+                <span className="slot">{isNew && <span className="unread-dot" aria-label="Unread" />}</span>
                 {!isClosing && (onMarkRead || onMarkUnread) && (
                   <span className="row-x row-mark" title={isNew ? "Mark as read" : "Mark as unread"} aria-label={isNew ? "Mark as read" : "Mark as unread"}
                     {...pressable(() => { if (isNew) onMarkRead?.([s.address]); else onMarkUnread?.(s.address); })}>
@@ -308,7 +308,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
                   <span className={`chev ${open ? "open" : ""}`}><ChevronIcon /></span>
                   {st !== "connected" && <span className={`dot ${st === "connecting" ? "dot-working" : "dot-blocked"}`} title={st} />}
                   <span className="label">{h.name}</span>
-                  {!open && h.status !== "idle" && <StatusDot status={h.status} />}
+                  {!open && h.status !== "idle" && <span className="slot"><StatusDot status={h.status} /></span>}
                 </button>
                 <span className="actions">
                   <button className="add" title={`New session on ${h.name}`}

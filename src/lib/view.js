@@ -39,7 +39,9 @@ export const GROUPINGS = [
 ];
 
 /** How narrow and how wide the sidebar can be dragged. */
-export const SIDEBAR_MIN = 200;
+// Narrow enough to give the conversation room, wide enough for the
+// window's buttons beside its traffic lights.
+export const SIDEBAR_MIN = 236;
 export const SIDEBAR_MAX = 560;
 
 /** A sidebar width within its limits, in whole pixels (the default for anything odd). */
