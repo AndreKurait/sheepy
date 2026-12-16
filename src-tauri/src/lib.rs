@@ -270,6 +270,17 @@ async fn page(machine: Option<String>, file: String, from: u64, to: u64) -> Resu
     logs::page(machine.as_deref(), &file, from, to).await
 }
 
+/// Where a record starts in a conversation's log (logs::line_of): where a
+/// fork's own history joins its parent's.
+#[tauri::command]
+async fn log_line_of(
+    machine: Option<String>,
+    file: String,
+    uuid: String,
+) -> Result<Option<u64>, String> {
+    logs::line_of(machine.as_deref(), &file, &uuid).await
+}
+
 #[tauri::command]
 async fn search(machine: Option<String>, args: Vec<String>) -> Result<Value, String> {
     logs::search_json(machine.as_deref(), args).await
@@ -1995,6 +2006,7 @@ pub fn run() {
             locate,
             subagents,
             page,
+            log_line_of,
             search,
             follow,
             unfollow,
