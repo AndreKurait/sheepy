@@ -575,12 +575,19 @@ fn started(out: &hc::Out, machine: Option<&str>, folder: Option<&str>) -> Result
         .and_then(|e| e.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or("");
+    // The program that failed to start is named in the message: cannot start "codex": ...
+    let program = message.split('"').nth(1).unwrap_or("claude");
+    let name = match program {
+        "claude" => "Claude Code",
+        "codex" => "Codex",
+        other => other,
+    };
     let text = if kind == "spawn_failed" && message.contains("No such file or directory") {
         match folder {
             Some(f) => {
-                format!("There's no folder {f} on {host} (or Claude Code isn't installed there).")
+                format!("There's no folder {f} on {host} (or {name} isn't installed there).")
             }
-            None => format!("Claude Code isn't installed on {host} (claude wasn't found)."),
+            None => format!("{name} isn't installed on {host} ({program} wasn't found)."),
         }
     } else if !message.is_empty() {
         message
@@ -2437,6 +2444,21 @@ mod tests {
         assert_eq!(
             started(&o, None, None).unwrap_err(),
             "Claude Code isn't installed on this computer (claude wasn't found)."
+        );
+    }
+
+    #[test]
+    fn a_missing_codex_is_named_codex() {
+        let o = out(
+            r#"{"error":{"hint":"check the program name and cwd","kind":"spawn_failed","message":"cannot start \"codex\": No such file or directory (os error 2)"}}"#,
+        );
+        assert_eq!(
+            started(&o, None, None).unwrap_err(),
+            "Codex isn't installed on this computer (codex wasn't found)."
+        );
+        assert_eq!(
+            started(&o, Some("vps"), Some("/Volumes/x")).unwrap_err(),
+            "There's no folder /Volumes/x on vps (or Codex isn't installed there)."
         );
     }
 
