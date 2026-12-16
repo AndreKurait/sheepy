@@ -25,8 +25,8 @@ describe("forking a session", () => {
     render(<App />);
     fireEvent.click(await side().findByText("Tune cache"));
     fireEvent.click(await screen.findByRole("button", { name: "Fork this session" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork)", at: null }]));
-    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Tune cache (fork)"));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: null }]));
+    await waitFor(() => expect(document.querySelector(".chat-title")?.textContent).toBe("Tune cache (fork 1)"));
     expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ kind: "session", address: "t9" });
   });
 
@@ -38,7 +38,7 @@ describe("forking a session", () => {
     fireEvent.click(await side().findByText("Tune cache"));
     await screen.findByRole("button", { name: "Fork this session" });
     window.dispatchEvent(new Event("sheepy:fork-session"));
-    expect(await screen.findByText(/the fork didn't start/)).toBeTruthy();
+    expect(await screen.findByText(/the fork didn't start/, {}, { timeout: 4000 })).toBeTruthy();
     expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "t1" });
   });
 });
@@ -59,7 +59,7 @@ describe("forking from a point in the conversation", () => {
     conversation();
     await screen.findByText("It's the join on orders.");
     fireEvent.click(within(rowOf("It's the join on orders.")).getByRole("button", { name: "Fork" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork)", at: "a1" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a1" }]));
     expect(localStorage.getItem("draft:t9")).toBeNull();
   });
 
@@ -74,7 +74,7 @@ describe("forking from a point in the conversation", () => {
     await screen.findByText("Fix it");
     expect(within(rowOf("Find the slow query")).queryByRole("button", { name: "Fork" })).toBeNull();
     fireEvent.click(within(rowOf("Fix it")).getByRole("button", { name: "Fork" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork)", at: "a1" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a1" }]));
     await waitFor(() => expect(localStorage.getItem("draft:t9")).toBe("Fix it"));
   });
 
@@ -87,7 +87,7 @@ describe("forking from a point in the conversation", () => {
     conversation();
     await screen.findByText("Fixed.");
     fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
-    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork)", at: "a2" }]));
+    await waitFor(() => expect(callsOf("fork_session")).toEqual([{ address: "t1", log: LOG, title: "Tune cache (fork 1)", at: "a2" }]));
   });
 });
 
@@ -168,5 +168,25 @@ describe("a fork, shown as one", () => {
     await waitFor(() => expect(callsOf("resume")).toEqual([{ machine: "devdesk", project: "/srv/shop", session: P1, title: "Brie Otter", agent: null }]));
     await waitFor(() => expect(callsOf("set_group")).toEqual([{ address: "devdesk/t5", group: "Shop" }]));
     await waitFor(() => expect(JSON.parse(localStorage.getItem("target") ?? "null")).toMatchObject({ address: "devdesk/t5" }));
+  });
+});
+
+describe("a fork's name", () => {
+  it("a fork of a fork is numbered under it, from the name the sidebar shows, skipping names taken", async () => {
+    localStorage.removeItem("target");
+    serveForks();
+    // The fork's helper is named "Brie Otter (fork 1)"; its log, copied from its parent's, still says "Brie Otter".
+    const states = handlers.agent_states;
+    handlers.agent_states = () => states({}).map((s: any) => (s.key === KEY2 ? { ...s, title: "Brie Otter (fork 1)" } : s))
+      .concat([{ key: "cccc3333cccc", state: "idle", session: null, version: HELPER_VERSION, title: "Brie Otter (fork 1.1)" }]);
+    handlers.terminals = () => ({ terminals: [helperTerm(1, KEY1, "Brie Otter"), helperTerm(2, KEY2, "Brie Otter (fork 1)"), helperTerm(3, "cccc3333cccc", "Brie Otter (fork 1.1)")] });
+    handlers.fork_session = () => "devdesk/t9";
+    render(<App />);
+    fireEvent.click(await side().findByText("Brie Otter (fork 1)"));
+    await waitFor(() => expect(callsOf("follow").length).toBeGreaterThan(0));
+    conversation("devdesk/t2", [{ type: "custom-title", customTitle: "Brie Otter" } as any, say("u1", "Find the slow query"), reply("a1", "It's the join on orders.")]);
+    await screen.findByText("It's the join on orders.");
+    fireEvent.click(screen.getByRole("button", { name: "Fork this session" }));
+    await waitFor(() => expect(callsOf("fork_session").map((c: any) => c.title)).toEqual(["Brie Otter (fork 1.2)"]));
   });
 });

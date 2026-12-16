@@ -218,8 +218,10 @@ function EntryView({ e, subagents, onOpenSubagent, words, onFork }: { e: Entry; 
   }
 }
 
-export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent }: {
+export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForward, view, setView, shell = false, model, onModelChanged, outside = [], ended = null, forkOf = null, onOpenParent, names = [] }: {
   target: Target; terminal: Terminal | null;
+  // The names sessions have now: a fork's name is one that isn't taken.
+  names?: string[];
   // The session this one was forked from (lib/forks.js), and a way to open it.
   forkOf?: { parent: string; at: string | null; title: string | null } | null;
   onOpenParent?: () => Promise<void>;
@@ -406,7 +408,9 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     setForking(true);
     setRenameError(null);
     try {
-      const name = forkName(title);
+      // From the session's own name, as the sidebar shows it: a fork's log
+      // starts as its parent's, name included, until its first message.
+      const name = forkName((helper && (terminal as any)?.title) || title, names);
       const at = from ? from.at : transcript?.latestPoint() ?? null;
       const address = await core.forkSession(target.address, file, name, at);
       if (from?.draft) localStorage.setItem(`draft:${address}`, from.draft);
@@ -494,12 +498,17 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
     window.addEventListener("sheepy:move-to-terminal", toTerminal);
     return () => { window.removeEventListener("sheepy:move-to-chat", toChat); window.removeEventListener("sheepy:move-to-terminal", toTerminal); };
   });
+  // ⌘K's restart and fork reach this render's handlers, not an earlier one's
+  // (an event can come between a render and its effects).
+  const latest = useRef({ askRestart, doFork });
+  latest.current = { askRestart, doFork };
   useEffect(() => {
-    window.addEventListener("sheepy:restart-session", askRestart);
-    const fork = () => doFork();
+    const restart = () => latest.current.askRestart();
+    const fork = () => latest.current.doFork();
+    window.addEventListener("sheepy:restart-session", restart);
     window.addEventListener("sheepy:fork-session", fork);
-    return () => { window.removeEventListener("sheepy:restart-session", askRestart); window.removeEventListener("sheepy:fork-session", fork); };
-  });
+    return () => { window.removeEventListener("sheepy:restart-session", restart); window.removeEventListener("sheepy:fork-session", fork); };
+  }, []);
   const conv = useRef<HTMLDivElement>(null);
   // Just the searched-for words highlighted (where the window can; else the
   // matches are made bold).

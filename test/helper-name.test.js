@@ -59,7 +59,7 @@ test("a fork: the conversation resumed as a new session, with Sheepy's name, and
   const id = "0412402d-2239-43de-b2a4-2e360538da88";
   const { args, state } = await run(["--resume", id, "--fork", "1", "--name", "Brie Otter (fork)"]);
   assert.deepEqual(args.slice(args.indexOf("--resume"), args.indexOf("--resume") + 3), ["--resume", id, "--fork-session"]);
-  assert.ok(!args.includes("--name"), "the name is Sheepy's, not given to Claude Code");
+  assert.equal(args[args.indexOf("--name") + 1], "Brie Otter (fork)", "its own name, so it isn't its parent's");
   assert.equal(state.title, "Brie Otter (fork)");
   assert.equal(state.fork, id);
   assert.equal(state.session, null, "not the one it came from: Claude Code gives it an id with the first message");
@@ -117,7 +117,9 @@ test("a fork from a point: Claude Code resumes through that reply, and the fork 
   assert.equal(args[at + 1], "a1", "through that reply");
   assert.equal(state.fork, id);
   assert.equal(state.fork_at, "a1");
-  assert.equal(readFileSync(state.log, "utf8"), lines.slice(0, 2).join(""), "the conversation through it, nothing after");
+  assert.equal(readFileSync(state.log, "utf8"), lines.slice(0, 2).join("") + JSON.stringify({ type: "custom-title", customTitle: "Brie Otter (fork)" }) + "\n",
+    "the conversation through it, nothing after, and the fork's own name");
+  assert.equal(args[args.indexOf("--name") + 1], "Brie Otter (fork)", "its name in its own log");
 });
 
 test("a fork from a point that isn't in the log shows all of it; a point without a fork is no fork", async () => {
@@ -128,7 +130,7 @@ test("a fork from a point that isn't in the log shows all of it; a point without
   const all = '{"type":"user","uuid":"u1"}\n{"type":"assistant","uuid":"a1"}\n';
   writeFileSync(join(project, `${id}.jsonl`), all);
   const { state } = await run(["--resume", id, "--fork", "1", "--fork-at", "gone", "--name", "Brie Otter (fork)"], { HOME: home });
-  assert.equal(readFileSync(state.log, "utf8"), all);
+  assert.equal(readFileSync(state.log, "utf8"), all + JSON.stringify({ type: "custom-title", customTitle: "Brie Otter (fork)" }) + "\n");
   const plain = await run(["--resume", id, "--fork-at", "a1"], { HOME: home });
   assert.ok(!plain.args.includes("--resume-session-at"));
   assert.ok(!plain.args.includes("--fork-session"));
