@@ -1,8 +1,11 @@
 // The helper (src-tauri/src/sheepy_agent.py) against stand-ins for Claude
-// Code and Codex that replay their protocols, as recorded from the real
-// ones: what its state says for notifications. When a session is idle
-// with nothing left to do, which questions block, work still running in
-// the background, messages queued, and the person stopping it.
+// Code and Codex that replay their protocols: what its state says for
+// notifications. When a session is idle with nothing left to do, which
+// questions block, work still running in the background, messages queued,
+// and the person stopping it. A test that says "as recorded" replays, in
+// order, the lines the helper reads from a recording of the real Claude
+// Code 2.1.351 or Codex 0.178; the others are from their protocols' own
+// documentation and schema, and say so.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -291,14 +294,16 @@ test("Claude Code is asked for its session state, as its Agent SDK asks", async 
 
 
 test("Claude Code: a turn ending while a sub-agent runs isn't idle; idle is when it says so", async () => {
-  // As recorded: results come while its sub-agent runs; idle once, at the end.
+  // As recorded: a result while its sub-agent runs, the sub-agent's own
+  // messages, its end, the reply, and idle once, at the end.
+  const sub = { ...said("hi"), parent_tool_use_id: "toolu_1" };
   const { states, events } = await run("claude", [[
     state("running"), tasks("local_agent"), said("started"), result(), gate("agent"),
-    result(), 80, tasks(), said("all done"), result(), state("idle"),
+    sub, tasks(), said("all done"), result(), state("idle"),
   ]], [send()], { gates: { agent: (s) => s.state === "working" && s.background.includes("agent") } });
   assert.deepEqual(words(events), ["idle", "working", "idle"], "no idle in between");
   const end = states.at(-1);
-  assert.equal(end.turns, 1, "one finished turn, not three");
+  assert.equal(end.turns, 1, "one finished turn, not two");
   assert.deepEqual(end.background, []);
   assert.ok(states.some((s) => s.state === "working" && s.background.includes("agent")), "the sub-agent was running");
 });
@@ -325,45 +330,75 @@ test("Claude Code without session state (an older one): a turn's end is idle, as
 const toolResult = (text) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: text }] } });
 const idle = (turns, more = {}) => ({ state: "idle", turns, asks: [], background: [], queued: 0, stopped: false, ...more });
 
-test("Claude Code's question: waiting, with the question in the state; answered, gone", async () => {
+test("Claude Code's question, as recorded: waiting once it has asked, with the question in the state; answered, gone", async () => {
+  // As recorded: requires_action comes just before the question it's for.
   const q = { questions: [{ question: "Tea or coffee?", header: "Drink", options: [{ label: "Tea" }, { label: "Coffee" }] }] };
-  const { states, events } = await run("claude", [[
-    state("running"), askOf("r1", "AskUserQuestion", q, { requires_user_interaction: true }), state("requires_action"), "answer",
-    state("running"), said("Tea it is"), result(), state("idle"),
-  ]], [send(), { c: "answer", id: "r1", behavior: "allow", updatedInput: q, when: (s) => s.state === "waiting" }]);
-  const waiting = states.find((s) => s.state === "waiting");
-  assert.deepEqual(waiting.asks, [{ id: "r1", text: "Tea or coffee?" }]);
-  assert.deepEqual(states.at(-1).asks, []);
-  assert.equal(states.at(-1).state, "idle");
+  const answer = { ...q, answers: { "Tea or coffee?": "Tea" } };
+  const { states, events, requests } = await run("claude", [[
+    state("running"), said("Asking"), state("requires_action"),
+    askOf("r1", "AskUserQuestion", q, { display_name: "AskUserQuestion", requires_user_interaction: true }), "answer",
+    state("running"), toolResult("Tea"), said("Tea"), result({ result: "Tea", queued_turn_count: 0 }), state("idle"),
+  ]], [send(), { c: "answer", id: "r1", behavior: "allow", updatedInput: answer, when: (s) => s.state === "waiting" }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "asked r1", "status working", "status idle"],
+    "waiting once the question is here, not at requires_action");
+  assert.deepEqual([...new Set(states.filter((s) => s.state === "waiting").map((s) => JSON.stringify(s.asks)))],
+    [JSON.stringify([{ id: "r1", text: "Tea or coffee?" }])], "never waiting without the question");
+  assert.deepEqual(settled(states.at(-1)), idle(1));
   assert.equal(events.find((e) => e.t === "ask").blocking, true);
+  assert.deepEqual(requests.filter((r) => r.type === "control_response"),
+    [{ type: "control_response", response: { subtype: "success", request_id: "r1", response: { behavior: "allow", updatedInput: answer } } }]);
   const answered = states.filter((s) => s.input_at).map((s) => s.input_at);
   assert.ok(answered.at(-1) > answered[0], "answering is the person's word too");
 });
 
-test("Claude Code: a question it doesn't wait for isn't waiting; a withdrawn one goes", async () => {
-  const { states, events } = await run("claude", [[
-    state("running"), askOf("r1", "Bash", { command: "rm -rf build" }, { non_blocking: true }), 80,
-    askOf("r2", "Bash", { command: "npm publish" }), gate("waiting"),
-    { type: "control_cancel_request", request_id: "r2" }, 80, said("ok"), 80, result(), state("idle"),
-  ]], [send()], { gates: { waiting: (s) => s.state === "waiting" } });
-  assert.equal(events.find((e) => e.t === "ask" && e.id === "r1").blocking, false);
-  assert.ok(!states.some((s) => s.asks.some((a) => a.id === "r1")), "not one to notify about");
-  assert.deepEqual(states.find((s) => s.state === "waiting").asks, [{ id: "r2", text: "Wants to run npm publish" }]);
-  assert.ok(events.some((e) => e.t === "asked" && e.id === "r2" && e.cancelled));
-  assert.deepEqual(words(events), ["idle", "working", "waiting", "working", "idle"]);
+test("Claude Code: requires_action for a request Sheepy refuses isn't waiting on the person (its protocol's request_user_dialog; not recorded)", async () => {
+  const { states, events, requests } = await run("claude", [[
+    state("running"), state("requires_action"), { type: "control_request", request_id: "d1", request: { subtype: "request_user_dialog" } },
+    state("running"), said("ok"), result(), state("idle"),
+  ]], [send()]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle"]);
+  assert.ok(!states.some((s) => s.state === "waiting"));
+  assert.deepEqual(requests.filter((r) => r.type === "control_response"),
+    [{ type: "control_response", response: { subtype: "error", request_id: "d1", error: "not supported by Sheepy" } }]);
 });
 
-test("Claude Code: the person stopping it is kept until their next message; queued messages counted", async () => {
-  const { states } = await run("claude", [
-    [state("running"), said("working on it"), 400, result({ subtype: "error_during_execution", is_error: false, queued_turn_count: 1 }), state("idle")],
-    [state("running"), said("done"), result({ queued_turn_count: 0 }), state("idle")],
-  ], [send(), { c: "interrupt", when: (s) => s.queued === 1 }, { ...send("again"), when: (s) => s.stopped && s.queued === 1 }]);
-  const stopped = states.find((s) => s.stopped);
-  assert.ok(stopped, "stopped by the person");
-  assert.ok(states.some((s) => s.queued === 1));
-  const end = states.at(-1);
-  assert.equal(end.stopped, false, "a new message is new work");
-  assert.equal(end.queued, 0);
+test("Claude Code: a question it withdraws goes (its protocol's control_cancel_request; not recorded)", async () => {
+  // Claude Code 2.1.351 has no `non_blocking` on can_use_tool: every question blocks.
+  const { states, events } = await run("claude", [[
+    state("running"), bash("r1", "npm publish"), gate("waiting"),
+    { type: "control_cancel_request", request_id: "r1" }, said("ok"), result(), state("idle"),
+  ]], [send()], { gates: { waiting: (s) => s.state === "waiting" } });
+  assert.deepEqual(settled(states.find((s) => s.state === "waiting")), { ...idle(0), state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish" }] });
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "asked r1 cancelled", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
+test("Claude Code: the person stopping it, as recorded: stopped until their next message, and not an error", async () => {
+  // As recorded: the stop ends the turn with error_during_execution, is_error: true.
+  const sleep = { type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "sleep 30" } }] } };
+  const { states, events, requests } = await run("claude", [
+    [state("running"), sleep, "interrupt", toolResult("The user doesn't want to proceed with this tool use."),
+      { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } },
+      result({ subtype: "error_during_execution", is_error: true, queued_turn_count: 0, terminal_reason: "aborted_tools" }), state("idle")],
+    [state("running"), said("done"), result(), state("idle")],
+  ], [send(), { c: "interrupt", when: (s) => s.state === "working" }, { ...send("again"), when: (s) => s.state === "idle" && s.stopped }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"], "no error for the person's own stop");
+  assert.deepEqual(settled(states.find((s) => s.stopped && s.state === "idle")), idle(1, { stopped: true }));
+  assert.deepEqual(settled(states.at(-1)), idle(2), "a new message is new work");
+  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+});
+
+test("Claude Code: a turn that ends for an error when the person didn't stop it is one", async () => {
+  const { events } = await run("claude", [[state("running"), result({ subtype: "error_during_execution", is_error: true }), state("idle")]], [send()]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "error error_during_execution", "status idle"]);
+});
+
+test("Claude Code: messages it has queued are counted (queued_turn_count; not recorded: a message sent mid-turn was taken into that turn, with 0)", async () => {
+  const { states } = await run("claude", [[
+    state("running"), said("working on it"), result({ queued_turn_count: 1 }), gate("queued"), said("next"), result({ queued_turn_count: 0 }), state("idle"),
+  ]], [send()], { gates: { queued: (s) => s.queued === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.queued === 1)), { ...idle(0), state: "working", queued: 1 });
+  assert.deepEqual(settled(states.at(-1)), idle(1));
 });
 
 test("Codex: a retried error isn't an error; a final one is", async () => {
@@ -379,23 +414,22 @@ test("Codex: a retried error isn't an error; a final one is", async () => {
 });
 
 test("Codex: a withdrawn question goes, and a turn that ended stays idle", async () => {
-  const ask = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+  // The turn's end and then serverRequest/resolved, with request id 0, as recorded.
   const { states, events } = await run("codex", [[
     note("turn/started", { threadId: "main", turn: { id: "T1" } }),
-    ask(90, "item/commandExecution/requestApproval", { threadId: "main", turnId: "T1", itemId: "i1", command: "make deploy" }), gate("waiting"),
+    approval(90, "make deploy"), gate("waiting"),
     note("serverRequest/resolved", { threadId: "main", requestId: 90 }), 80,
     ask(91, "item/tool/requestUserInput", { threadId: "main", turnId: "T1", itemId: "i2", isBlocking: false, questions: [{ id: "q", header: "h", question: "Any notes?" }] }), 80,
-    ask(92, "item/fileChange/requestApproval", { threadId: "main", turnId: "T1", itemId: "i3" }), 80,
+    ask(0, "item/fileChange/requestApproval", { threadId: "main", turnId: "T1", itemId: "i3" }), gate("second"),
     note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
-    note("serverRequest/resolved", { threadId: "main", requestId: 92 }),
-  ]], [send()], { gates: { waiting: (s) => s.state === "waiting" } });
+    note("serverRequest/resolved", { threadId: "main", requestId: 0 }),
+  ]], [send()], { gates: { waiting: (s) => s.state === "waiting", second: (s) => s.asks.some((a) => a.id === 0) } });
   assert.deepEqual(states.find((s) => s.state === "waiting").asks, [{ id: 90, text: "Wants to run make deploy" }]);
-  assert.ok(events.some((e) => e.t === "asked" && e.id === 90 && e.cancelled));
   assert.equal(events.find((e) => e.t === "ask" && e.id === 91).blocking, false);
   assert.ok(!states.some((s) => s.asks.some((a) => a.id === 91)), "one it goes on without isn't asked");
-  const end = states.at(-1);
-  assert.equal(end.state, "idle", "resolved after the turn ended: still idle, not working");
-  assert.deepEqual(end.asks, []);
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask 90", "status waiting", "asked 90 cancelled", "status working",
+    "ask 91", "ask 0", "status waiting", "status idle", "asked 0 cancelled"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1), "resolved after the turn ended: still idle, not working");
 });
 
 test("Codex: a sub-agent's thread is background work, not this session's turns", async () => {

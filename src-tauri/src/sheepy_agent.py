@@ -340,7 +340,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True, bufsize=1, env=env)
     out_lock = threading.Lock()
-    # The questions it's asked, by request id, oldest first. The reader adds and withdraws them and the
+    # The questions it's waiting on (can_use_tool: every one blocks), by
+    # request id, oldest first. The reader adds and withdraws them and the
     # person's answers take them, on two threads: each use is under
     # asks_lock, and so is writing them into the state, so the state never
     # has an older list. Never held while writing to the agent (it may be
@@ -349,17 +350,16 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     asks_lock = threading.Lock()
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
-
-    def blocked():
-        """Whether it waits on an answer (one it doesn't wait for doesn't count). Under asks_lock."""
-        return any(not r.get("non_blocking") for r in asks.values())
+    # The person stopped this turn: Claude Code ends it as an error
+    # (error_during_execution), which isn't one to show them.
+    interrupting = [False]
 
     def asking(**fields):
         """The questions it's waiting on into the state, with `fields`:
         waiting while there are any, working again once the last one goes.
         Under asks_lock."""
         listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason"))}
-                  for rid, r in asks.items() if not r.get("non_blocking")]
+                  for rid, r in asks.items()]
         if listed:
             fields.setdefault("state", "waiting")
         elif h.state["state"] == "waiting":
@@ -483,24 +483,23 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 if s == "idle":
                     h.set(state="idle", turns=h.state.get("turns", 0) + 1)
                     name_it()
-                elif s == "requires_action":
-                    h.set(state="waiting")
                 elif s == "running":
                     with asks_lock:
-                        if not blocked():
+                        if not asks:
                             h.set(state="working")
+                # requires_action comes just before the question (can_use_tool),
+                # which makes it waiting, and for requests refused below: none
+                # is the person's to answer here.
             elif t == "system" and m.get("subtype") == "background_tasks_changed":
                 h.set(background=background_of(m.get("tasks")))
             elif t == "control_request":
                 r = m.get("request") or {}
                 if r.get("subtype") == "can_use_tool":
-                    # One it doesn't wait for (auto mode's, after its turn) isn't blocking.
-                    blocking = not r.get("non_blocking")
                     with asks_lock:
                         asks[m["request_id"]] = r
                         h.emit("ask", id=m["request_id"], tool=r.get("tool_name"), input=r.get("input"),
                                suggestions=r.get("permission_suggestions") or [], reason=r.get("decision_reason"),
-                               blocking=blocking)
+                               blocking=True)
                         asking()
                 else:
                     # Nothing else is asked of a host like this one: say it isn't done.
@@ -515,7 +514,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 if h.state["state"] not in ("working", "waiting"):
                     h.set(state="working")
             elif t == "result":
-                if m.get("is_error"):
+                stop_asked = interrupting[0] and m.get("subtype") == "error_during_execution"
+                interrupting[0] = False
+                if m.get("is_error") and not stop_asked:
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
                 h.set(queued=m.get("queued_turn_count") or 0)
                 # A turn's end; idle is when Claude Code says so (more turns
@@ -579,6 +580,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     continue
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
             elif c == "interrupt":
+                interrupting[0] = h.state["state"] in ("working", "waiting")
                 h.set(stopped=True)
                 control("interrupt")
             elif c == "model":
