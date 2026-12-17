@@ -219,7 +219,13 @@ pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<Stri
 }
 
 // One helper's state ($1, a key), or nothing yet.
-const STATE_OF: &str = r#"cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null"#;
+/// A helper's state, and "gone" on the next line when its process isn't
+/// running any more (it crashed, or was killed, before saying so).
+const STATE_OF: &str = r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
+printf '%s\n' "$s"
+pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
+[ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && echo gone
+exit 0"#;
 
 /// Waits up to `secs` for the helper of `key` to take messages: its state,
 /// read often (a session starts as soon as it can). How long its agent took
@@ -241,7 +247,7 @@ pub async fn wait_ready(
             Ok(o) => o,
             Err(_) => continue,
         };
-        match ready_of(&out.stdout) {
+        match start_of(&out.stdout) {
             Some(Ok(ms)) => return Ok(ms),
             Some(Err(e)) => return Err(e),
             None => {}
@@ -256,8 +262,26 @@ pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
     let v: Value = serde_json::from_str(state.trim()).ok()?;
     match v.get("state").and_then(Value::as_str)? {
         "idle" | "working" | "waiting" => Some(Ok(v.get("ready_ms").and_then(Value::as_u64))),
-        "exited" => Some(Err("the chat stopped as it started".into())),
+        "exited" => Some(Err(
+            match v.get("error").and_then(Value::as_str).map(str::trim) {
+                Some(why) if !why.is_empty() => format!("the chat stopped as it started: {why}"),
+                _ => "the chat stopped as it started".into(),
+            },
+        )),
         _ => None,
+    }
+}
+
+/// What STATE_OF says of a start: its state's word (ready_of), else, when
+/// the helper's process is gone without saying, that it stopped.
+pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
+    let mut lines = out.lines();
+    let state = lines.next().unwrap_or("");
+    let gone = lines.any(|l| l.trim() == "gone");
+    match ready_of(state) {
+        Some(r) => Some(r),
+        None if gone => Some(Err("the chat's helper stopped as it started".into())),
+        None => None,
     }
 }
 
@@ -289,6 +313,81 @@ mod tests {
         );
         assert!(matches!(ready_of(r#"{"state": "exited"}"#), Some(Err(_))));
         assert_eq!(ready_of(r#"{"ready_ms": 5}"#), None, "no state: not yet");
+        assert_eq!(
+            ready_of(r#"{"state": "exited", "error": "codex: no such thread"}"#),
+            Some(Err(
+                "the chat stopped as it started: codex: no such thread".into()
+            ))
+        );
+        assert_eq!(
+            ready_of(r#"{"state": "exited", "error": "  "}"#),
+            Some(Err("the chat stopped as it started".into()))
+        );
+    }
+
+    #[test]
+    fn a_helper_gone_without_a_word_stops_the_wait() {
+        assert_eq!(start_of(""), None, "no state yet");
+        assert_eq!(
+            start_of("{\"state\": \"starting\", \"pid\": 7}\n"),
+            None,
+            "still going"
+        );
+        assert_eq!(
+            start_of("{\"state\": \"starting\", \"pid\": 7}\ngone\n"),
+            Some(Err("the chat's helper stopped as it started".into()))
+        );
+        assert_eq!(
+            start_of("{\"state\": \"idle\", \"ready_ms\": 900, \"pid\": 7}\ngone\n"),
+            Some(Ok(Some(900))),
+            "it was ready: that's what counts"
+        );
+        assert!(
+            matches!(start_of("{\"state\": \"exited\"}\ngone\n"), Some(Err(e)) if !e.contains("helper"))
+        );
+        assert_eq!(
+            start_of("{\"state\": \"start\ngone"),
+            Some(Err("the chat's helper stopped as it started".into())),
+            "half written, and gone"
+        );
+    }
+
+    /// STATE_OF itself: the state, then "gone" only when its pid isn't running.
+    #[tokio::test]
+    async fn the_state_script_says_when_a_helper_is_gone() {
+        let home = std::env::temp_dir().join(format!("sheepy-state-of-{}", std::process::id()));
+        let dir = home.join(".sheepy/agents/aaaa1111bbbb");
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = |state: String| {
+            std::fs::write(dir.join("state"), state).unwrap();
+            let home = home.clone();
+            async move {
+                let script = format!("HOME={}; {STATE_OF}", hc_quote(home.to_str().unwrap()));
+                hc::sh(None, &script, &["aaaa1111bbbb"], 5)
+                    .await
+                    .unwrap()
+                    .stdout
+            }
+        };
+        let live = run(format!(
+            "{{\"state\": \"starting\", \"pid\": {}}}",
+            std::process::id()
+        ))
+        .await;
+        assert_eq!(start_of(&live), None, "{live}");
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
+        assert!(gone.trim_end().ends_with("gone"), "{gone}");
+        assert!(matches!(start_of(&gone), Some(Err(_))));
+        let none = run("{\"state\": \"starting\"}".into()).await;
+        assert_eq!(start_of(&none), None, "no pid: wait as before");
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    fn hc_quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 
     #[test]
