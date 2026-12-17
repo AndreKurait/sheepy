@@ -56,6 +56,15 @@
 //! `Herdr::machine(others)` plays one: `exec` runs its program here, in the
 //! stand-in's home (put the machine's files in `herdr.home()`), and answers
 //! in herdr-core's shapes; other calls run the script `others`.
+//! `herdr.drop_at(n)` makes the machine unreachable from call `n` on.
+//!
+//! To test what starts and stops sessions end to end,
+//! `Herdr::with_terminals(others)` also keeps terminals: `run` starts its
+//! program for real (on a machine in `herdr.home()`, on this computer in
+//! the thread's fake home), `get`, `kill`, `rm`, `keep` and `label` answer
+//! as herdr-core does, and what each program wrote is `herdr.screen(addr)`.
+//! So Sheepy's real helper runs, with stand-in agents a test puts in a
+//! home's `bin`.
 //!
 //! Without a stand-in, `hc::bin()` is `/dev/null/no-herdr-core-stand-in-on-this-thread`
 //! (`NO_HERDR`): every call fails with "can't run herdr-core: Not a
@@ -74,7 +83,10 @@
 //!   are made the same way. All three are removed, everything in them,
 //!   when dropped, a panic included.
 //! - A stand-in's script must not leave processes running when its call
-//!   ends (no `&`): nothing stops them.
+//!   ends (no `&`): nothing stops them. The terminals of
+//!   `Herdr::with_terminals` are the exception: each records its program's
+//!   pid, and those still running when the stand-in is dropped are killed
+//!   with their process group.
 //! - `write_program` makes an executable file without the "Text file busy"
 //!   race of running a file this process just wrote.
 //! - Only the crate's own unit tests (`cargo test` of the library) have the
@@ -370,8 +382,44 @@ impl Herdr {
     /// for real against files a test puts in `herdr.home()`. Not played:
     /// `--timeout` (nothing is ended), truncation, and an exit code above
     /// 128 reads as a signal. Any other call runs `others`, a script like
-    /// `new`'s; "" answers it with a `usage` error.
+    /// `new`'s; "" answers it with a `usage` error. A machine can drop
+    /// (`drop_at`).
     pub fn machine(others: &str) -> Herdr {
+        Herdr::machine_script(others, "")
+    }
+
+    /// A stand-in that plays herdr-core with terminals, on this computer and
+    /// on machines: `exec` as `machine` does, and `run`, `get`, `kill`, `rm`,
+    /// `keep` and `label` keep terminals as herdr-core does (answers in its
+    /// shapes: the terminal's record, its errors `spawn_failed`, `not_found`
+    /// and `live`). `run` starts its program for real, in its own process
+    /// group, with no terminal: on a machine (`--on m`, address `m/t<n>`) in
+    /// the stand-in's home (`herdr.home()`), on this computer (address
+    /// `t<n>`) in the fake home this thread had when the stand-in was made,
+    /// as herdr-core's terminals share this computer's home. Each one's
+    /// environment is a machine's (`machine_env`), its PATH `terminal_path`'s
+    /// when given; its output is kept (`screen`). `kill` sends hangup, then
+    /// terminate, then kill, as herdr-core does. A missing program or folder
+    /// fails as herdr-core says it ("cannot start \"python3\": No such file
+    /// or directory (os error 2)"). Terminals still running when the
+    /// stand-in is dropped are killed, by their recorded process group. Not
+    /// played: a pty (the program's output is a file), `--keep`'s shell,
+    /// templates, waits. Any other call runs `others`, as `machine`'s do.
+    pub fn with_terminals(others: &str) -> Herdr {
+        let herdr = Herdr::machine_script(
+            others,
+            r#"case $1 in run|get|kill|rm|keep|label) HERDR_CALL=$n exec python3 -I "$d/terminals.py" "$@" ;; esac
+"#,
+        );
+        let dir = herdr.folder.path();
+        std::fs::write(dir.join("terminals.py"), TERMINALS).unwrap();
+        std::fs::create_dir(dir.join("terminals")).unwrap();
+        let local = home();
+        std::fs::write(dir.join("local-home"), local.as_os_str().as_encoded_bytes()).unwrap();
+        herdr
+    }
+
+    fn machine_script(others: &str, before: &str) -> Herdr {
         let missing = answer::Answer::error(
             answer::Kind::SpawnFailed,
             "cannot start PROGRAM: No such file or directory (os error 2)",
@@ -389,13 +437,17 @@ impl Herdr {
         } else {
             others.to_string()
         };
+        let unreachable = unreachable_answer()
+            .script()
+            .replace("MACHINE", "'\"$on\"'");
         Herdr::new(&format!(
-            r#"if [ "$1" = exec ]; then
-  shift; json=0
+            r#"{before}if [ "$1" = exec ]; then
+  shift; json=0; on=
   while [ $# -gt 0 ]; do
-    case $1 in --) shift; break ;; --json) json=1 ;; --on|--timeout|--cwd|--env) shift ;; esac
+    case $1 in --) shift; break ;; --json) json=1 ;; --on) on=$2; shift ;; --timeout|--cwd|--env) shift ;; esac
     shift
   done
+  if [ -n "$on" ] && [ -f "$d/drop-at" ] && [ "$n" -ge "$(cat "$d/drop-at")" ]; then {unreachable}; fi
   cd "$HOME" || exit 1
   if [ $# = 1 ]; then case $1 in *[[:space:]\;\|\&\<\>\$\`\*\?\(\)\{{\}}~\'\"]*) set -- sh -c "$1" ;; esac; fi
   command -v -- "$1" > /dev/null 2>&1 || {{ {missing}; }}
@@ -410,6 +462,32 @@ fi
 {others}"#,
             ms = answer::MS,
         ))
+    }
+
+    /// From call `call` on (counted from 0, as in `calls`), every call for a
+    /// machine (`--on m`, or an address `m/t<n>`) fails as herdr-core says a
+    /// machine it can't reach does (`unreachable_answer`): the machine
+    /// dropped. Calls for this computer go on.
+    pub fn drop_at(&self, call: usize) {
+        std::fs::write(self.dir().join("drop-at"), call.to_string()).unwrap();
+    }
+
+    /// The PATH of the programs `run` starts from now on (`with_terminals`),
+    /// in place of a machine's: a machine without python3, say.
+    pub fn terminal_path(&self, path: &str) {
+        std::fs::write(self.dir().join("terminal-path"), path).unwrap();
+    }
+
+    /// What terminal `address`'s program has written so far (its stdout and
+    /// stderr), "" when it's none of this stand-in's.
+    pub fn screen(&self, address: &str) -> String {
+        let Ok(all) = std::fs::read_dir(self.dir().join("terminals")) else {
+            return String::new();
+        };
+        all.filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|t| std::fs::read_to_string(t.join("address")).is_ok_and(|a| a == address))
+            .and_then(|t| std::fs::read_to_string(t.join("screen")).ok())
+            .unwrap_or_default()
     }
 
     /// A stand-in that gives `answer` to every call.
@@ -456,6 +534,7 @@ fi
 
 impl Drop for Herdr {
     fn drop(&mut self) {
+        end_terminals(self.folder.path());
         if !std::thread::panicking() && !self.registered.used.get() && !self.asked.get() {
             panic!(
                 "a herdr-core stand-in went unused: nothing ran it and the test didn't look at \
@@ -464,6 +543,241 @@ impl Drop for Herdr {
         }
     }
 }
+
+/// Kills the process group of every terminal a stand-in in `dir` started
+/// that hasn't ended (each recorded its program's pid, its group's leader),
+/// and waits for each to end, so no test leaves a program running.
+fn end_terminals(dir: &Path) {
+    let Ok(all) = std::fs::read_dir(dir.join("terminals")) else {
+        return;
+    };
+    let running: Vec<PathBuf> = all
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|t| !t.join("exit").exists())
+        .collect();
+    for t in &running {
+        if let Some(pid) = std::fs::read_to_string(t.join("pid"))
+            .ok()
+            .and_then(|p| p.trim().parse::<u32>().ok())
+            .filter(|p| *p > 1)
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", "--", &format!("-{pid}")])
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while running.iter().any(|t| !t.join("exit").exists()) && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+/// What herdr-core says of a machine it can't reach (as `hc exec` printed it
+/// for an ssh that was refused), for the machine named MACHINE.
+pub fn unreachable_answer() -> answer::Answer {
+    answer::Answer::error(
+        answer::Kind::Unreachable,
+        "cannot reach MACHINE: ssh: connect to host MACHINE port 22: Connection refused",
+        "check that `ssh MACHINE` logs in without a password prompt (keys or an agent)",
+    )
+}
+
+/// The terminals of `Herdr::with_terminals`: `run`, `get`, `kill`, `rm`,
+/// `keep` and `label` as herdr-core answers them (crates/herdr-core/src/api.rs
+/// terminal_rm, terminals.rs resolve, api/run.rs, holder.rs; the record is
+/// its `Terminal`, schema/hc.openrpc.json). Python 3.7, standard library.
+/// Each terminal is a folder in `terminals/`: its address, argv, cwd,
+/// labels, the program's pid once it runs, its exit (a negative number: the
+/// signal that ended it) once it ended, and its screen (what it wrote).
+const TERMINALS: &str = r#"
+import json, os, signal, subprocess, sys, time
+d = os.environ["HERDR_STAND_IN"]
+call = int(os.environ["HERDR_CALL"])
+args = sys.argv[1:]
+cmd = args.pop(0)
+SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+def compact(v):
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+def fail(kind, message, hint, code):
+    sys.stderr.write(compact({"error": {"hint": hint, "kind": kind, "message": message}}) + "\n")
+    sys.exit(code)
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return default
+
+def write(path, text):
+    with open(path + ".part", "w") as f:
+        f.write(text)
+    os.replace(path + ".part", path)
+
+def dropped(machine):
+    at = read(os.path.join(d, "drop-at"))
+    if machine and at is not None and call >= int(at):
+        fail("unreachable", "cannot reach %s: ssh: connect to host %s port 22: Connection refused" % (machine, machine),
+             "check that `ssh %s` logs in without a password prompt (keys or an agent)" % machine, 1)
+
+def find(address):
+    machine, _, local = address.rpartition("/")
+    dropped(machine)
+    for name in os.listdir(os.path.join(d, "terminals")):
+        t = os.path.join(d, "terminals", name)
+        if read(os.path.join(t, "address")) == address and not os.path.exists(os.path.join(t, "removed")):
+            return t
+    fail("not_found", "no terminal %s" % json.dumps(local), "see `hc ls --all`", 3)
+
+def record(t):
+    pid = read(os.path.join(t, "pid"))
+    end = read(os.path.join(t, "exit"))
+    live = end is None
+    code = signal_ = None
+    if not live:
+        n = int(end)
+        code, signal_ = (n, None) if n >= 0 else (None, -n)
+    argv = json.loads(read(os.path.join(t, "argv")))
+    cwd = read(os.path.join(t, "cwd"))
+    reason = None if live else ("killed" if os.path.exists(os.path.join(t, "killed")) else "exited")
+    return {"address": read(os.path.join(t, "address")), "argv": argv, "cols": 80, "rows": 24,
+            "created_ms": int(read(os.path.join(t, "created_ms"))), "cwd": cwd,
+            "exit_code": code, "signal": signal_, "state": "live" if live else "finished", "reason": reason,
+            "finished_ms": None if live else int(os.path.getmtime(os.path.join(t, "exit")) * 1000),
+            "foreground": {"argv": argv, "cwd": cwd, "name": os.path.basename(argv[0]), "pid": int(pid)} if live and pid else None,
+            "keep": os.path.exists(os.path.join(t, "keep")), "labels": json.loads(read(os.path.join(t, "labels"))),
+            "name": None, "pid": int(pid) if pid else None, "screen": "exact"}
+
+def ended(t, secs):
+    until = time.time() + secs
+    while not os.path.exists(os.path.join(t, "exit")) and time.time() < until:
+        time.sleep(0.01)
+    return os.path.exists(os.path.join(t, "exit"))
+
+def found(program, path):
+    if "/" in program:
+        return os.path.isfile(program) and os.access(program, os.X_OK)
+    return any(os.path.isfile(os.path.join(p, program)) and os.access(os.path.join(p, program), os.X_OK)
+               for p in path.split(":") if p)
+
+def run():
+    on, cwd, labels, keep, argv = None, None, {}, False, []
+    while args:
+        a = args.pop(0)
+        if a == "--":
+            argv = args[:]
+            break
+        if a == "--on":
+            on = args.pop(0)
+        elif a == "--cwd":
+            cwd = args.pop(0)
+        elif a == "--label":
+            k, _, v = args.pop(0).partition("=")
+            labels[k] = v
+        elif a == "--keep":
+            keep = True
+        elif a in ("--name", "--parent", "--timeout"):
+            args.pop(0)
+    dropped(on)
+    home = os.path.join(d, "home") if on else read(os.path.join(d, "local-home"))
+    path = read(os.path.join(d, "terminal-path")) or os.path.join(home, "bin") + ":" + SYSTEM_PATH
+    env = {"HOME": home, "SHELL": "/bin/sh", "TMPDIR": os.path.join(home, ".tmp"), "PATH": path}
+    cwd = cwd or home
+    if not argv:
+        fail("usage", "the stand-in starts programs, not a machine's shell", "", 2)
+    if not os.path.isdir(cwd) or not found(argv[0], path):
+        fail("spawn_failed", "cannot start %s: No such file or directory (os error 2)" % json.dumps(argv[0]),
+             "check the program name and cwd", 1)
+    n = 1
+    while True:
+        t = os.path.join(d, "terminals", str(n))
+        try:
+            os.mkdir(t)
+            break
+        except FileExistsError:
+            n += 1
+    address = "%s/t%d" % (on, n) if on else "t%d" % n
+    write(os.path.join(t, "argv"), json.dumps(argv))
+    write(os.path.join(t, "cwd"), cwd)
+    write(os.path.join(t, "labels"), json.dumps(labels))
+    write(os.path.join(t, "created_ms"), str(int(time.time() * 1000)))
+    if keep:
+        write(os.path.join(t, "keep"), "")
+    write(os.path.join(t, "address"), address)
+    if os.fork() == 0:
+        # What waits for the program, in a session of its own, holding none
+        # of this call's output: herdr-core's answer ends when this call does.
+        try:
+            os.setsid()
+            null = os.open(os.devnull, os.O_RDWR)
+            for fd in (0, 1, 2):
+                os.dup2(null, fd)
+            os.closerange(3, 1024)
+            with open(os.path.join(t, "screen"), "wb") as screen:
+                p = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=screen,
+                                     stderr=subprocess.STDOUT, start_new_session=True)
+                write(os.path.join(t, "pid"), str(p.pid))
+                code = p.wait()
+            write(os.path.join(t, "exit"), str(code))
+        finally:
+            os._exit(0)
+    until = time.time() + 5
+    while not os.path.exists(os.path.join(t, "pid")) and time.time() < until:
+        time.sleep(0.005)
+    print(compact(record(t)))
+
+def kill():
+    t = find(args[0])
+    pid = read(os.path.join(t, "pid"))
+    if pid and not os.path.exists(os.path.join(t, "exit")):
+        write(os.path.join(t, "killed"), "")
+        for sig, wait in ((signal.SIGHUP, 1), (signal.SIGTERM, 2), (signal.SIGKILL, 5)):
+            try:
+                os.killpg(int(pid), sig)
+            except OSError:
+                pass
+            if ended(t, wait):
+                break
+    print(compact(record(t)))
+
+def rm():
+    t = find(args[0])
+    address = read(os.path.join(t, "address"))
+    if not os.path.exists(os.path.join(t, "exit")):
+        fail("live", "%s is still running" % address, "kill it first: hc kill %s" % address, 1)
+    write(os.path.join(t, "removed"), "")
+    print(compact({"removed": address}))
+
+def keep():
+    t = find(args[0])
+    if "--off" in args:
+        try:
+            os.remove(os.path.join(t, "keep"))
+        except OSError:
+            pass
+    else:
+        write(os.path.join(t, "keep"), "")
+    print(compact(record(t)))
+
+def label():
+    t = find(args[0])
+    labels = json.loads(read(os.path.join(t, "labels")))
+    for pair in args[1:]:
+        if pair.startswith("--"):
+            continue
+        k, _, v = pair.partition("=")
+        if v:
+            labels[k] = v
+        else:
+            labels.pop(k, None)
+    write(os.path.join(t, "labels"), json.dumps(labels))
+    print(compact(record(t)))
+
+{"run": run, "get": lambda: print(compact(record(find(args[0])))), "kill": kill, "rm": rm, "keep": keep, "label": label}[cmd]()
+"#;
 
 /// What every call of a stand-in in `dir` does before its script: start
 /// again in its own environment, note the call, take an `exec -i`'s stdin.
@@ -521,7 +835,7 @@ pub mod answer {
 
     /// herdr-core's error kinds, with the exit code each gives
     /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; unreachable,
-    /// spawn_failed and internal are among "anything else": 1).
+    /// spawn_failed, internal and live are among "anything else": 1).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kind {
         Usage,
@@ -538,6 +852,8 @@ pub mod answer {
         Unreachable,
         SpawnFailed,
         Internal,
+        /// `rm` of a terminal still running (crates/herdr-core/src/api.rs, terminal_rm).
+        Live,
     }
 
     impl Kind {
@@ -557,6 +873,7 @@ pub mod answer {
                 Kind::Unreachable => "unreachable",
                 Kind::SpawnFailed => "spawn_failed",
                 Kind::Internal => "internal",
+                Kind::Live => "live",
             }
         }
 
@@ -573,7 +890,7 @@ pub mod answer {
                 Kind::StatusMismatch => 10,
                 Kind::Finished => 11,
                 Kind::Cancelled => 130,
-                Kind::Unreachable | Kind::SpawnFailed | Kind::Internal => 1,
+                Kind::Unreachable | Kind::SpawnFailed | Kind::Internal | Kind::Live => 1,
             }
         }
     }
@@ -1039,6 +1356,189 @@ mod tests {
         assert_eq!((other.code, other.stderr), (2, usage.stderr));
         assert_eq!(herdr.calls().len(), 6);
         assert_eq!(herdr.stdin(1).as_deref(), Some(&b"in"[..]));
+    }
+
+    /// Whether process `pid` is gone (or only waiting to be reaped).
+    fn gone(pid: u64) -> bool {
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        stat.is_empty() || stat.starts_with('Z')
+    }
+
+    #[tokio::test]
+    async fn terminals_run_their_programs_here_and_on_machines_as_herdr_core_does() {
+        use crate::hc::run;
+        let local = Home::new();
+        let herdr = Herdr::with_terminals("");
+        let json = |out: &crate::hc::Out| -> serde_json::Value {
+            assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
+            serde_json::from_str(out.stdout.trim()).unwrap()
+        };
+        // On this computer: in the fake home, with its environment.
+        let script = r#"echo "$HOME|$PWD|$1"; exec sleep 30"#;
+        let t = json(
+            &run(&[
+                "run",
+                "--bg",
+                "--json",
+                "--no-parent",
+                "--label",
+                "a=b",
+                "--",
+                "sh",
+                "-c",
+                script,
+                "sh",
+                "x y",
+            ])
+            .await
+            .unwrap(),
+        );
+        assert_eq!(t["address"], "t1");
+        assert_eq!(t["state"], "live");
+        assert_eq!(t["labels"], serde_json::json!({"a": "b"}));
+        assert_eq!(t["cwd"], local.to_str().unwrap());
+        let pid = t["pid"].as_u64().unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while herdr.screen("t1").is_empty() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let h = local.display();
+        assert_eq!(herdr.screen("t1"), format!("{h}|{h}|x y\n"));
+        let got = json(&run(&["get", "t1", "--json"]).await.unwrap());
+        assert_eq!(
+            (got["state"].as_str(), got["exit_code"].as_i64()),
+            (Some("live"), None)
+        );
+        assert_eq!(got["foreground"]["pid"].as_u64(), Some(pid));
+        // A live one can't be removed; killed, it can.
+        let rm = run(&["rm", "t1"]).await.unwrap();
+        let live = answer::Answer::error(
+            Kind::Live,
+            "t1 is still running",
+            "kill it first: hc kill t1",
+        );
+        assert_eq!((rm.code, rm.stderr), (1, live.stderr));
+        let killed = json(&run(&["kill", "t1"]).await.unwrap());
+        assert_eq!(
+            (
+                killed["state"].as_str(),
+                killed["reason"].as_str(),
+                killed["signal"].as_i64()
+            ),
+            (Some("finished"), Some("killed"), Some(1)),
+            "ended by its hangup"
+        );
+        assert!(gone(pid));
+        assert_eq!(
+            json(&run(&["rm", "t1"]).await.unwrap()),
+            serde_json::json!({"removed": "t1"})
+        );
+        let none = run(&["get", "t1", "--json"]).await.unwrap();
+        let not_found = Answer::error(Kind::NotFound, "no terminal \"t1\"", "see `hc ls --all`");
+        assert_eq!((none.code, none.stderr), (3, not_found.stderr));
+
+        // On a machine: in the stand-in's home; it exits by itself.
+        std::fs::create_dir(herdr.home().join("w")).unwrap();
+        let w = herdr.home().join("w");
+        let t = json(
+            &run(&[
+                "run",
+                "--bg",
+                "--json",
+                "--cwd",
+                w.to_str().unwrap(),
+                "--on",
+                "vps",
+                "--",
+                "sh",
+                "-c",
+                "pwd; exit 3",
+            ])
+            .await
+            .unwrap(),
+        );
+        assert_eq!(t["address"], "vps/t2", "never an address used before");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = json(&run(&["get", "vps/t2", "--json"]).await.unwrap());
+        while got["state"] == "live" && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            got = json(&run(&["get", "vps/t2", "--json"]).await.unwrap());
+        }
+        assert_eq!(
+            (
+                got["state"].as_str(),
+                got["exit_code"].as_i64(),
+                got["reason"].as_str()
+            ),
+            (Some("finished"), Some(3), Some("exited"))
+        );
+        assert_eq!(herdr.screen("vps/t2"), format!("{}\n", w.display()));
+
+        // A program or folder that isn't there: herdr-core's spawn_failed.
+        let spawn_failed = |program: &str| {
+            Answer::error(
+                Kind::SpawnFailed,
+                &format!("cannot start \"{program}\": No such file or directory (os error 2)"),
+                "check the program name and cwd",
+            )
+            .stderr
+        };
+        let missing = run(&["run", "--bg", "--json", "--on", "vps", "--", "no-such"])
+            .await
+            .unwrap();
+        assert_eq!((missing.code, missing.stderr), (1, spawn_failed("no-such")));
+        let no_dir = run(&["run", "--bg", "--json", "--cwd", "/no/such", "--", "sh"])
+            .await
+            .unwrap();
+        assert_eq!((no_dir.code, no_dir.stderr), (1, spawn_failed("sh")));
+        herdr.terminal_path("/nowhere");
+        let no_path = run(&["run", "--bg", "--json", "--", "sh"]).await.unwrap();
+        assert_eq!(no_path.code, 1, "sh isn't on the terminals' PATH now");
+
+        // The machine drops: its calls fail, this computer's go on.
+        let n = herdr.calls().len();
+        herdr.drop_at(n);
+        let away = run(&["get", "vps/t2", "--json"]).await.unwrap();
+        assert_eq!(
+            (away.code, away.stderr),
+            (1, unreachable_answer().stderr.replace("MACHINE", "vps"))
+        );
+        let ex = crate::hc::exec(Some("vps"), &["true".into()], 5)
+            .await
+            .unwrap_err();
+        assert!(ex.starts_with("cannot reach vps: "), "{ex}");
+        assert_eq!(run(&["get", "t1", "--json"]).await.unwrap().code, 3);
+        assert_eq!(herdr.calls()[n], ["get", "vps/t2", "--json"]);
+    }
+
+    #[tokio::test]
+    async fn terminals_still_running_end_with_the_stand_in() {
+        let _home = Home::new();
+        let herdr = Herdr::with_terminals("");
+        let out = crate::hc::run(&[
+            "run",
+            "--bg",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "trap '' HUP TERM; sleep 30 & wait",
+        ])
+        .await
+        .unwrap();
+        let pid = serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["pid"]
+            .as_u64()
+            .unwrap();
+        assert!(!gone(pid));
+        drop(herdr);
+        assert!(
+            gone(pid),
+            "killed with its group, though it ignores hangup and terminate"
+        );
     }
 
     #[test]
