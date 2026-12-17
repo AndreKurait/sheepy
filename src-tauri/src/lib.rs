@@ -15,7 +15,7 @@ mod timing;
 
 use serde_json::Value;
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// The latest full picture from `herdr-core events` (terminals with their
@@ -30,40 +30,56 @@ struct Latest(Mutex<Option<Value>>);
 fn watch_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let child = tokio::process::Command::new(hc::bin())
-                .args(["events", "--json"])
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
-                .stdin(std::process::Stdio::null())
-                .kill_on_drop(true)
-                .spawn();
-            match child {
-                Ok(mut child) => {
-                    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-                    // Silent for five minutes: start it again (it may have stopped delivering).
-                    while let Ok(Ok(Some(line))) =
-                        tokio::time::timeout(std::time::Duration::from_secs(300), lines.next_line())
-                            .await
-                    {
-                        if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                            if v.get("terminals").is_some_and(Value::is_array) {
-                                *app.state::<Latest>().0.lock().unwrap() = Some(v.clone());
-                            }
-                            let _ = app.emit("terminals", v);
-                        }
-                    }
-                    let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
-                }
-                Err(e) => {
-                    let _ = app.emit(
-                        "core",
-                        serde_json::json!({ "state": "missing", "error": e.to_string() }),
-                    );
-                }
-            }
+            follow_events(&app, EVENTS_QUIET).await;
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
     });
+}
+
+/// How long `events` may say nothing before it's started again (it may
+/// have stopped delivering).
+const EVENTS_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// One run of `herdr-core events --json`, until it ends or says nothing for
+/// `quiet`: each line goes to the window as "terminals" (a full picture is
+/// kept as the latest too), then "core" says it disconnected. "core" says
+/// herdr-core is missing when it can't be run.
+async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duration) {
+    let child = tokio::process::Command::new(hc::bin())
+        .args(["events", "--json"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn();
+    match child {
+        Ok(mut child) => {
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    keep_if_full(app, &v);
+                    let _ = app.emit("terminals", v);
+                }
+            }
+            let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
+        }
+        Err(e) => {
+            let _ = app.emit(
+                "core",
+                serde_json::json!({ "state": "missing", "error": e.to_string() }),
+            );
+        }
+    }
+}
+
+/// Keeps `v` as the latest picture when it's a full one (it has the
+/// terminals); whether it was.
+fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> bool {
+    let full = v.get("terminals").is_some_and(Value::is_array);
+    if full {
+        *app.state::<Latest>().0.lock().unwrap() = Some(v.clone());
+    }
+    full
 }
 
 /// The first picture a fresh `herdr-core events` sends: everything it knows
@@ -93,13 +109,8 @@ fn refresh_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-            match fresh_picture().await {
-                Ok(v) if v.get("terminals").is_some_and(Value::is_array) => {
-                    *app.state::<Latest>().0.lock().unwrap() = Some(v.clone());
-                    let _ = app.emit("terminals", v);
-                }
-                Ok(_) => {}
-                Err(e) => log::warn!("refreshing the picture: {e}"),
+            if let Err(e) = refresh_now(app.clone()).await {
+                log::warn!("refreshing the picture: {e}");
             }
         }
     });
@@ -108,10 +119,9 @@ fn refresh_terminals(app: AppHandle) {
 /// The full picture now, sent to the window at once (after closing or
 /// starting a session, so it doesn't wait for the next refresh).
 #[tauri::command]
-async fn refresh_now(app: AppHandle) -> Result<(), String> {
+async fn refresh_now<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let v = fresh_picture().await?;
-    if v.get("terminals").is_some_and(Value::is_array) {
-        *app.state::<Latest>().0.lock().unwrap() = Some(v.clone());
+    if keep_if_full(&app, &v) {
         let _ = app.emit("terminals", v);
     }
     Ok(())
@@ -296,8 +306,8 @@ async fn search(machine: Option<String>, args: Vec<String>) -> Result<Value, Str
 }
 
 #[tauri::command]
-fn follow(
-    app: AppHandle,
+fn follow<R: Runtime>(
+    app: AppHandle<R>,
     follows: State<'_, logs::Follows>,
     id: String,
     machine: Option<String>,
@@ -685,8 +695,8 @@ async fn close_session(address: String) -> Result<(), String> {
 /// conversation (--resume), in the same folder, machine, group and window
 /// labels. `log`: the session's log, whose name is its id. The new address.
 #[tauri::command]
-async fn restart_session(
-    app: AppHandle,
+async fn restart_session<R: Runtime>(
+    app: AppHandle<R>,
     address: String,
     log: String,
     model: Option<String>,
@@ -776,8 +786,8 @@ async fn restart_timed(
 /// conversation to fork from (a Claude Code reply's uuid, a Codex turn's
 /// id), else all of it. The new address.
 #[tauri::command]
-async fn fork_session(
-    app: AppHandle,
+async fn fork_session<R: Runtime>(
+    app: AppHandle<R>,
     address: String,
     log: String,
     title: String,
@@ -923,7 +933,7 @@ async fn agent_settings_write(
 /// Whether a newer Sheepy is released: { current, latest, newer }. A
 /// development build never asks.
 #[tauri::command]
-async fn update_check(app: AppHandle) -> Result<Value, String> {
+async fn update_check<R: Runtime>(app: AppHandle<R>) -> Result<Value, String> {
     let current = app.package_info().version.to_string();
     if cfg!(debug_assertions) {
         return Ok(serde_json::json!({ "current": current, "latest": null, "newer": false }));
@@ -1037,8 +1047,8 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
 /// go, then resumes the same conversation in a Sheepy terminal in its
 /// folder. The new address.
 #[tauri::command]
-async fn take_over(
-    app: AppHandle,
+async fn take_over<R: Runtime>(
+    app: AppHandle<R>,
     machine: Option<String>,
     pid: u64,
     agent: String,
@@ -1088,8 +1098,8 @@ fn program_path(out: &str, program: &str) -> Option<String> {
 /// own folder (Claude finds a session only from there), on its machine, in a
 /// herdr-core terminal that stays alive. Its address.
 #[tauri::command]
-async fn resume(
-    app: AppHandle,
+async fn resume<R: Runtime>(
+    app: AppHandle<R>,
     machine: Option<String>,
     project: String,
     session: String,
@@ -1222,8 +1232,8 @@ async fn set_group(address: String, group: String) -> Result<(), String> {
 /// installed there if it has none). Its address.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // the window's named fields, one each
-async fn new_session(
-    app: AppHandle,
+async fn new_session<R: Runtime>(
+    app: AppHandle<R>,
     machine: Option<String>,
     folder: Option<String>,
     group: Option<String>,
@@ -1841,14 +1851,7 @@ async fn list_dirs(machine: Option<String>, folder: String) -> Result<Value, Str
     if folder.starts_with('-') {
         return Err("not a folder".into());
     }
-    let script = r#"d=$1
-case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#??}" ;; esac
-if [ ! -e "$d" ]; then printf 'missing\t%s\n' "$d"; exit 0; fi
-if [ ! -d "$d" ]; then printf 'file\t%s\n' "$d"; exit 0; fi
-cd -- "$d" 2>/dev/null || { printf 'denied\t%s\n' "$d"; exit 0; }
-printf 'dir\t%s\n' "$d"
-ls -1Ap 2>/dev/null | sed -n 's#/$##p' | head -n 2000"#;
-    let out = hc::sh(machine.as_deref(), script, &[folder], 20).await?;
+    let out = hc::sh(machine.as_deref(), LIST_DIRS, &[folder], 20).await?;
     parse_dir_list(&out.stdout).ok_or_else(|| {
         let e = out.stderr.trim();
         if e.is_empty() {
@@ -1858,6 +1861,16 @@ ls -1Ap 2>/dev/null | sed -n 's#/$##p' | head -n 2000"#;
         }
     })
 }
+
+/// Lists the folders in folder $1 (`~` is the home folder): a state line
+/// (missing, file, denied or dir, then the path), then one name per line.
+const LIST_DIRS: &str = r#"d=$1
+case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#??}" ;; esac
+if [ ! -e "$d" ]; then printf 'missing\t%s\n' "$d"; exit 0; fi
+if [ ! -d "$d" ]; then printf 'file\t%s\n' "$d"; exit 0; fi
+cd -- "$d" 2>/dev/null || { printf 'denied\t%s\n' "$d"; exit 0; }
+printf 'dir\t%s\n' "$d"
+ls -1Ap 2>/dev/null | sed -n 's#/$##p' | head -n 2000"#;
 
 /// The list_dirs script's answer: its state line (after anything a login
 /// shell printed), then one folder name per line.
@@ -4641,6 +4654,606 @@ mod tests {
                 exec(agentd::CLEAN, "30", &["abc12345"]),
                 exec(agentd::ENSURE, "20", &["abc12345"]),
             ])
+        );
+    }
+
+    // ---- Commands that take the app, on Tauri's mock app ----
+
+    /// The mock app with the state the commands use (a store in memory),
+    /// and what it sends the window as `event`.
+    fn mock_app_hearing(
+        event: &str,
+    ) -> (
+        tauri::App<tauri::test::MockRuntime>,
+        std::sync::mpsc::Receiver<Value>,
+    ) {
+        use tauri::Listener;
+        let app = tauri::test::mock_app();
+        app.manage(Latest::default());
+        app.manage(logs::Follows::default());
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        store::init(&conn).unwrap();
+        app.manage(store::Store(Mutex::new(Some(conn))));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.listen_any(event, move |e| {
+            let _ = tx.send(serde_json::from_str(e.payload()).unwrap());
+        });
+        (app, rx)
+    }
+
+    fn heard(rx: &std::sync::mpsc::Receiver<Value>) -> Value {
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+            .expect("nothing sent to the window")
+    }
+
+    /// The timings kept: kind, machine, whether it worked, and its steps' names.
+    fn timings_kept(
+        app: &tauri::App<tauri::test::MockRuntime>,
+    ) -> Vec<(String, Option<String>, bool, Vec<String>)> {
+        let store = app.state::<store::Store>();
+        let conn = store.0.lock().unwrap();
+        store::timings(conn.as_ref().unwrap(), 0)
+            .unwrap()
+            .into_iter()
+            .map(|t| {
+                (
+                    t.kind,
+                    t.machine,
+                    t.ok,
+                    t.steps.into_iter().map(|(n, _)| n).collect(),
+                )
+            })
+            .collect()
+    }
+
+    fn timing(
+        kind: &str,
+        machine: Option<&str>,
+        ok: bool,
+        steps: &[&str],
+    ) -> (String, Option<String>, bool, Vec<String>) {
+        (
+            kind.into(),
+            machine.map(String::from),
+            ok,
+            steps.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_event_feed_goes_to_the_window_and_its_full_pictures_are_kept() {
+        // events --json: its snapshot, a change, a line that isn't JSON; then it ends.
+        let change = r#"{"seq":13,"event":"status","address":"t3","status":{"state":"idle"}}"#;
+        let herdr = Herdr::new(&format!(
+            "{}; {}; echo 'not json'",
+            answers::say(&snapshot()),
+            answers::say(change)
+        ));
+        let (app, terminals) = mock_app_hearing("terminals");
+        let (core_tx, core) = std::sync::mpsc::channel();
+        tauri::Listener::listen_any(&app, "core", move |e| {
+            let _ = core_tx.send(serde_json::from_str::<Value>(e.payload()).unwrap());
+        });
+        follow_events(app.handle(), EVENTS_QUIET).await;
+        let snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        assert_eq!(heard(&terminals), snapshot);
+        assert_eq!(
+            heard(&terminals),
+            serde_json::from_str::<Value>(change).unwrap()
+        );
+        assert_eq!(heard(&core), json!({ "state": "disconnected" }));
+        assert_eq!(
+            terminals.try_recv().ok(),
+            None,
+            "nothing for the line that isn't JSON"
+        );
+        assert_eq!(
+            app.state::<Latest>().0.lock().unwrap().clone(),
+            Some(snapshot),
+            "a change isn't a picture"
+        );
+        assert_eq!(herdr.calls(), ["events --json"]);
+        drop(herdr);
+        follow_events(app.handle(), EVENTS_QUIET).await;
+        assert_eq!(
+            heard(&core),
+            json!({ "state": "missing", "error": "No such file or directory (os error 2)" }),
+            "no herdr-core"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refresh_sends_and_keeps_the_full_picture_now() {
+        let herdr = Herdr::new(&answers::say(&snapshot()));
+        let (app, terminals) = mock_app_hearing("terminals");
+        assert_eq!(refresh_now(app.handle().clone()).await, Ok(()));
+        let snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        assert_eq!(heard(&terminals), snapshot);
+        assert_eq!(
+            app.state::<Latest>().0.lock().unwrap().clone(),
+            Some(snapshot.clone())
+        );
+        assert_eq!(
+            terminals_of(&app).await,
+            Ok(snapshot),
+            "the terminals command gives the kept one"
+        );
+        assert_eq!(herdr.calls(), ["events --json"], "without asking again");
+        drop(herdr);
+        let _herdr = Herdr::new("exit 1");
+        assert_eq!(
+            refresh_now(app.handle().clone()).await,
+            Err("herdr-core ended without an answer".to_string())
+        );
+    }
+
+    async fn terminals_of(app: &tauri::App<tauri::test::MockRuntime>) -> Result<Value, String> {
+        terminals(app.state::<Latest>()).await
+    }
+
+    #[tokio::test]
+    async fn a_development_build_never_asks_for_a_newer_release() {
+        let (app, _) = mock_app_hearing("none");
+        let current = app.package_info().version.to_string();
+        assert_eq!(
+            update_check(app.handle().clone()).await,
+            Ok(json!({ "current": current, "latest": null, "newer": false }))
+        );
+    }
+
+    #[test]
+    fn a_build_installed_after_the_app_started_is_offered() {
+        // The only test that sets when the app started: before this build was made.
+        STARTED.set(std::time::UNIX_EPOCH).unwrap();
+        assert!(
+            newer_installed(),
+            "this test's own build is newer than 1970"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_followed_for_the_window_is_kept_until_unfollowed() {
+        // On a machine: its reads go through herdr-core, from a task of its
+        // own (which finds no stand-in, so reads nothing anywhere).
+        let (app, _) = mock_app_hearing("log");
+        let follows = || app.state::<logs::Follows>();
+        follow(
+            app.handle().clone(),
+            follows(),
+            "f1".into(),
+            Some("fl".into()),
+            "/home/me/.claude/projects/p/s.jsonl".into(),
+            None,
+        );
+        assert_eq!(
+            follows()
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>(),
+            ["f1"]
+        );
+        unfollow(follows(), "f1".into());
+        assert_eq!(follows().0.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_restart_fork_resume_or_new_session_is_timed_whether_it_works_or_not() {
+        let herdr = Herdr::new("");
+        let (app, _) = mock_app_hearing("none");
+        let h = || app.handle().clone();
+        assert_eq!(
+            restart_session(h(), "tm1/t1".into(), "/tmp/a b.jsonl".into(), None, None).await,
+            Err("couldn't tell which conversation this is".to_string())
+        );
+        assert_eq!(
+            fork_session(
+                h(),
+                "t2".into(),
+                CLAUDE_LOG.into(),
+                "F".into(),
+                Some("--x".into())
+            )
+            .await,
+            Err("not a point in the conversation".to_string())
+        );
+        assert_eq!(
+            resume(
+                h(),
+                Some("tm3".into()),
+                "/w".into(),
+                "a b".into(),
+                None,
+                None
+            )
+            .await,
+            Err("not a session id".to_string())
+        );
+        assert_eq!(
+            new_session(
+                h(),
+                Some("tm4".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some("kiro".into()),
+                None,
+                None
+            )
+            .await,
+            Err("Sheepy doesn't start kiro sessions".to_string())
+        );
+        assert_eq!(
+            timings_kept(&app),
+            [
+                timing("restart", Some("tm1"), false, &[]),
+                timing("fork", None, false, &[]),
+                timing("resume", Some("tm3"), false, &["terminal"]),
+                timing("new", Some("tm4"), false, &[]),
+            ]
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn taking_over_ends_the_agent_there_then_resumes_it_in_sheepys_chat() {
+        let herdr = core_answering(&[
+            (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*"#, started_as("tv/t6")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("idle", r#", "ready_ms": 700"#),
+            ),
+        ]);
+        let (app, _) = mock_app_hearing("none");
+        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let new = take_over(
+            app.handle().clone(),
+            Some("tv".into()),
+            5150,
+            "codex".into(),
+            codex_id.into(),
+            "/srv/api".into(),
+            Some("Gouda".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("tv/t6".to_string()));
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/api",
+            "--on",
+            "tv",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=codex",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "codex",
+            "/home/me/.local/bin/codex",
+            Some(codex_id),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            got,
+            calls_of(&[
+                stopping("tv", "5150", "codex"),
+                look_for("tv", "codex"),
+                run,
+                read_state("tv", &key)
+            ])
+        );
+        assert_eq!(
+            timings_kept(&app),
+            [timing(
+                "resume",
+                Some("tv"),
+                true,
+                &["start", "ready", "agent"]
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn taking_over_what_isnt_that_agent_any_more_is_refused() {
+        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(3, "not codex\n", ""))]);
+        let (app, _) = mock_app_hearing("none");
+        let take = |pid, agent: &str| {
+            take_over(
+                app.handle().clone(),
+                Some("tw".into()),
+                pid,
+                agent.into(),
+                CLAUDE_SESSION.into(),
+                "/w".into(),
+                None,
+            )
+        };
+        assert_eq!(
+            take(5150, "codex").await,
+            Err("process 5150 isn't codex any more".to_string())
+        );
+        assert_eq!(take(1, "codex").await, Err("not a process".to_string()));
+        assert_eq!(
+            take(5150, "kiro").await,
+            Err("Sheepy doesn't start kiro sessions".to_string())
+        );
+        assert_eq!(herdr.calls(), calls_of(&[stopping("tw", "5150", "codex")]));
+        assert_eq!(timings_kept(&app), [], "nothing was resumed");
+    }
+
+    // ---- Commands that hand a machine's question to another module ----
+
+    /// The first line of each exec call: where it ran, for how long at
+    /// most, and its script's first line (the rest is that module's).
+    fn exec_heads(herdr: &Herdr) -> Vec<String> {
+        herdr
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("exec --json "))
+            .collect()
+    }
+
+    /// The first line of logs.rs's PYTHON, which runs agents.py there.
+    const RUNS_AGENTS_PY: &str = "command -v python3 >/dev/null 2>&1 || exit 1";
+
+    #[tokio::test]
+    async fn sessions_outside_sheepy_and_codexs_tasks_come_from_the_machine() {
+        let found = r#"{"sessions":[{"agent":"codex","pid":5150,"cwd":"/srv/api","session":"01a23391-ddb5-7183-a25d-c6052d8c7d86"}]}"#;
+        let tasks = r#"{"sessions":[{"id":"01a23391-ddb5-7183-a25d-c6052d8c7d86","name":"Fix the build"}]}"#;
+        let herdr = core_answering(&[
+            (r#"*" discover""#, answers::say(&answers::exec(0, found))),
+            (r#"*" codex-tasks""#, answers::say(&answers::exec(0, tasks))),
+        ]);
+        assert_eq!(
+            discover(Some("dv".into())).await,
+            Ok(serde_json::from_str::<Value>(found).unwrap())
+        );
+        assert_eq!(
+            codex_tasks(Some("dv".into())).await,
+            Ok(serde_json::from_str::<Value>(tasks).unwrap())
+        );
+        let head = format!("exec --json --on dv --timeout 30 -- sh -c {RUNS_AGENTS_PY}");
+        assert_eq!(exec_heads(&herdr), [head.clone(), head]);
+    }
+
+    #[tokio::test]
+    async fn codexs_models_are_asked_of_its_program_there() {
+        let models_ = r#"{"models":[{"slug":"gpt-5.6-sol","efforts":["low","high"]}]}"#;
+        let herdr = core_answering(&[
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (
+                r#"*" codex-models /home/me/.local/bin/codex""#,
+                answers::say(&answers::exec(0, models_)),
+            ),
+        ]);
+        assert_eq!(
+            codex_models(Some("cm".into())).await,
+            Ok(serde_json::from_str::<Value>(models_).unwrap())
+        );
+        let got = herdr.calls();
+        assert_eq!(
+            got[..calls_of(&[look_for("cm", "codex")]).len()],
+            calls_of(&[look_for("cm", "codex")])[..]
+        );
+        assert_eq!(
+            exec_heads(&herdr).last().map(String::as_str),
+            Some(format!("exec --json --on cm --timeout 60 -- sh -c {RUNS_AGENTS_PY}").as_str())
+        );
+        assert_eq!(
+            got.last().map(String::as_str),
+            Some(" codex-models /home/me/.local/bin/codex"),
+            "PYTHON ends on a line of its own, then the program found there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sessions_model_sub_agents_log_and_place_in_it_come_from_its_machine() {
+        let log = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+        let sub = "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88/subagents/agent-a1b2.jsonl";
+        let herdr = core_answering(&[
+            (
+                r#"*"requestedModel"*" sh 4242""#,
+                answers::say(&answers::exec(
+                    0,
+                    "4242\topus\thigh\t2026-12-17T22:00:00Z\n",
+                )),
+            ),
+            (
+                r#"*subagents*"#,
+                answers::say(&answers::exec(
+                    0,
+                    &format!("a1b2\t{sub}\t2048\t1765000000\t{{\"agentType\":\"Explore\"}}\n"),
+                )),
+            ),
+            (
+                r#"*"grep -b -m1"*"#,
+                answers::say(&answers::exec(0, "51234\n")),
+            ),
+            (
+                r#"*"sessionId"*" sh 4242""#,
+                answers::say(&answers::exec(0, &format!("{log}\n"))),
+            ),
+        ]);
+        assert_eq!(
+            models(Some("md".into()), vec![4242]).await,
+            Ok(vec![logs::ModelOf {
+                pid: 4242,
+                model: Some("opus".into()),
+                effort: Some("high".into()),
+                at: Some("2026-12-17T22:00:00Z".into())
+            }])
+        );
+        assert_eq!(
+            serde_json::to_value(subagents(Some("md".into()), log.into()).await.unwrap()).unwrap(),
+            json!([{ "id": "a1b2", "file": sub, "size": 2048, "mtime": 1765000000, "meta": { "agentType": "Explore" } }])
+        );
+        assert_eq!(
+            log_line_of(
+                Some("md".into()),
+                log.into(),
+                "ce8d6c6f-2c24-47b2-81a4-87101703756b".into()
+            )
+            .await,
+            Ok(Some(51234))
+        );
+        assert_eq!(
+            locate("md/t3".into(), 4242).await,
+            Ok(Some(log.to_string()))
+        );
+        let heads: Vec<String> = herdr
+            .calls()
+            .into_iter()
+            .filter(|c| c.starts_with("exec "))
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "exec --json --on md --timeout 30 -- sh -c ",
+                "exec --json --on md --timeout 30 -- sh -c ",
+                "exec --json --on md --timeout 60 -- sh -c [ -f \"$1\" ] || exit 0",
+                "exec --json --on md --timeout 30 -- sh -c ",
+            ],
+            "each on the session's machine (these scripts start on a line of their own)"
+        );
+        assert_eq!(
+            log_line_of(Some("md".into()), "notes.txt".into(), "ce8d6c6f".into()).await,
+            Err("not a conversation's log and record".to_string())
+        );
+        assert_eq!(
+            herdr
+                .calls()
+                .iter()
+                .filter(|c| c.starts_with("exec "))
+                .count(),
+            4,
+            "not asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn searching_and_paging_need_encontra_there() {
+        let page_ = r#"{"lines":[{"at":120,"line":"{}"}],"from":100,"to":200}"#;
+        let herdr = core_answering(&[
+            (
+                r#"*" page --file "*"#,
+                answers::say(&answers::exec(0, page_)),
+            ),
+            // encontra missing: the shell's "not found", exit 127.
+            (
+                r#"*" query "*"#,
+                answers::say(&answers::exec_with_stderr(
+                    127,
+                    "",
+                    "sh: encontra: not found\n",
+                )),
+            ),
+        ]);
+        assert_eq!(
+            page(
+                Some("sp".into()),
+                "/home/me/.claude/projects/p/s.jsonl".into(),
+                100,
+                200
+            )
+            .await,
+            Ok(serde_json::from_str::<Value>(page_).unwrap())
+        );
+        assert_eq!(
+            search(
+                Some("sp".into()),
+                vec!["query".into(), "build failed".into()]
+            )
+            .await,
+            Err(
+                "encontra isn't installed on that machine (github.com/aseghehey/encontra)"
+                    .to_string()
+            )
+        );
+        // logs.rs's SEARCH: encontra wherever it is there, else exit 127.
+        let search_with = |timeout: &str, args: &[&str]| {
+            let mut call = argv(&[
+                "exec",
+                "--json",
+                "--on",
+                "sp",
+                "--timeout",
+                timeout,
+                "--",
+                "sh",
+                "-c",
+                "for s in \"$HOME/.local/bin/encontra\" \"$(command -v encontra 2>/dev/null)\" \"$HOME/.local/share/herdr-search/bin/herdr-search\"; do\n  [ -n \"$s\" ] && [ -x \"$s\" ] && exec \"$s\" \"$@\"\ndone\nexit 127",
+                "sh",
+            ]);
+            call.extend(argv(args));
+            call
+        };
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[
+                search_with(
+                    "120",
+                    &[
+                        "page",
+                        "--file",
+                        "/home/me/.claude/projects/p/s.jsonl",
+                        "--from",
+                        "100",
+                        "--to",
+                        "200"
+                    ]
+                ),
+                search_with("60", &["query", "build failed"]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn the_folders_in_a_folder_on_a_machine() {
+        let herdr = Herdr::new(&answers::say(&answers::exec(
+            0,
+            "dir\t/home/me/code\nshop\napi\n",
+        )));
+        assert_eq!(
+            list_dirs(Some("ld".into()), "  ".into()).await,
+            Ok(json!({ "state": "dir", "path": "/home/me/code", "dirs": ["shop", "api"] }))
+        );
+        assert_eq!(
+            list_dirs(Some("ld".into()), "-x".into()).await,
+            Err("not a folder".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[argv(&[
+                "exec",
+                "--json",
+                "--on",
+                "ld",
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                LIST_DIRS,
+                "sh",
+                "~",
+            ])]),
+            "an empty folder is the home folder; an option isn't asked about"
         );
     }
 
