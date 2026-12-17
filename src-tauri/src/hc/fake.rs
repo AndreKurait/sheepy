@@ -52,6 +52,11 @@
 //! line for a `case "$1" in …` of your own, and `.out()` as an `hc::Out` for
 //! a parser's unit test.
 //!
+//! To test the scripts Sheepy sends to a machine, not only its parsing,
+//! `Herdr::machine(others)` plays one: `exec` runs its program here, in the
+//! stand-in's home (put the machine's files in `herdr.home()`), and answers
+//! in herdr-core's shapes; other calls run the script `others`.
+//!
 //! Without a stand-in, `hc::bin()` is `/dev/null/no-herdr-core-stand-in-on-this-thread`
 //! (`NO_HERDR`): every call fails with "can't run herdr-core: Not a
 //! directory (os error 20)". A stand-in that's dropped before anything ran
@@ -355,6 +360,58 @@ impl Herdr {
         }
     }
 
+    /// A stand-in that plays a machine: `exec` (`--json`, or `-i` and raw,
+    /// on any `--on`) runs its program here, in the stand-in's own home and
+    /// environment (`herdr.home()`, like a machine of its own), and answers
+    /// as herdr-core does: the result's JSON (`answer::Exec`), or the raw
+    /// output and code; one argument with spaces or shell signs is a shell
+    /// line (`sh -c`); a program that isn't there is herdr-core's
+    /// `spawn_failed` error. So the scripts Sheepy sends to a machine run
+    /// for real against files a test puts in `herdr.home()`. Not played:
+    /// `--timeout` (nothing is ended), truncation, and an exit code above
+    /// 128 reads as a signal. Any other call runs `others`, a script like
+    /// `new`'s; "" answers it with a `usage` error.
+    pub fn machine(others: &str) -> Herdr {
+        let missing = answer::Answer::error(
+            answer::Kind::SpawnFailed,
+            "cannot start PROGRAM: No such file or directory (os error 2)",
+            "",
+        )
+        .script()
+        .replace("PROGRAM", "'\"$1\"'");
+        let others = if others.is_empty() {
+            answer::Answer::error(
+                answer::Kind::Usage,
+                "the stand-in machine only runs exec",
+                "",
+            )
+            .script()
+        } else {
+            others.to_string()
+        };
+        Herdr::new(&format!(
+            r#"if [ "$1" = exec ]; then
+  shift; json=0
+  while [ $# -gt 0 ]; do
+    case $1 in --) shift; break ;; --json) json=1 ;; --on|--timeout|--cwd|--env) shift ;; esac
+    shift
+  done
+  cd "$HOME" || exit 1
+  if [ $# = 1 ]; then case $1 in *[[:space:]\;\|\&\<\>\$\`\*\?\(\)\{{\}}~\'\"]*) set -- sh -c "$1" ;; esac; fi
+  command -v -- "$1" > /dev/null 2>&1 || {{ {missing}; }}
+  [ "$reads" = 1 ] || exec < /dev/null
+  [ "$json" = 1 ] || {{ "$@"; exit; }}
+  (exec "$@" > "$c/out" 2> "$c/err") 2> /dev/null; s=$?
+  code=$s; signal=null
+  if [ $s -gt 128 ] && [ $s -le 192 ]; then code=null; signal=$((s - 128)); fi
+  printf '{{"code":%s,"ms":{ms},"signal":%s,"stderr":"%s","stdout":"%s","timed_out":false,"truncated":false}}\n' "$code" "$signal" "$(base64 < "$c/err" | tr -d '\n')" "$(base64 < "$c/out" | tr -d '\n')"
+  exit 0
+fi
+{others}"#,
+            ms = answer::MS,
+        ))
+    }
+
     /// A stand-in that gives `answer` to every call.
     pub fn answering(answer: &answer::Answer) -> Herdr {
         Herdr::new(&answer.script())
@@ -594,7 +651,7 @@ pub mod answer {
     }
 
     /// How long a made-up exec ran.
-    const MS: u64 = 12;
+    pub(super) const MS: u64 = 12;
 
     impl Exec {
         /// It ran and exited with `code`, having written `stdout` and `stderr`.
@@ -921,6 +978,67 @@ mod tests {
         // Only exec's own -i: one after -- is the program's.
         assert_eq!(herdr_core(&["exec", "--", "grep", "-i", "x"], b"").0, 1);
         assert_eq!(herdr.stdin(3), None);
+    }
+
+    #[tokio::test]
+    async fn a_stand_in_machine_runs_what_its_sent_in_its_own_home() {
+        use crate::hc::{exec, exec_with_input, run, sh};
+        let herdr = Herdr::machine("");
+        let h = herdr.home();
+        std::fs::write(h.join("notes.txt"), "kept\n").unwrap();
+        let script = r#"printf '%s|%s|' "$HOME" "$1"; cat notes.txt; echo oops >&2; exit 3"#;
+        let out = sh(Some("vps"), script, &["it's $(x)"], 9).await.unwrap();
+        assert_eq!(
+            (out.code, out.stdout, out.stderr),
+            (
+                3,
+                format!("{}|it's $(x)|kept\n", h.display()),
+                "oops\n".into()
+            )
+        );
+        let code = exec_with_input("vps", &["sh", "-c", "cat > fed.txt"], b"in", 9)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(h.join("fed.txt")).unwrap(), "in");
+        let line = exec(Some("vps"), &["echo \"$HOME\"".into()], 9)
+            .await
+            .unwrap();
+        assert_eq!(
+            line.stdout,
+            format!("{}\n", h.display()),
+            "one string: a shell line"
+        );
+        let killed = run(&[
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--",
+            "sh",
+            "-c",
+            "kill -TERM $$",
+        ])
+        .await
+        .unwrap();
+        assert_eq!(killed.stdout, Exec::signalled(15).answer().stdout);
+        let missing = run(&["exec", "--json", "--on", "vps", "--", "no-such-program"])
+            .await
+            .unwrap();
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start no-such-program: No such file or directory (os error 2)",
+            "",
+        );
+        assert_eq!(
+            (missing.code, missing.stdout, missing.stderr),
+            (1, String::new(), spawn_failed.stderr)
+        );
+        let other = run(&["ls", "--json"]).await.unwrap();
+        let usage = Answer::error(Kind::Usage, "the stand-in machine only runs exec", "");
+        assert_eq!((other.code, other.stderr), (2, usage.stderr));
+        assert_eq!(herdr.calls().len(), 6);
+        assert_eq!(herdr.stdin(1).as_deref(), Some(&b"in"[..]));
     }
 
     #[test]
