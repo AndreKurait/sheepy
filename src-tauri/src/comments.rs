@@ -259,6 +259,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    #[test]
+    fn a_folder_that_cant_be_made_is_said() {
+        let home = folder("not-a-folder");
+        let file = home.join("file");
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(
+            append_here(&file, "00000000000000aa.jsonl", "{}\n").unwrap_err(),
+            format!(
+                "Sheepy can't make {}/.sheepy/comments: Not a directory (os error 20)",
+                file.display()
+            )
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[tokio::test]
     async fn a_bad_name_or_record_is_refused_before_anything_runs() {
         let one = [json!({"text": "hi"})];

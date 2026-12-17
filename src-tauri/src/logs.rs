@@ -1012,6 +1012,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                     "",
                     0,
                 ),
+                ("", "encontra: busy\n", 2),
                 (&gone, "", 1),
                 (
                     r#"{"from":0,"to":60,"size":60,"lines":[{"at":0,"line":"L1"}]}"#,
@@ -1024,7 +1025,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let got = RefCell::new(Vec::<Value>::new());
         let send = |v: Value| got.borrow_mut().push(v);
         let reading = std::pin::pin!(read_log(&send, "t1", Some("vps"), file, false, NOW));
-        until(reading, || got.borrow().len() >= 8).await;
+        until(reading, || got.borrow().len() >= 9).await;
         let error = json!(format!(
             "can't open {file}: No such file or directory (os error 2)"
         ));
@@ -1037,6 +1038,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 json!({"id": "t1", "error": "encontra: lost the file"}),
                 json!({"id": "t1", "ok": true}),
                 json!({"id": "t1", "reset": true}),
+                json!({"id": "t1", "error": "encontra: busy"}),
                 json!({"id": "t1", "error": error}),
                 json!({"id": "t1", "first": true, "lines": [{"at": 0, "line": "L1"}], "from": 0, "to": 60, "truncated": false}),
             ]
@@ -1044,7 +1046,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let page = format!("page --file {file} --tail 25165824");
         let follow = |from: u64| format!("follow --file {file} --from {from} --wait 20");
         assert_eq!(
-            encontra_calls(&home)[..9],
+            encontra_calls(&home)[..10],
             [
                 page.clone(),
                 follow(115),
@@ -1053,6 +1055,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 follow(170),
                 follow(170),
                 follow(170),
+                page.clone(),
                 page.clone(),
                 page
             ]
@@ -1357,6 +1360,36 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let none = format!("{}/p/s2.jsonl", home.display());
         assert_eq!(subagents(Some("vps"), &none).await.unwrap().len(), 0);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_process_that_isnt_claude_gets_its_model_from_agents_py() {
+        // Two calls through herdr-core: MODELS finds a process without a
+        // Claude session's model (its line has none), then agents.py
+        // finds it's Codex, with its model.
+        let herdr = fake::Herdr::new(&format!(
+            r#"n=$(( $(cat "$0.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.n"
+case $n in 1) {} ;; *) {} ;; esac"#,
+            fake::exec_answer(0, "4242\t\t\t\n", ""),
+            fake::exec_answer(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", "")
+        ));
+        assert_eq!(
+            models(Some("vps"), &[4242]).await.unwrap(),
+            vec![ModelOf {
+                pid: 4242,
+                model: Some("gpt-5.6".into()),
+                effort: Some("high".into()),
+                at: Some("2026-12-17T21:00:00.000Z".into()),
+            }]
+        );
+        assert_eq!(
+            herdr.calls().join("\n"),
+            [
+                format!("exec --json --on vps --timeout 30 -- sh -c {MODELS} sh 4242"),
+                agents_call("models 4242", 30),
+            ]
+            .join("\n")
+        );
     }
 
     /// agents.py's call for `what` (and its arguments) on vps.

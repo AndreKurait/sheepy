@@ -580,6 +580,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_machines_file_bigger_than_it_said_isnt_shown() {
+        use base64::Engine as _;
+        let bytes = vec![b'a'; MAX as usize + 1];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(
+            from_read(
+                &format!("/srv/a.log\n9 1\nbytes\n{b64}\n"),
+                Some("vps"),
+                false
+            )
+            .unwrap_err(),
+            "a.log is 4.0 MB: too big to show here (the limit is 4 MB)",
+            "what was read counts, not the size it gave"
+        );
+    }
+
     #[tokio::test]
     async fn a_file_on_another_machine_is_read_there() {
         let home = folder("machine");
