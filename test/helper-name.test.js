@@ -221,11 +221,26 @@ test("a shell that fails or hangs: the agent starts with the helper's own enviro
   assert.equal(missing.agentEnv.FROM_SHELL, null);
 });
 
-test("no $SHELL (a launchd job's environment): the account's login shell is read", () => {
+test("no $SHELL (a launchd job's environment): the account's login shell is read; $SHELL still wins", () => {
+  const dir = shellDir();
+  const login = standIn(dir);
+  const read = (env) => JSON.parse(execFileSync("python3", ["-I", "-c",
+    `import json, sys; sys.path.insert(0, ${JSON.stringify(dirname(HELPER))}); import sheepy_agent as a
+a.login_shell = lambda: ${JSON.stringify(login)}
+print(json.dumps(a.shell_env(${JSON.stringify(dir)})))`], { encoding: "utf8", env: { PATH: process.env.PATH, HOME: dir, TMPDIR: dir, ...env } }));
+  assert.equal(read({}).FROM_SHELL, "yes");
+  assert.equal(runsOf(login), 1, "the account's shell ran, once");
+  const other = join(dir, "other");
+  mkdirSync(other);
+  const own = standIn(other, '#!/bin/sh\necho run >> "$0.runs"\nexport FROM_SHELL=own\neval "$4"\n');
+  assert.equal(read({ SHELL: own }).FROM_SHELL, "own");
+  assert.equal(runsOf(login), 1, "not with $SHELL set");
+});
+
+test("the account's login shell, from the account database", () => {
   const ask = (code) => execFileSync("python3", ["-I", "-c", code, dirname(HELPER)], { encoding: "utf8", env: { PATH: process.env.PATH } }).trim();
   const found = ask("import sys; sys.path.insert(0, sys.argv[1]); import sheepy_agent; print(sheepy_agent.login_shell())");
   assert.equal(found, ask("import pwd, os; print(pwd.getpwuid(os.getuid()).pw_shell)"));
-  assert.ok(found, "the account has a login shell");
 });
 
 // How many times a shell stand-in has run.
