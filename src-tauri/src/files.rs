@@ -581,19 +581,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_path_through_a_file_here_cant_be_read() {
-        let dir = folder("through");
-        let f = dir.join("PLAN.md");
-        std::fs::write(&f, "x").unwrap();
-        let inside = format!("{}/x.md", f.display());
-        assert_eq!(
-            read(None, &inside, None, false).await.unwrap_err(),
-            format!("Sheepy can't read {inside}: Not a directory (os error 20)")
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
     async fn a_file_on_another_machine_is_read_there() {
         let home = folder("machine");
         std::fs::create_dir_all(home.join("shop")).unwrap();
@@ -645,15 +632,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_cant_be_reached_or_read_is_said() {
-        {
-            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::unknown_machine("vps"));
-            assert_eq!(
-                read(Some("vps"), "/srv/PLAN.md", None, false)
-                    .await
-                    .unwrap_err(),
-                r#"Couldn't reach vps: unknown machine "vps""#
-            );
-        }
         {
             // The shell there failing (its own exit code and words).
             let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(

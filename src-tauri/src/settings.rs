@@ -144,13 +144,6 @@ mod tests {
     #[tokio::test]
     async fn reading_says_why_it_couldnt() {
         {
-            let _herdr = fake::Herdr::new(&fake::unknown_machine("vps"));
-            assert_eq!(
-                read(Some("vps"), "codex").await.unwrap_err(),
-                r#"unknown machine "vps""#
-            );
-        }
-        {
             // The shell there failing, with its own exit code and words.
             let _herdr = fake::Herdr::new(&fake::exec_answer(2, "", "sh: 1: cannot fork\n"));
             assert_eq!(

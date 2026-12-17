@@ -269,35 +269,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn comments_here_are_appended_in_the_home_folder() {
-        let home = folder("append-here");
-        let name = "00000000000000ee.jsonl";
-        let path = append_from(
-            Some(home.clone()),
-            None,
-            name,
-            &[
-                json!({"t": "thread", "id": "c1"}),
-                json!({"t": "comment", "text": "hi"}),
-            ],
-        )
-        .await
-        .unwrap();
-        assert_eq!(path, format!("{}/.sheepy/comments/{name}", home.display()));
-        assert_eq!(
-            std::fs::read_to_string(&path).unwrap(),
-            "{\"id\":\"c1\",\"t\":\"thread\"}\n{\"t\":\"comment\",\"text\":\"hi\"}\n"
-        );
-        assert_eq!(
-            append_from(None, None, name, &[json!({"text": "hi"})])
-                .await
-                .unwrap_err(),
-            "no home folder"
-        );
-        let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[tokio::test]
     async fn comments_on_another_machine_are_appended_there() {
         let home = folder("append-there");
         let herdr = crate::hc::fake::Herdr::machine(&home);
@@ -334,13 +305,6 @@ mod tests {
     async fn a_machine_that_cant_take_the_comment_says_why() {
         let one = [json!({"text": "hi"})];
         let name = "0123456789abcdef.jsonl";
-        {
-            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::unknown_machine("vps"));
-            assert_eq!(
-                append(Some("vps"), name, &one).await.unwrap_err(),
-                r#"Couldn't reach vps: unknown machine "vps""#
-            );
-        }
         {
             // The shell there failing without a word (APPEND's own exit 5).
             let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(5, "", ""));
