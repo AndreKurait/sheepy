@@ -107,14 +107,24 @@ pub async fn append(
     name: &str,
     records: &[Value],
 ) -> Result<String, String> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    append_from(home, machine, name, records).await
+}
+
+/// `append`, with `home` as this computer's home folder (None: it has none).
+async fn append_from(
+    home: Option<PathBuf>,
+    machine: Option<&str>,
+    name: &str,
+    records: &[Value],
+) -> Result<String, String> {
     if !valid_name(name) {
         return Err(format!("{name} isn't a comments file's name"));
     }
     let lines = lines_of(records)?;
     match machine {
         None => {
-            let home = std::env::var("HOME").map_err(|_| "no home folder".to_string())?;
-            let home = PathBuf::from(home);
+            let home = home.ok_or("no home folder")?;
             let name = name.to_string();
             tokio::task::spawn_blocking(move || append_here(&home, &name, &lines))
                 .await
@@ -153,7 +163,12 @@ pub async fn user_name() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    full_name(&out.stdout)
+}
+
+/// What `id -F` printed, as a name: one that's there, at most 80 characters.
+fn full_name(printed: &[u8]) -> Option<String> {
+    let name = String::from_utf8_lossy(printed).trim().to_string();
     (!name.is_empty() && name.chars().count() <= 80).then_some(name)
 }
 
@@ -251,6 +266,101 @@ mod tests {
             assert!(append(m, "../x.jsonl", &one).await.is_err());
             assert!(append(m, "0123456789abcdef.jsonl", &[]).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn comments_here_are_appended_in_the_home_folder() {
+        let home = folder("append-here");
+        let name = "00000000000000ee.jsonl";
+        let path = append_from(
+            Some(home.clone()),
+            None,
+            name,
+            &[
+                json!({"t": "thread", "id": "c1"}),
+                json!({"t": "comment", "text": "hi"}),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, format!("{}/.sheepy/comments/{name}", home.display()));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"id\":\"c1\",\"t\":\"thread\"}\n{\"t\":\"comment\",\"text\":\"hi\"}\n"
+        );
+        assert_eq!(
+            append_from(None, None, name, &[json!({"text": "hi"})])
+                .await
+                .unwrap_err(),
+            "no home folder"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn comments_on_another_machine_are_appended_there() {
+        let home = folder("append-there");
+        let herdr = crate::hc::fake::Herdr::machine(&home);
+        let name = "00000000000000ff.jsonl";
+        let records = [json!({"text": "it's \"$(x)\""})];
+        let path = append(Some("vps"), name, &records).await.unwrap();
+        assert_eq!(path, format!("{}/.sheepy/comments/{name}", home.display()));
+        let lines = "{\"text\":\"it's \\\"$(x)\\\"\"}\n";
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
+        // The name and the lines are arguments, the script as it is.
+        assert_eq!(
+            herdr.calls().join("\n"),
+            format!("exec --json --on vps --timeout 30 -- sh -c {APPEND} sh {name} {lines}")
+        );
+
+        let link = "000000000000aaaa.jsonl";
+        std::os::unix::fs::symlink(
+            home.join("elsewhere"),
+            home.join(".sheepy/comments").join(link),
+        )
+        .unwrap();
+        assert_eq!(
+            append(Some("vps"), link, &records).await.unwrap_err(),
+            format!(
+                "couldn't save the comment on vps: {}/.sheepy/comments/{link} isn't a plain file",
+                home.display()
+            )
+        );
+        assert!(!home.join("elsewhere").exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cant_take_the_comment_says_why() {
+        let one = [json!({"text": "hi"})];
+        let name = "0123456789abcdef.jsonl";
+        {
+            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::unknown_machine("vps"));
+            assert_eq!(
+                append(Some("vps"), name, &one).await.unwrap_err(),
+                r#"Couldn't reach vps: unknown machine "vps""#
+            );
+        }
+        {
+            // The shell there failing without a word (APPEND's own exit 5).
+            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(5, "", ""));
+            assert_eq!(
+                append(Some("vps"), name, &one).await.unwrap_err(),
+                "couldn't save the comment on vps: the shell failed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_full_name_is_one_thats_there_and_not_too_long() {
+        assert_eq!(full_name(b"Ana Lima\n").as_deref(), Some("Ana Lima"));
+        assert_eq!(full_name("Zoë Ó\n".as_bytes()).as_deref(), Some("Zoë Ó"));
+        assert_eq!(full_name(b"  \n"), None);
+        assert_eq!(
+            full_name("é".repeat(80).as_bytes()).map(|n| n.chars().count()),
+            Some(80)
+        );
+        assert_eq!(full_name("é".repeat(81).as_bytes()), None);
     }
 
     /// APPEND, run by this computer's shell with a stand-in home: what

@@ -51,20 +51,34 @@ pub fn decide(url: &Url, dev: bool) -> Go {
 /// The plugin that checks every navigation of every window.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     tauri::plugin::Builder::new("stay")
-        .on_navigation(|_, url| match decide(url, cfg!(debug_assertions)) {
-            Go::Load => true,
-            Go::Browser => {
-                if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
-                    log::warn!("couldn't open {url} in the browser: {e}");
-                }
-                false
-            }
-            Go::Stay => {
-                log::warn!("the window stayed: a navigation to {url} isn't Sheepy's page");
-                false
-            }
+        .on_navigation(|_, url| {
+            allows(url, cfg!(debug_assertions), |u| {
+                tauri_plugin_opener::open_url(u, None::<&str>)
+            })
         })
         .build()
+}
+
+/// Whether the window goes to `url`; a web or mail address is given to
+/// `open` (the browser) instead.
+fn allows<E: std::fmt::Display>(
+    url: &Url,
+    dev: bool,
+    open: impl FnOnce(&str) -> Result<(), E>,
+) -> bool {
+    match decide(url, dev) {
+        Go::Load => true,
+        Go::Browser => {
+            if let Err(e) = open(url.as_str()) {
+                log::warn!("couldn't open {url} in the browser: {e}");
+            }
+            false
+        }
+        Go::Stay => {
+            log::warn!("the window stayed: a navigation to {url} isn't Sheepy's page");
+            false
+        }
+    }
 }
 
 #[cfg(test)]
@@ -103,6 +117,43 @@ mod tests {
         assert_eq!(go("data:text/html,hi", false), Go::Stay);
         // Outside a development build the dev server's address isn't the app's.
         assert_eq!(go("http://localhost:1420/", false), Go::Browser);
+    }
+
+    /// Where `url` goes, and what was given to the browser on the way.
+    fn navigate(url: &str, dev: bool, browser: Result<(), &str>) -> (bool, Vec<String>) {
+        let opened = std::cell::RefCell::new(vec![]);
+        let went = allows(&Url::parse(url).unwrap(), dev, |u| {
+            opened.borrow_mut().push(u.to_string());
+            browser
+        });
+        (went, opened.into_inner())
+    }
+
+    #[test]
+    fn only_the_apps_page_is_gone_to_and_web_addresses_go_to_the_browser() {
+        assert_eq!(
+            navigate("tauri://localhost/", false, Ok(())),
+            (true, vec![])
+        );
+        assert_eq!(
+            navigate("https://example.com/docs", false, Ok(())),
+            (false, vec!["https://example.com/docs".to_string()])
+        );
+        assert_eq!(
+            navigate("mailto:ana@example.com", false, Err("no mail app")),
+            (false, vec!["mailto:ana@example.com".to_string()]),
+            "a browser that fails: the window still stays"
+        );
+        assert_eq!(
+            navigate("tauri://localhost/src/cart.py", false, Ok(())),
+            (false, vec![])
+        );
+    }
+
+    #[test]
+    fn the_plugin_is_named_for_what_it_does() {
+        use tauri::plugin::Plugin as _;
+        assert_eq!(init::<tauri::Wry>().name(), "stay");
     }
 
     #[test]
