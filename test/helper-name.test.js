@@ -3,10 +3,10 @@
 // the session's title from the start; a resumed one keeps its own.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, mkdirSync, appendFileSync, readlinkSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -219,6 +219,13 @@ test("a shell that fails or hangs: the agent starts with the helper's own enviro
   assert.equal(agentEnv.FROM_SHELL, null);
   const missing = await run([], reading(dir, join(dir, "none")));
   assert.equal(missing.agentEnv.FROM_SHELL, null);
+});
+
+test("no $SHELL (a launchd job's environment): the account's login shell is read", () => {
+  const ask = (code) => execFileSync("python3", ["-I", "-c", code, dirname(HELPER)], { encoding: "utf8", env: { PATH: process.env.PATH } }).trim();
+  const found = ask("import sys; sys.path.insert(0, sys.argv[1]); import sheepy_agent; print(sheepy_agent.login_shell())");
+  assert.equal(found, ask("import pwd, os; print(pwd.getpwuid(os.getuid()).pw_shell)"));
+  assert.ok(found, "the account has a login shell");
 });
 
 // How many times a shell stand-in has run.
