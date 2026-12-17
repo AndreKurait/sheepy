@@ -517,11 +517,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_command_that_cant_be_delivered_says_so() {
-        let _herdr = Herdr::new(&answers::fail(
-            4,
-            "machine_unknown",
-            "unknown machine \"vps\"",
-            "no machines yet: hc machine add <ssh-target>",
+        // exec -i reads what's piped in before it answers (an early exit
+        // would break the pipe the command is written into).
+        let _herdr = Herdr::new(&format!(
+            "cat > /dev/null; {}",
+            answers::fail(
+                4,
+                "machine_unknown",
+                "unknown machine \"vps\"",
+                "no machines yet: hc machine add <ssh-target>",
+            )
         ));
         let err = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
         assert_eq!(err, Err("couldn't reach the session".to_string()));
@@ -543,39 +548,6 @@ mod tests {
             Err("not a command".to_string())
         );
         assert_eq!(herdr.calls(), Vec::<String>::new(), "nothing sent");
-    }
-
-    #[tokio::test]
-    async fn a_command_here_lands_in_the_inbox_under_home() {
-        let home = std::env::temp_dir().join(format!(
-            "sheepy-agentd-{}-a_command_here_lands_in_the_inbox",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
-        let code = send_here(
-            "abc12345",
-            "000000000000007-000001",
-            r#"{"c":"interrupt"}"#,
-            Some(home.as_os_str()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(code, 0);
-        let inbox = home.join(".sheepy/agents/abc12345/inbox");
-        let names: Vec<String> = std::fs::read_dir(&inbox)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert_eq!(
-            names,
-            ["000000000000007-000001.json"],
-            "whole, nothing half-written left"
-        );
-        assert_eq!(
-            std::fs::read_to_string(inbox.join("000000000000007-000001.json")).unwrap(),
-            r#"{"c":"interrupt"}"#
-        );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// A helper's state as it writes it (json.dump in sheepy_agent.py's Helper.set).

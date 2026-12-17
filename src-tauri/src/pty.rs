@@ -474,19 +474,36 @@ mod tests {
 
     #[test]
     fn a_view_opened_again_under_its_id_replaces_the_one_there() {
+        // hc attach as the stand-in: it says which terminal it shows, then
+        // waits for a line (t2 prints it back).
+        let _herdr = hc::fake::Herdr::new(
+            r#"echo "showing $2"; read line; [ "$2" = t2 ] && echo "got $line""#,
+        );
         let ptys = Ptys::default();
         let (emit_old, old) = events();
-        let mut first = CommandBuilder::new("sh");
-        first.args(["-c", "echo first; read line"]);
-        start(emit_old, &ptys, "v1".into(), first, 80, 24).unwrap();
-        assert_eq!(old.shown_until("v1", "first\r\n"), "first\r\n");
+        start(
+            emit_old,
+            &ptys,
+            "v1".into(),
+            attach_command("t1").unwrap(),
+            80,
+            24,
+        )
+        .unwrap();
+        assert_eq!(old.shown_until("v1", "showing t1\r\n"), "showing t1\r\n");
         let (emit_new, new) = events();
-        let mut second = CommandBuilder::new("sh");
-        second.args(["-c", "echo second; read line; echo got $line"]);
-        start(emit_new, &ptys, "v1".into(), second, 80, 24).unwrap();
+        start(
+            emit_new,
+            &ptys,
+            "v1".into(),
+            attach_command("t2").unwrap(),
+            80,
+            24,
+        )
+        .unwrap();
         // The first one's program is ended while the second still waits for its line.
         old.ended("v1");
-        assert_eq!(new.shown_until("v1", "second\r\n"), "second\r\n");
+        assert_eq!(new.shown_until("v1", "showing t2\r\n"), "showing t2\r\n");
         input(&ptys, "v1", "x\r").unwrap();
         assert_eq!(new.shown_until("v1", "got x\r\n"), "x\r\ngot x\r\n");
         new.ended("v1");
