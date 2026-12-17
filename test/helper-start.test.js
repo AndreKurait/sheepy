@@ -87,3 +87,15 @@ test("a Codex that got going and quit later isn't called a failed start", async 
   assert.equal(state.error, undefined);
   assert.equal(state.session, "t1");
 });
+
+// Its input closed at once: the helper's first message can find it gone
+// (a broken pipe), and its last words are still the reason.
+for (const agent of ["claude", "codex"]) {
+  test(`${agent === "claude" ? "Claude Code" : "Codex"} gone before its first message: its last words, not a broken pipe`, async () => {
+    const { state, ms, ended } = await start(agent, `#!/bin/sh\nexec 0<&-\necho "${agent}: not signed in" >&2\nexit 2\n`);
+    assert.equal(state?.state, "exited");
+    assert.equal(state.error, `${agent}: not signed in`);
+    assert.ok(ms < 4000, `took ${ms} ms`);
+    assert.ok(ended);
+  });
+}
