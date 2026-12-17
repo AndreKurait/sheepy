@@ -87,6 +87,38 @@ fn command_name() -> String {
     )
 }
 
+/// Runs SEND on this computer, with `home` as its $HOME when given (else
+/// this process's own); its exit code.
+async fn send_here(
+    key: &str,
+    name: &str,
+    input: &str,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<i32, String> {
+    use tokio::io::AsyncWriteExt;
+    let mut sh = tokio::process::Command::new("sh");
+    sh.args(["-c", SEND, "sh", key, name])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(home) = home {
+        sh.env("HOME", home);
+    }
+    let mut child = sh.spawn().map_err(|e| e.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    stdin
+        .write_all(input.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    drop(stdin);
+    Ok(child
+        .wait()
+        .await
+        .map_err(|e| e.to_string())?
+        .code()
+        .unwrap_or(-1))
+}
+
 /// Gives the helper of `key` on `machine` a command (send, answer,
 /// interrupt, model, effort, mode, stop).
 pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<(), String> {
@@ -108,28 +140,7 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
             )
             .await?
         }
-        None => {
-            use tokio::io::AsyncWriteExt;
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", SEND, "sh", key, &name])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let mut stdin = child.stdin.take().ok_or("no stdin")?;
-            stdin
-                .write_all(input.as_bytes())
-                .await
-                .map_err(|e| e.to_string())?;
-            drop(stdin);
-            child
-                .wait()
-                .await
-                .map_err(|e| e.to_string())?
-                .code()
-                .unwrap_or(-1)
-        }
+        None => send_here(key, &name, &input, std::env::var_os("HOME").as_deref()).await?,
     };
     if code == 0 {
         Ok(())
@@ -288,6 +299,7 @@ pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -446,6 +458,501 @@ mod tests {
         let state = std::fs::read_to_string(dir.join("state")).unwrap();
         assert!(state.contains("\"version\": "), "{state}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use crate::answers::{self, calls};
+    use crate::hc::fake::Herdr;
+
+    /// The command file a call to SEND named (its last argument), checked
+    /// to be one command_name makes.
+    fn command_file(call: &str) -> String {
+        let name = call.rsplit(' ').next().unwrap().to_string();
+        let (millis, seq) = name.split_once('-').unwrap();
+        assert!(
+            millis.len() == 15 && seq.len() == 6,
+            "not a command's name: {name}"
+        );
+        assert!(
+            name.chars().all(|c| c.is_ascii_digit() || c == '-'),
+            "{name}"
+        );
+        name
+    }
+
+    #[tokio::test]
+    async fn a_command_goes_whole_into_the_helpers_inbox_on_its_machine() {
+        // exec -i prints what the program wrote and exits with its code:
+        // SEND writes nothing and exits 0.
+        let herdr = Herdr::new(r#"cat > "$0.input""#);
+        command(
+            Some("vps"),
+            "abc12345",
+            &json!({ "c": "send", "text": "hi" }),
+        )
+        .await
+        .unwrap();
+        let got = herdr.calls();
+        let name = command_file(&got[0]);
+        assert_eq!(
+            got,
+            calls(&[&[
+                "exec",
+                "-i",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                SEND,
+                "sh",
+                "abc12345",
+                &name
+            ]])
+        );
+        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
+        assert_eq!(fed, r#"{"c":"send","text":"hi"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_command_that_cant_be_delivered_says_so() {
+        let _herdr = Herdr::new(&answers::fail(
+            4,
+            "machine_unknown",
+            "unknown machine \"vps\"",
+            "no machines yet: hc machine add <ssh-target>",
+        ));
+        let err = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
+        assert_eq!(err, Err("couldn't reach the session".to_string()));
+    }
+
+    #[tokio::test]
+    async fn only_a_command_for_a_helpers_key_is_sent() {
+        let herdr = Herdr::new("");
+        assert_eq!(
+            command(Some("vps"), "../../etc", &json!({ "c": "stop" })).await,
+            Err("not a session key: ../../etc".to_string())
+        );
+        assert_eq!(
+            command(Some("vps"), "abc12345", &json!({ "text": "hi" })).await,
+            Err("not a command".to_string())
+        );
+        assert_eq!(
+            command(Some("vps"), "abc12345", &json!({ "c": 3 })).await,
+            Err("not a command".to_string())
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new(), "nothing sent");
+    }
+
+    #[tokio::test]
+    async fn a_command_here_lands_in_the_inbox_under_home() {
+        let home = std::env::temp_dir().join(format!(
+            "sheepy-agentd-{}-a_command_here_lands_in_the_inbox",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let code = send_here(
+            "abc12345",
+            "000000000000007-000001",
+            r#"{"c":"interrupt"}"#,
+            Some(home.as_os_str()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let inbox = home.join(".sheepy/agents/abc12345/inbox");
+        let names: Vec<String> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            ["000000000000007-000001.json"],
+            "whole, nothing half-written left"
+        );
+        assert_eq!(
+            std::fs::read_to_string(inbox.join("000000000000007-000001.json")).unwrap(),
+            r#"{"c":"interrupt"}"#
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A helper's state as it writes it (json.dump in sheepy_agent.py's Helper.set).
+    fn helper_state(state: &str, more: &str) -> String {
+        format!(
+            r#"{{"agent": "claude", "state": "{state}", "session": "s-1", "pid": 4242, "version": 7{more}}}"#
+        )
+    }
+
+    #[tokio::test]
+    async fn every_helpers_state_on_a_machine_comes_with_its_key() {
+        let listed = format!(
+            "abc12345\t{}\nabc12346\t{}\n",
+            helper_state("idle", ""),
+            helper_state("working", r#", "turns": 2"#)
+        );
+        let herdr = Herdr::new(&answers::say(&answers::exec(0, &listed)));
+        let got = states(Some("vps")).await.unwrap();
+        assert_eq!(
+            got,
+            [
+                json!({ "agent": "claude", "state": "idle", "session": "s-1", "pid": 4242,
+                        "version": 7, "key": "abc12345" }),
+                json!({ "agent": "claude", "state": "working", "session": "s-1", "pid": 4242,
+                        "version": 7, "turns": 2, "key": "abc12346" }),
+            ]
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                STATES,
+                "sh"
+            ]])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helpers_events_file_is_its_path_on_the_machine() {
+        let path = "/home/me/.sheepy/agents/abc12345/events.jsonl";
+        let herdr = Herdr::new(&answers::say(&answers::exec(0, path)));
+        assert_eq!(events_file(Some("vps"), "abc12345").await.unwrap(), path);
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                ENSURE,
+                "sh",
+                "abc12345"
+            ]])
+        );
+        assert_eq!(
+            events_file(Some("vps"), "x/../y").await,
+            Err("not a session key: x/../y".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                ENSURE,
+                "sh",
+                "abc12345"
+            ]]),
+            "a bad key isn't asked for"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helpers_events_file_that_cant_be_made_is_an_error() {
+        // mkdir failed: nothing printed, exit 1.
+        let _herdr = Herdr::new(&answers::say(&answers::exec_with_stderr(
+            1,
+            "",
+            "mkdir: cannot create directory: Permission denied\n",
+        )));
+        assert_eq!(
+            events_file(Some("vps"), "abc12345").await,
+            Err("couldn't reach the session's folder there".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn stopping_a_helper_sends_stop_and_waits_until_it_has_exited() {
+        // The inbox takes the command; then the state says it exited.
+        let script = format!(
+            r#"case "$2" in -i) cat > "$0.input" ;; --json) {} ;; esac"#,
+            answers::say(&answers::exec(
+                0,
+                &format!("abc12345\t{}\n", helper_state("exited", ""))
+            ))
+        );
+        let herdr = Herdr::new(&script);
+        stop(Some("vps"), "abc12345").await.unwrap();
+        let got = herdr.calls();
+        let name = command_file(&got[0]);
+        assert_eq!(
+            got,
+            calls(&[
+                &[
+                    "exec",
+                    "-i",
+                    "--on",
+                    "vps",
+                    "--timeout",
+                    "30",
+                    "--",
+                    "sh",
+                    "-c",
+                    SEND,
+                    "sh",
+                    "abc12345",
+                    &name
+                ],
+                &[
+                    "exec",
+                    "--json",
+                    "--on",
+                    "vps",
+                    "--timeout",
+                    "20",
+                    "--",
+                    "sh",
+                    "-c",
+                    STATES,
+                    "sh"
+                ],
+            ])
+        );
+        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
+        assert_eq!(fed, r#"{"c":"stop"}"#);
+    }
+
+    #[tokio::test]
+    async fn a_helper_no_longer_listed_has_stopped() {
+        let script = format!(
+            r#"case "$2" in -i) cat > /dev/null ;; --json) {} ;; esac"#,
+            answers::say(&answers::exec(
+                0,
+                &format!("fedc9876\t{}\n", helper_state("idle", ""))
+            ))
+        );
+        let herdr = Herdr::new(&script);
+        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        let got = herdr.calls();
+        let name = command_file(&got[0]);
+        assert_eq!(
+            got,
+            calls(&[
+                &[
+                    "exec",
+                    "-i",
+                    "--on",
+                    "vps",
+                    "--timeout",
+                    "30",
+                    "--",
+                    "sh",
+                    "-c",
+                    SEND,
+                    "sh",
+                    "abc12345",
+                    &name
+                ],
+                &[
+                    "exec",
+                    "--json",
+                    "--on",
+                    "vps",
+                    "--timeout",
+                    "20",
+                    "--",
+                    "sh",
+                    "-c",
+                    STATES,
+                    "sh"
+                ],
+            ]),
+            "one look was enough"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cant_be_told_to_stop_isnt_waited_for() {
+        let herdr = Herdr::new("cat > /dev/null; exit 1");
+        assert_eq!(
+            stop(Some("vps"), "abc12345").await,
+            Err("couldn't reach the session".to_string())
+        );
+        let got = herdr.calls();
+        let name = command_file(&got[0]);
+        assert_eq!(
+            got,
+            calls(&[&[
+                "exec",
+                "-i",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                SEND,
+                "sh",
+                "abc12345",
+                &name
+            ]])
+        );
+    }
+
+    #[tokio::test]
+    async fn clearing_keeps_the_running_and_lists_only_keys() {
+        let herdr = Herdr::new(&answers::say(&answers::exec(
+            0,
+            "aaaa0001\nnot a key\naaaa0002\n",
+        )));
+        let running = ["abc12345".to_string(), "../x".to_string()];
+        assert_eq!(
+            clean(Some("vps"), &running).await.unwrap(),
+            ["aaaa0001", "aaaa0002"]
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                CLEAN,
+                "sh",
+                "abc12345"
+            ]])
+        );
+    }
+
+    /// The stand-in answering each STATE_OF with the next of `answers` (sh
+    /// that prints an answer), the last one again once they've all been given.
+    fn answering_in_turn(answers: &[String]) -> Herdr {
+        let mut script = String::from(
+            "n=$(cat \"$0.n\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$0.n\"\ncase $n in\n",
+        );
+        for (i, a) in answers.iter().enumerate() {
+            let pattern = if i + 1 == answers.len() {
+                "*".to_string()
+            } else {
+                i.to_string()
+            };
+            script.push_str(&format!("{pattern}) {a} ;;\n"));
+        }
+        script.push_str("esac");
+        Herdr::new(&script)
+    }
+
+    #[tokio::test]
+    async fn a_helper_is_ready_when_its_state_says_so_with_how_long_its_agent_took() {
+        let starting = answers::say(&answers::exec(
+            0,
+            &format!("{}\n", helper_state("starting", "")),
+        ));
+        let idle = answers::say(&answers::exec(
+            0,
+            &format!("{}\n", helper_state("idle", r#", "ready_ms": 2140"#)),
+        ));
+        let herdr = answering_in_turn(&[starting, idle]);
+        assert_eq!(
+            wait_ready(Some("vps"), "abc12345", 20).await,
+            Ok(Some(2140))
+        );
+        let look: &[&str] = &[
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            STATE_OF,
+            "sh",
+            "abc12345",
+        ];
+        assert_eq!(
+            herdr.calls(),
+            calls(&[look, look]),
+            "asked again until ready"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_doesnt_answer_once_is_asked_again() {
+        let unreachable = answers::fail(4, "machine_unknown", "unknown machine \"vps\"", "");
+        let waiting = answers::say(&answers::exec(
+            0,
+            &format!("{}\n", helper_state("waiting", "")),
+        ));
+        let herdr = answering_in_turn(&[unreachable, waiting]);
+        assert_eq!(wait_ready(Some("vps"), "abc12345", 20).await, Ok(None));
+        let look: &[&str] = &[
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            STATE_OF,
+            "sh",
+            "abc12345",
+        ];
+        assert_eq!(herdr.calls(), calls(&[look, look]));
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_stops_as_it_starts_ends_the_wait_with_why() {
+        {
+            let exited = helper_state("exited", r#", "error": "codex: no such thread""#);
+            let _herdr = Herdr::new(&answers::say(&answers::exec(0, &format!("{exited}\n"))));
+            assert_eq!(
+                wait_ready(Some("vps"), "abc12345", 20).await,
+                Err("the chat stopped as it started: codex: no such thread".to_string())
+            );
+        }
+        {
+            // STATE_OF's "gone": its process ended without saying so.
+            let gone = format!("{}\ngone\n", helper_state("starting", ""));
+            let _herdr = Herdr::new(&answers::say(&answers::exec(0, &gone)));
+            assert_eq!(
+                wait_ready(Some("vps"), "abc12345", 20).await,
+                Err("the chat's helper stopped as it started".to_string())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_helper_ends_at_its_time_and_needs_a_key() {
+        let herdr = Herdr::new("");
+        assert_eq!(
+            wait_ready(Some("vps"), "abc12345", 0).await,
+            Err("the chat didn't start in 0 s".to_string())
+        );
+        assert_eq!(
+            wait_ready(Some("vps"), "nope", 20).await,
+            Err("not a helper's key".to_string())
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new());
     }
 
     #[test]

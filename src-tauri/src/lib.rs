@@ -2132,6 +2132,66 @@ pub fn run() {
         .expect("error while running Sheepy");
 }
 
+/// herdr-core's answers, as the real one (0.1.21) gives them, for its
+/// stand-in in tests (hc::fake::Herdr) to give. Shapes are from its API
+/// schema (`hc schema`); errors and exit codes from its guide (`hc --help`
+/// in an agent: "Errors are {error: {kind, message, hint}} on stderr. Exit
+/// codes include 3 not_found, 7 needs_target, 9 blocked, 10
+/// status_mismatch, 11 finished") and from answers it gave to `hc get`,
+/// `hc exec` and `hc machine ls`.
+#[cfg(test)]
+pub(crate) mod answers {
+    use base64::Engine as _;
+    use serde_json::json;
+
+    /// `s` as one word for sh.
+    pub fn quote(s: &str) -> String {
+        format!("'{}'", s.replace('\'', "'\\''"))
+    }
+
+    /// sh that prints `text` and a newline, on stdout.
+    pub fn say(text: &str) -> String {
+        format!("printf '%s\\n' {}", quote(text))
+    }
+
+    /// sh that fails as herdr-core does: its error on stderr, its exit code.
+    pub fn fail(code: i32, kind: &str, message: &str, hint: &str) -> String {
+        let error = json!({ "error": { "hint": hint, "kind": kind, "message": message } });
+        format!(
+            "printf '%s\\n' {} >&2; exit {code}",
+            quote(&error.to_string())
+        )
+    }
+
+    /// What `exec --json` prints for a program that printed `stdout` and
+    /// exited with `code` (its ExecResult; `hc exec --json -- printf hi`
+    /// answered `{"code":0,"ms":50,"signal":null,"stderr":"","stdout":"aGk=",
+    /// "timed_out":false,"truncated":false}`).
+    pub fn exec(code: i32, stdout: &str) -> String {
+        exec_with_stderr(code, stdout, "")
+    }
+
+    pub fn exec_with_stderr(code: i32, stdout: &str, stderr: &str) -> String {
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        json!({
+            "code": code, "ms": 50, "signal": null, "stderr": b64(stderr),
+            "stdout": b64(stdout), "timed_out": false, "truncated": false
+        })
+        .to_string()
+    }
+
+    /// What the stand-in's `.calls()` lists for calls with these arguments.
+    pub fn calls(of: &[&[&str]]) -> Vec<String> {
+        of.iter()
+            .map(|args| args.join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .lines()
+            .map(String::from)
+            .collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
