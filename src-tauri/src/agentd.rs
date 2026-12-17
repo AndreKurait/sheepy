@@ -150,7 +150,7 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
 }
 
 // Every helper's state on a machine, one per line: its key, a tab, its state.
-const STATES: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; k=${f%/state}; printf '%s\t' "${k##*/}"; tr -d '\n' < "$f"; echo; done"#;
+pub(crate) const STATES: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; k=${f%/state}; printf '%s\t' "${k##*/}"; tr -d '\n' < "$f"; echo; done"#;
 
 /// The helpers' states on `machine`, each with its `key`.
 pub async fn states(machine: Option<&str>) -> Result<Vec<Value>, String> {
@@ -175,7 +175,7 @@ pub fn parse_states(text: &str) -> Vec<Value> {
 
 // The events file, made if it isn't there yet (the helper may not have
 // started): a log that isn't there can't be followed. Its path.
-const ENSURE: &str = r#"d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
+pub(crate) const ENSURE: &str = r#"d="$HOME/.sheepy/agents/$1"; mkdir -p "$d" && touch "$d/events.jsonl" && printf '%s' "$d/events.jsonl""#;
 
 /// The events file of `key` on `machine`, as a path there (followed like a log).
 pub async fn events_file(machine: Option<&str>, key: &str) -> Result<String, String> {
@@ -210,7 +210,7 @@ pub async fn stop(machine: Option<&str>, key: &str) -> Result<(), String> {
 
 // Removes the folders of helpers that ended: not among the keys still
 // running ($@), and stopped or not heard from in an hour.
-const CLEAN: &str = r#"now=$(date +%s); for d in "$HOME"/.sheepy/agents/*/; do [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}; keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue; s="$d/state"; if [ ! -f "$s" ] || grep -q '"state": "exited"' "$s" || [ $(( now - $(date -r "$s" +%s 2>/dev/null || stat -c %Y "$s" 2>/dev/null || echo $now) )) -gt 3600 ]; then rm -rf -- "$d" && echo "$k"; fi; done"#;
+pub(crate) const CLEAN: &str = r#"now=$(date +%s); for d in "$HOME"/.sheepy/agents/*/; do [ -d "$d" ] || continue; k=${d%/}; k=${k##*/}; keep=0; for a in "$@"; do [ "$a" = "$k" ] && keep=1; done; [ $keep = 1 ] && continue; s="$d/state"; if [ ! -f "$s" ] || grep -q '"state": "exited"' "$s" || [ $(( now - $(date -r "$s" +%s 2>/dev/null || stat -c %Y "$s" 2>/dev/null || echo $now) )) -gt 3600 ]; then rm -rf -- "$d" && echo "$k"; fi; done"#;
 
 /// Clears the folders of helpers that ended on `machine`, keeping those of
 /// `running` (the live terminals' keys). The keys cleared.

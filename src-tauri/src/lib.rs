@@ -547,9 +547,14 @@ fn is_git_host(name: &str, user: Option<&str>, hostname: Option<&str>) -> bool {
 /// Every `Host` name in ~/.ssh/config and the files it includes, without
 /// wildcards or negations.
 fn config_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
-        return vec![];
-    };
+    match std::env::var_os("HOME") {
+        Some(home) => config_hosts_in(std::path::Path::new(&home)),
+        None => vec![],
+    }
+}
+
+/// config_hosts, for the ssh config under `home`.
+fn config_hosts_in(home: &std::path::Path) -> Vec<String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut files = vec![home.join(".ssh/config")];
     let mut i = 0;
@@ -4499,6 +4504,144 @@ mod tests {
         ]);
         trust_folder("tj/t1".into()).await;
         assert_eq!(herdr.calls(), ["get tj/t1 --json", "read tj/t1 --lines 30"]);
+    }
+
+    #[test]
+    fn ssh_config_hosts_are_named_ones_from_it_and_what_it_includes() {
+        let home = std::env::temp_dir().join(format!(
+            "sheepy-ssh-{}-ssh_config_hosts_are_named_ones",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(".ssh/conf.d")).unwrap();
+        std::fs::create_dir_all(home.join("dots")).unwrap();
+        let absolute = home.join("dots/abs_config");
+        std::fs::write(
+            home.join(".ssh/config"),
+            format!(
+                "Host devdesk build-box\n  User me\nhost *.corp !bastion ?x\nInclude conf.d/work ~/dots/tilde {} conf.d/*\nHOST gh\n  HostName github.com\n",
+                absolute.display()
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".ssh/conf.d/work"),
+            "Host work-vm\nInclude config\n",
+        )
+        .unwrap();
+        std::fs::write(home.join("dots/tilde"), "Host tilde-box\n").unwrap();
+        std::fs::write(&absolute, "  Host   abs-box  \n").unwrap();
+        assert_eq!(
+            config_hosts_in(&home),
+            [
+                "abs-box",
+                "build-box",
+                "devdesk",
+                "gh",
+                "tilde-box",
+                "work-vm"
+            ],
+            "sorted, without wildcards or negations, each file read once"
+        );
+        assert_eq!(
+            config_hosts_in(&home.join("nobody")),
+            Vec::<String>::new(),
+            "no config"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn the_helper_commands_go_to_its_machine() {
+        let state = r#"abc12345	{"agent": "codex", "state": "idle", "pid": 4242, "version": 7}"#;
+        let herdr = core_answering(&[
+            (r#""exec -i "*"#, r#"cat > "$0.input""#.to_string()),
+            (
+                READS_STATES,
+                answers::say(&answers::exec(0, &format!("{state}\n"))),
+            ),
+            (
+                r#"*"rm -rf --"*"#,
+                answers::say(&answers::exec(0, "aaaa0001\n")),
+            ),
+            (
+                r#"*"touch "*"#,
+                answers::say(&answers::exec(
+                    0,
+                    "/home/me/.sheepy/agents/abc12345/events.jsonl",
+                )),
+            ),
+        ]);
+        let on = || Some("hm".to_string());
+        assert_eq!(
+            agent_command(
+                on(),
+                "abc12345".into(),
+                json!({ "c": "effort", "effort": "high" })
+            )
+            .await,
+            Ok(())
+        );
+        assert_eq!(
+            std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap(),
+            r#"{"c":"effort","effort":"high"}"#
+        );
+        assert_eq!(
+            agent_states(on()).await.unwrap(),
+            [
+                json!({ "agent": "codex", "state": "idle", "pid": 4242, "version": 7, "key": "abc12345" })
+            ]
+        );
+        assert_eq!(
+            agent_clean(on(), vec!["abc12345".into()]).await.unwrap(),
+            ["aaaa0001"]
+        );
+        assert_eq!(
+            agent_events(on(), "abc12345".into()).await.unwrap(),
+            "/home/me/.sheepy/agents/abc12345/events.jsonl"
+        );
+        let got = herdr.calls();
+        let name = got[0].rsplit(' ').next().unwrap();
+        let exec = |script: &str, timeout: &str, args: &[&str]| {
+            let mut a = argv(&[
+                "exec",
+                "--json",
+                "--on",
+                "hm",
+                "--timeout",
+                timeout,
+                "--",
+                "sh",
+                "-c",
+                script,
+                "sh",
+            ]);
+            a.extend(argv(args));
+            a
+        };
+        assert_eq!(
+            got,
+            calls_of(&[
+                argv(&[
+                    "exec",
+                    "-i",
+                    "--on",
+                    "hm",
+                    "--timeout",
+                    "30",
+                    "--",
+                    "sh",
+                    "-c",
+                    agentd::SEND,
+                    "sh",
+                    "abc12345",
+                    name
+                ]),
+                exec(agentd::STATES, "20", &[]),
+                exec(agentd::CLEAN, "30", &["abc12345"]),
+                exec(agentd::ENSURE, "20", &["abc12345"]),
+            ])
+        );
     }
 
     #[test]
