@@ -57,8 +57,8 @@ impl Clock {
 
 /// Logs how long `kind` took on `machine` (and its steps) and keeps it for
 /// ⌘K's "How long things take".
-pub fn timed<T>(
-    app: &AppHandle,
+pub fn timed<T, R: tauri::Runtime>(
+    app: &AppHandle<R>,
     kind: &str,
     machine: Option<&str>,
     result: &Result<T, String>,
