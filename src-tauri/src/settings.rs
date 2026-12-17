@@ -39,11 +39,13 @@ pub fn check(agent: &str, text: &str) -> Result<(), String> {
     }
 }
 
+/// Prints $1 (from home) in full, "yes" and the file, or "no" when it isn't there.
+const READ: &str = r#"f="$HOME/$1"; printf '%s\n' "$f"; if [ -f "$f" ]; then echo yes; cat "$f"; else echo no; fi"#;
+
 /// Reads the file: { path, text, exists }.
 pub async fn read(machine: Option<&str>, agent: &str) -> Result<Value, String> {
     let rel = file_of(agent)?;
-    let script = r#"f="$HOME/$1"; printf '%s\n' "$f"; if [ -f "$f" ]; then echo yes; cat "$f"; else echo no; fi"#;
-    let out = hc::sh(machine, script, &[rel], 30).await?;
+    let out = hc::sh(machine, READ, &[rel], 30).await?;
     if out.code != 0 {
         return Err(out.stderr.trim().to_string());
     }
@@ -98,6 +100,129 @@ pub async fn write(machine: Option<&str>, agent: &str, text: &str) -> Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hc::fake;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// A fresh folder for one test.
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("sheepy-settings-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn settings_on_another_machine_are_read_there() {
+        let home = folder("read");
+        let herdr = fake::Herdr::machine(&home);
+        let path = format!("{}/.claude/settings.json", home.display());
+        assert_eq!(
+            read(Some("vps"), "claude").await.unwrap(),
+            json!({ "path": path, "text": "", "exists": false })
+        );
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let text = "{\n  \"model\": \"opus\"\n}\n";
+        std::fs::write(home.join(".claude/settings.json"), text).unwrap();
+        assert_eq!(
+            read(Some("vps"), "claude").await.unwrap(),
+            json!({ "path": path, "text": text, "exists": true })
+        );
+        let call =
+            format!("exec --json --on vps --timeout 30 -- sh -c {READ} sh .claude/settings.json");
+        assert_eq!(herdr.calls(), [call.clone(), call]);
+        assert_eq!(
+            read(Some("vps"), "kiro").await.unwrap_err(),
+            "Sheepy doesn't edit kiro's settings"
+        );
+        assert_eq!(herdr.calls().len(), 2, "nothing runs for another agent");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn reading_says_why_it_couldnt() {
+        {
+            let _herdr = fake::Herdr::new(&fake::unknown_machine("vps"));
+            assert_eq!(
+                read(Some("vps"), "codex").await.unwrap_err(),
+                r#"unknown machine "vps""#
+            );
+        }
+        {
+            // The shell there failing, with its own exit code and words.
+            let _herdr = fake::Herdr::new(&fake::exec_answer(2, "", "sh: 1: cannot fork\n"));
+            assert_eq!(
+                read(Some("vps"), "codex").await.unwrap_err(),
+                "sh: 1: cannot fork"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn saving_on_another_machine_keeps_a_backup_and_the_files_mode() {
+        let home = folder("write");
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let file = home.join(".codex/config.toml");
+        std::fs::write(&file, "model = \"a\"\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let herdr = fake::Herdr::machine(&home);
+        assert_eq!(
+            write(Some("vps"), "codex", "model = \"b\"\n")
+                .await
+                .unwrap(),
+            "~/.codex/config.toml"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "model = \"b\"\n");
+        assert_eq!(
+            std::fs::read_to_string(home.join(".codex/config.toml.sheepy-backup")).unwrap(),
+            "model = \"a\"\n"
+        );
+        assert!(!home.join(".codex/config.toml.sheepy-new").exists());
+        // Not there yet: made, with its folder, and nothing to back up.
+        assert_eq!(
+            write(Some("vps"), "claude", "{}").await.unwrap(),
+            "~/.claude/settings.json"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json")).unwrap(),
+            "{}"
+        );
+        assert!(!home.join(".claude/settings.json.sheepy-backup").exists());
+        assert_eq!(
+            herdr.calls().join("\n"),
+            [
+                format!("exec -i --on vps --timeout 30 -- sh -c {WRITE} sh .codex/config.toml"),
+                format!("exec -i --on vps --timeout 30 -- sh -c {WRITE} sh .claude/settings.json"),
+            ]
+            .join("\n"),
+            "each call's arguments, its script's lines and all"
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn saving_what_fails_there_or_wouldnt_parse_says_so() {
+        // exec -i ends with the program's own exit code (herdr-core exec
+        // --help: "exactly what it wrote, and its exit code").
+        let herdr = fake::Herdr::new("cat > /dev/null; exit 1");
+        assert_eq!(
+            write(Some("vps"), "claude", "{}").await.unwrap_err(),
+            "couldn't save it on vps"
+        );
+        assert_eq!(
+            write(Some("vps"), "claude", "[1]").await.unwrap_err(),
+            "settings.json has to be a JSON object ({ … })"
+        );
+        assert_eq!(
+            write(Some("vps"), "kiro", "{}").await.unwrap_err(),
+            "Sheepy doesn't edit kiro's settings"
+        );
+        assert_eq!(
+            herdr.calls().join("\n"),
+            format!("exec -i --on vps --timeout 30 -- sh -c {WRITE} sh .claude/settings.json"),
+            "one call: only what parses is sent"
+        );
+    }
 
     #[test]
     fn settings_are_checked_before_saving() {

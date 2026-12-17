@@ -174,9 +174,55 @@ mod tests {
         assert!(!valid_session("6a6d8ac6 009a"));
     }
 
+    #[tokio::test]
+    async fn requests_are_read_from_the_sessions_machine() {
+        let h = home("read");
+        let id = "6a6d8ac6-009a-430d-bd94-aa7632dcbd1f";
+        std::fs::create_dir_all(h.join(".sheepy/asks")).unwrap();
+        std::fs::write(
+            h.join(format!(".sheepy/asks/{id}.jsonl")),
+            format!("{REQ}\nnot a request\n"),
+        )
+        .unwrap();
+        let herdr = crate::hc::fake::Herdr::machine(&h);
+        assert_eq!(
+            read(Some("vps"), id).await.unwrap(),
+            vec![json!({
+                "tool": "Bash",
+                "input": {
+                    "command": "for spec in a:1; do f=${spec%%:*}; echo \"$f\"; done",
+                    "description": "Loop"
+                }
+            })]
+        );
+        let none = "0b1c2d3e-0000-4000-8000-000000000000";
+        assert_eq!(read(Some("vps"), none).await.unwrap(), Vec::<Value>::new());
+        assert_eq!(
+            herdr.calls(),
+            [
+                format!("exec --json --on vps --timeout 15 -- sh -c {READ} sh {id}"),
+                format!("exec --json --on vps --timeout 15 -- sh -c {READ} sh {none}"),
+            ]
+        );
+        assert_eq!(
+            read(Some("vps"), "../x/y").await.unwrap_err(),
+            "not a session id: ../x/y"
+        );
+        assert_eq!(herdr.calls().len(), 2, "a bad id runs nothing");
+        let _ = std::fs::remove_dir_all(&h);
+    }
+
     #[test]
     fn parse_skips_what_isnt_a_request() {
-        let got = parse(&format!("garbage\n{REQ}\n{{\"no_tool\":1}}\n"));
-        assert_eq!(got.len(), 1);
+        let got = parse(&format!(
+            "garbage\n{REQ}\n{{\"no_tool\":1}}\n{{\"tool_name\":\"Read\"}}\n"
+        ));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["tool"], "Bash");
+        assert_eq!(
+            got[1],
+            json!({ "tool": "Read", "input": null }),
+            "no input: null"
+        );
     }
 }

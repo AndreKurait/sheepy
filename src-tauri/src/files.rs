@@ -565,6 +565,112 @@ mod tests {
     }
 
     #[test]
+    fn sizes_too_big_to_show_are_said_as_a_person_reads_them() {
+        let big = |size: u64| {
+            from_read(&format!("/srv/a.log\n{size} 1\nbig\n"), None, false).unwrap_err()
+        };
+        let limit = "too big to show here (the limit is 4 MB)";
+        assert_eq!(big(500), format!("a.log is 500 bytes: {limit}"));
+        assert_eq!(big(5_300), format!("a.log is 5.3 KB: {limit}"));
+        assert_eq!(big(52_400), format!("a.log is 52 KB: {limit}"));
+        assert_eq!(big(5_300_000), format!("a.log is 5.3 MB: {limit}"));
+        assert_eq!(
+            from_read("/srv/a.log\n7 1\nsomething else\n", Some("devdesk"), false).unwrap_err(),
+            "couldn't read /srv/a.log on devdesk: an unexpected answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_path_through_a_file_here_cant_be_read() {
+        let dir = folder("through");
+        let f = dir.join("PLAN.md");
+        std::fs::write(&f, "x").unwrap();
+        let inside = format!("{}/x.md", f.display());
+        assert_eq!(
+            read(None, &inside, None, false).await.unwrap_err(),
+            format!("Sheepy can't read {inside}: Not a directory (os error 20)")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_on_another_machine_is_read_there() {
+        let home = folder("machine");
+        std::fs::create_dir_all(home.join("shop")).unwrap();
+        std::fs::write(home.join("shop/PLAN.md"), "# Plan\n").unwrap();
+        let herdr = crate::hc::fake::Herdr::machine(&home);
+        let r = read(Some("vps"), "~/shop/PLAN.md", None, false)
+            .await
+            .unwrap();
+        let path = format!("{}/shop/PLAN.md", home.display());
+        let mtime = std::fs::metadata(&path)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            * 1000;
+        assert_eq!(
+            r,
+            FileRead {
+                path: path.clone(),
+                size: 7,
+                mtime,
+                text: Some("# Plan\n".into()),
+                data: None
+            }
+        );
+        assert_eq!(
+            read(Some("vps"), "~/shop/GONE.md", None, false)
+                .await
+                .unwrap_err(),
+            format!("There's no file at {}/shop/GONE.md on vps", home.display())
+        );
+        // Each call's arguments, its script's lines and all.
+        assert_eq!(
+            herdr.calls().join("\n"),
+            [
+                format!(
+                    "exec --json --on vps --timeout 30 -- sh -c {READ} sh ~/shop/PLAN.md  4000000"
+                ),
+                format!(
+                    "exec --json --on vps --timeout 30 -- sh -c {READ} sh ~/shop/GONE.md  4000000"
+                ),
+            ]
+            .join("\n")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cant_be_reached_or_read_is_said() {
+        {
+            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::unknown_machine("vps"));
+            assert_eq!(
+                read(Some("vps"), "/srv/PLAN.md", None, false)
+                    .await
+                    .unwrap_err(),
+                r#"Couldn't reach vps: unknown machine "vps""#
+            );
+        }
+        {
+            // The shell there failing (its own exit code and words).
+            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(
+                2,
+                "",
+                "sh: 1: cannot fork\n",
+            ));
+            assert_eq!(
+                read(Some("vps"), "/srv/PLAN.md", None, false)
+                    .await
+                    .unwrap_err(),
+                "couldn't read /srv/PLAN.md on vps: sh: 1: cannot fork"
+            );
+        }
+    }
+
+    #[test]
     fn only_a_relative_path_without_wildcards_is_looked_for() {
         assert!(written_ok("configuration/mod.rs"));
         assert!(written_ok("crates/api/src/configuration/mod.rs"));
