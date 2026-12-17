@@ -17,9 +17,13 @@ import { CommentButton, CommentList, CommentMargin, CommentToggle, MARGIN_MIN, u
  * An open file: where it is, and an anchor to go to once it's drawn.
  * `asked` counts the times it was opened; `from` is the session it was
  * last opened from (comments on it go there); `written`, a relative path as
- * the agent wrote it, read from its session's folder.
+ * the agent wrote it, read from its session's folder, and `places`, where
+ * else to look for it (the folders the agent worked in) when it isn't there.
  */
-export type ViewerTab = { key: string; machine: string | null; path: string; anchor: string | null; asked: number; from: string | null; written?: string | null };
+export type ViewerTab = {
+  key: string; machine: string | null; path: string; anchor: string | null; asked: number; from: string | null;
+  written?: string | null; places?: string[] | null;
+};
 
 // At most this many files open at once; opening one more closes the oldest.
 const MOST_TABS = 12;
@@ -34,8 +38,8 @@ export function useViewer() {
     setState(({ tabs }) => {
       const had = tabs.find((t) => t.key === key);
       const next = had
-        ? tabs.map((t) => (t.key === key ? { ...t, anchor: f.anchor ?? null, asked: t.asked + 1, from: f.from ?? t.from } : t))
-        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1, from: f.from ?? null, written: f.written ?? null }].slice(-MOST_TABS);
+        ? tabs.map((t) => (t.key === key ? { ...t, anchor: f.anchor ?? null, asked: t.asked + 1, from: f.from ?? t.from, places: f.places ?? t.places } : t))
+        : [...tabs, { key, machine: f.machine, path: f.path, anchor: f.anchor ?? null, asked: 1, from: f.from ?? null, written: f.written ?? null, places: f.places ?? null }].slice(-MOST_TABS);
       return { tabs: next, active: key };
     });
   }, []);
@@ -49,8 +53,16 @@ export function useViewer() {
   return { ...state, open, select, close, closeAll };
 }
 
-/** What's known of a file: its text once read, or why it can't be. */
-type Shown = { text: string | null; full: string | null; size: number; mtime: number; error: string | null; loading: boolean };
+/**
+ * What's known of a file: its text once read, or why it can't be. For a
+ * relative path that wasn't in the session's folder, what looking for it in
+ * the folders the agent worked in found: several files (`choices`, one to
+ * pick), or none in the `looked` folders.
+ */
+type Shown = {
+  text: string | null; full: string | null; size: number; mtime: number; error: string | null; loading: boolean;
+  choices?: string[]; looked?: number;
+};
 const NOTHING: Shown = { text: null, full: null, size: 0, mtime: 0, error: null, loading: true };
 
 /** The path and machine of a file, as its tooltip says them. */
@@ -81,6 +93,11 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
   const frame = useRef<HTMLElement>(null);
   const [resizing, setResizing] = useState(false);
 
+  // Where a relative path the agent wrote was found, when it wasn't in the
+  // session's folder (read from there from then on), and what looking for
+  // it found (looked for again only when asked to try again).
+  const foundAt = useRef(new Map<string, string>());
+  const lookedFor = useRef(new Map<string, string[]>());
   // Reads a file: all of it when `full`, else only if it changed since it was read.
   const load = useCallback(async (t: ViewerTab, full: boolean) => {
     if (busy.current.has(t.key) && !full) return;
@@ -89,11 +106,31 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
     const known = !full && had?.text != null && !had.error ? { size: had.size, mtime: had.mtime } : null;
     if (!had || full) setFiles((f) => ({ ...f, [t.key]: { ...(f[t.key] ?? NOTHING), loading: true } }));
     try {
-      const r = await core.readFile(t.machine, t.path, known);
+      let r;
+      try {
+        r = await core.readFile(t.machine, foundAt.current.get(t.key) ?? t.path, known);
+      } catch (e) {
+        const places = t.places ?? [];
+        if (foundAt.current.has(t.key) || !t.written || !places.length || !/no file at/i.test(plainError(e))) throw e;
+        let hits = lookedFor.current.get(t.key);
+        if (!hits || full) {
+          const got = await core.findWritten(t.machine, places, t.written).catch(() => null);
+          hits = Array.isArray(got) ? got : [];
+          lookedFor.current.set(t.key, hits);
+        }
+        if (hits.length !== 1) {
+          const error = plainError(e);
+          const found = hits;
+          setFiles((f) => ({ ...f, [t.key]: { ...(f[t.key] ?? NOTHING), error, choices: found.length ? found : undefined, looked: places.length, loading: false } }));
+          return;
+        }
+        foundAt.current.set(t.key, hits[0]);
+        r = await core.readFile(t.machine, hits[0], null);
+      }
       setFiles((f) => {
         const was = f[t.key] ?? NOTHING;
-        if (r.text == null && was.text != null) return { ...f, [t.key]: { ...was, error: null, loading: false } };
-        return { ...f, [t.key]: { text: r.text ?? "", full: r.path, size: r.size, mtime: r.mtime, error: null, loading: false } };
+        if (r!.text == null && was.text != null) return { ...f, [t.key]: { ...was, error: null, loading: false } };
+        return { ...f, [t.key]: { text: r!.text ?? "", full: r!.path, size: r!.size, mtime: r!.mtime, error: null, loading: false } };
       });
     } catch (e) {
       setFiles((f) => ({ ...f, [t.key]: { ...(f[t.key] ?? NOTHING), error: plainError(e), loading: false } }));
@@ -203,10 +240,21 @@ export function Viewer({ tabs, active, onSelect, onClose, onCloseAll, onOpen, wi
           <div className="viewer-error" role="alert">
             <div className="viewer-error-title">Couldn't open {name}</div>
             <div>{shown.error}</div>
-            {tab.written && /no file at/i.test(shown.error) && (
+            {tab.written && /no file at/i.test(shown.error) && (shown.choices?.length ? (
+              <div className="viewer-error-hint">
+                The agent wrote <code>{tab.written}</code>. It isn't in this session's folder, but there are {shown.choices.length} files by that name in the folders the agent worked in:
+                <ul className="viewer-choices">
+                  {shown.choices.map((p) => (
+                    <li key={p}><button className="link" title={`Open ${p}`} onClick={() => { foundAt.current.set(tab.key, p); load(tab, true); }}>{p}</button></li>
+                  ))}
+                </ul>
+              </div>
+            ) : shown.looked && shown.looked > 1 ? (
+              <div className="viewer-error-hint">The agent wrote <code>{tab.written}</code>. Sheepy looked for it in this session's folder and the {shown.looked - 1} other folder{shown.looked === 2 ? "" : "s"} the agent worked in, and didn't find it. It may be a file that isn't on {tab.machine ?? "this computer"}, such as one the agent only read in a code review.</div>
+            ) : (
               <div className="viewer-error-hint">The agent wrote <code>{tab.written}</code>, which Sheepy looked for in this session's folder. It may be a file somewhere else, such as another repository.</div>
-            )}
-            <button className="link" onClick={() => load(tab, true)}>Try again</button>
+            ))}
+            <button className="link" onClick={() => { foundAt.current.delete(tab.key); load(tab, true); }}>Try again</button>
           </div>
         ) : shown.text == null ? (
           <div className="hint center">Loading…</div>

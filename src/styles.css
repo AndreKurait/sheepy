@@ -900,6 +900,9 @@ html, body, .app { background: var(--sidebar); }
 .viewer-error-title { font-weight: 600; color: var(--blocked); }
 .viewer-error-hint { color: var(--muted); margin-top: 4px; }
 .viewer-error-hint code { font-size: 12px; }
+.viewer-choices { margin: 6px 0 0; padding-left: 18px; }
+.viewer-choices li { margin: 2px 0; }
+.viewer-error .viewer-choices .link { margin-top: 0; font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; text-align: left; word-break: break-all; }
 .viewer-error .link { margin-top: 4px; }
 
 /* A file's Markdown, as GitHub draws a README: its type scale, headings ruled

@@ -152,6 +152,66 @@ describe("the viewer", () => {
     expect(alert.textContent).toContain("The agent wrote src/ops/rolling_upgrade.py, which Sheepy looked for in this session's folder");
   });
 
+  // The agent worked in another checkout (a code review's, say) and named
+  // a file there by a path relative to it.
+  async function reviewed(text: string) {
+    render(<App />);
+    fireEvent.click(await within(document.querySelector("aside.sidebar") as HTMLElement).findByText("Fix checkout"));
+    await waitFor(() => expect(callsOf("follow").length).toBe(1));
+    const tool = (id: string, input: object) => JSON.stringify({ type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id, name: "Bash", input }] } });
+    const lines = [
+      line("user", "Review the change"),
+      tool("u1", { command: "cd /srv/review/r7/src/Shop && git log -1" }),
+      tool("u2", { command: "cd /srv/review/r8/src/Shop && sed -n 60,175p crates/api/src/configuration/mod.rs" }),
+      line("assistant", text),
+    ];
+    emit("log", { id: "session:t1", first: true, from: 0, to: 100 * lines.length, lines: lines.map((l, i) => ({ at: i * 100, line: l })) });
+    await waitFor(() => expect(document.querySelectorAll(".conversation .msg-row").length).toBe(2));
+  }
+
+  it("a relative path not in the session's folder is looked for where the agent worked", async () => {
+    const real = "/srv/review/r8/src/Shop/crates/api/src/configuration/mod.rs";
+    serve("t1", { [real]: "pub fn resolve() {}" });
+    handlers.find_written = ({ places, written }: any) => (written === "configuration/mod.rs" && places[0] === "/srv/review/r8/src/Shop" ? [real] : []);
+    await reviewed("Admission pins it (`configuration/mod.rs:113-120`).");
+    fireEvent.click(screen.getByText("configuration/mod.rs:113-120"));
+    await waitFor(() => expect(document.querySelector("aside.viewer .doc")?.textContent).toContain("pub fn resolve() {}"));
+    expect(viewer().queryByRole("alert")).toBeNull();
+    // The latest folders first, the session's own last.
+    expect(callsOf("find_written")[0]).toEqual({ machine: null, places: ["/srv/review/r8/src/Shop", "/srv/review/r7/src/Shop", "/srv/shop"], written: "configuration/mod.rs" });
+    expect(document.querySelector(".viewer-title")!.getAttribute("title")).toBe(`${real} on this computer`);
+    // Looked at for changes from where it was found, not looked for again.
+    await waitFor(() => expect(reads().filter((r: any) => r.path === real).length).toBeGreaterThan(1), { timeout: 4000 });
+    expect(callsOf("find_written").length).toBe(1);
+  });
+
+  it("several files by that name are offered to pick from", async () => {
+    const a = "/srv/review/r8/src/Shop/crates/api/src/configuration/mod.rs";
+    const b = "/srv/review/r8/src/Shop/crates/cell/src/configuration/mod.rs";
+    serve("t1", { [a]: "// api", [b]: "// cell" });
+    handlers.find_written = () => [a, b];
+    await reviewed("See `configuration/mod.rs`.");
+    fireEvent.click(screen.getByText("configuration/mod.rs"));
+    const alert = await viewer().findByRole("alert");
+    expect(alert.textContent).toContain("there are 2 files by that name in the folders the agent worked in");
+    fireEvent.click(within(alert).getByText(b));
+    expect(await viewer().findByText("// cell")).toBeTruthy();
+    expect(viewer().queryByRole("alert")).toBeNull();
+  });
+
+  it("says where it looked when the file isn't on the machine at all", async () => {
+    serve();
+    handlers.find_written = () => [];
+    await reviewed("See `configuration/mod.rs`.");
+    fireEvent.click(screen.getByText("configuration/mod.rs"));
+    const alert = await viewer().findByRole("alert");
+    await waitFor(() => expect(alert.textContent).toContain("Sheepy looked for it in this session's folder and the 2 other folders the agent worked in, and didn't find it"));
+    expect(alert.textContent).toContain("There's no file at /srv/shop/configuration/mod.rs");
+    // Trying again looks again.
+    fireEvent.click(viewer().getByText("Try again"));
+    await waitFor(() => expect(callsOf("find_written").length).toBe(2));
+  });
+
   it("doesn't say so for a full path", async () => {
     serve();
     await conversation([["assistant", "Wrote /srv/shop/GONE.md for you."]]);
