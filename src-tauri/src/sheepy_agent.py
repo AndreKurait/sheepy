@@ -28,7 +28,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, os, subprocess, sys, threading, time
+import glob, json, os, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -931,44 +931,215 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
 # What a shell's environment has that the agent shouldn't take: its own state.
 SHELL_ONLY = {"PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "TERM", "COLUMNS", "LINES"}
+# Not taken from the shell, as before Sheepy read it. In chat mode (-p)
+# Claude Code always uses an ANTHROPIC_API_KEY, where a terminal asks first,
+# so one exported in ~/.zshrc would quietly move a subscription to API
+# billing. And with CLAUDE_CONFIG_DIR its logs go where Sheepy doesn't look.
+NOT_FROM_SHELL = {"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}
+# What the person's shell sets, kept a while for each folder so that a chat
+# start doesn't run their shell every time (about a second, more with slow
+# startup files). It's read again after SHELL_ENV_MAX_AGE seconds, for another
+# $SHELL or PATH, or once a startup file changes. Kept only in a folder of the
+# person's own that the system clears (shell_env_dir), since startup files may
+# export tokens: nothing is kept where there's none.
+SHELL_ENV_NAME = "sheepy-shell-env.json"
+SHELL_ENV_MAX_AGE = 3600
+SHELL_ENV_FOLDERS = 32
+# How long a shell that printed its environment gets to exit before it's killed.
+SHELL_EXIT_SECONDS = 2
+# What a login shell reads: in the home folder (and zsh's in $ZDOTDIR), fish's
+# under ~/.config/fish, and the system's (macOS's path_helper reads /etc/paths
+# and /etc/paths.d, where installers add to PATH). A folder counts as changed
+# when files are added to it or removed.
+STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".profile", ".bash_profile", ".bash_login", ".bashrc",
+                 ".config/fish/config.fish", ".config/fish/conf.d", ".config/fish/fish_variables")
+ZSH_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin")
+SYSTEM_STARTUP_FILES = ("/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin", "/etc/profile", "/etc/profile.d",
+                        "/etc/bashrc", "/etc/bash.bashrc", "/etc/paths", "/etc/paths.d")
 
 
-def shell_env(timeout=10):
-    """The person's environment as their own shell makes it (an interactive
-    login shell: ~/.zshrc, ~/.bashrc and the like, where version managers put
-    node, python and the rest on PATH). Sheepy starts this helper without one,
-    so the agent, and the MCP servers it starts, would miss them. None when it
-    can't be had (no shell, or one that took too long)."""
+def shell_env(cwd, timeout=10):
+    """What the person's own shell sets in the environment (an interactive
+    login shell, in `cwd`: ~/.zshrc, ~/.bashrc and the like, where version
+    managers put node, python and the rest on PATH). Sheepy starts this helper
+    without one, so the agent, and the MCP servers it starts, would miss them.
+    Only what the shell changes, so that a later start keeps its own
+    terminal's variables (SSH_AUTH_SOCK, say), and kept a while for the
+    folder: a version manager may set another PATH in each. None when it
+    can't be had (no shell, or one that failed or took too long)."""
     if os.environ.get("SHEEPY_SHELL_ENV") == "0":
         return None
     shell = os.environ.get("SHELL") or ""
     if not shell or not os.path.exists(shell):
         return None
-    mark = "__sheepy_env_%d__" % os.getpid()
-    dump = "%s -c %s" % (sh_quote(sys.executable), sh_quote(
-        "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark, mark)))
+    # Sheepy passes "." and starts the helper in the folder: key by where that is.
+    folder = os.path.abspath(cwd) if os.path.isdir(cwd) else os.path.expanduser("~")
+    env = kept_shell_env(shell, folder)
+    if env is None:
+        # Before the shell runs, so a file saved while it runs counts as changed.
+        stamp = startup_stamp(startup_paths())
+        made = read_shell_env(shell, folder, timeout)
+        if made is None:  # not kept: the next start tries again
+            return None
+        env = {k: v for k, v in made.items() if os.environ.get(k) != v}
+        stamp.update(startup_stamp(zsh_files(env.get("ZDOTDIR"))))  # as ~/.zshenv set it
+        keep_shell_env(shell, folder, stamp, env)
+    return env or None
+
+
+def startup_paths():
+    """The startup files a login shell may read: STARTUP_FILES in the home
+    folder, the system's, and zsh's in $ZDOTDIR."""
+    home = os.path.expanduser("~")
+    return [os.path.join(home, name) for name in STARTUP_FILES] + list(SYSTEM_STARTUP_FILES) + zsh_files(os.environ.get("ZDOTDIR"))
+
+
+def zsh_files(zdotdir):
+    """zsh's startup files in `zdotdir` (none without one)."""
+    return [os.path.join(zdotdir, name) for name in ZSH_FILES] if zdotdir else []
+
+
+def startup_stamp(paths):
+    """What each of `paths` is now: when it last changed, its inode and size
+    (None: it isn't there). Saving it, replacing it, pointing its link
+    elsewhere, or touching it back to an old time changes one of them."""
+    stamp = {}
+    for path in paths:
+        try:
+            st = os.stat(path)
+            stamp[path] = [st.st_mtime_ns, st.st_ctime_ns, st.st_ino, st.st_size]
+        except OSError:
+            stamp[path] = None
+    return stamp
+
+
+def shell_env_dir():
+    """Where what the shell set is kept: a folder on this machine that only
+    the person can use and that the system clears ($XDG_RUNTIME_DIR on Linux,
+    $TMPDIR on macOS). None when there's none such."""
+    for name in ("XDG_RUNTIME_DIR", "TMPDIR"):
+        folder = (os.environ.get(name) or "").rstrip("/")
+        try:
+            st = os.lstat(folder)
+        except OSError:
+            continue
+        if stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077:
+            return folder
+    return None
+
+
+def env_entries(env):
+    """The entries of `env` that can be a process's environment."""
+    return {k: v for k, v in env.items()
+            if isinstance(k, str) and isinstance(v, str) and k and "=" not in k and "\0" not in k + v}
+
+
+def kept_folders(path):
+    """The folders kept at `path` that are under SHELL_ENV_MAX_AGE old, or
+    none when it can't be read: an unreadable file is as good as none."""
     try:
-        p = subprocess.Popen([shell, "-i", "-l", "-c", dump], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, start_new_session=True)
+        with open(path) as f:
+            kept = json.load(f)
+        if kept.get("version") != 1:
+            return {}
+        now = time.time()
+        return {folder: entry for folder, entry in kept["folders"].items() if 0 <= now - entry["at"] < SHELL_ENV_MAX_AGE}
+    except Exception:  # missing, half written, or not this helper's
+        return {}
+
+
+def kept_shell_env(shell, folder):
+    """What an earlier start in `folder` kept (keep_shell_env), or None when
+    there's none or it's stale: over SHELL_ENV_MAX_AGE old, from another shell
+    or PATH, or kept before a startup file changed."""
+    where = shell_env_dir()
+    if not where:
+        return None
+    entry = kept_folders(os.path.join(where, SHELL_ENV_NAME)).get(folder)
+    try:
+        fresh = (entry["shell"] == shell and entry["path"] == os.environ.get("PATH")
+                 and entry["stamp"] == startup_stamp(entry["stamp"]))
+        return env_entries(entry["env"]) if fresh else None
+    except Exception:  # none kept, or not this helper's shape
+        return None
+
+
+def keep_shell_env(shell, folder, stamp, env):
+    """Keeps `env` for the next starts in `folder` (kept_shell_env), with the
+    other folders still fresh, the newest SHELL_ENV_FOLDERS."""
+    where = shell_env_dir()
+    if not where:
+        return
+    path = os.path.join(where, SHELL_ENV_NAME)
+    folders = kept_folders(path)
+    folders[folder] = {"shell": shell, "path": os.environ.get("PATH"), "at": time.time(), "stamp": stamp, "env": env}
+    newest = dict(sorted(folders.items(), key=lambda kept: kept[1]["at"])[-SHELL_ENV_FOLDERS:])
+    tmp = None
+    try:
+        fd, tmp = tempfile.mkstemp(dir=where, prefix="." + SHELL_ENV_NAME)  # only the person can read it
+        with os.fdopen(fd, "w") as f:
+            json.dump({"version": 1, "folders": newest}, f)
+        os.replace(tmp, path)
+    except OSError:  # not kept: the next start reads the shell again
+        if tmp:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def read_shell_env(shell, cwd, timeout):
+    """The environment `shell` makes as an interactive login shell in `cwd`, without
+    its own state (SHELL_ONLY) or NOT_FROM_SHELL, or None when it fails or
+    takes over `timeout` seconds. Read up to the end of the dump rather than
+    of the output, which a job a startup file leaves running keeps open; what
+    the startup files print around it may be in any encoding."""
+    mark = ("__sheepy_env_%d__" % os.getpid()).encode()
+    dump = "%s -I -c %s" % (sh_quote(sys.executable), sh_quote(
+        "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark.decode(), mark.decode())))
+    try:
+        p = subprocess.Popen([shell, "-i", "-l", "-c", dump], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return None
+    out = b""
+    until = time.monotonic() + timeout
+    read = False
     try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(p.pid, 9)
-        except OSError:
-            pass
-        p.wait()
-        return None
-    parts = out.split(mark)
-    if len(parts) < 3:
-        return None
+        while out.count(mark) < 2:
+            left = until - time.monotonic()
+            if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                return None
+            more = os.read(p.stdout.fileno(), 65536)
+            if not more:
+                return None
+            out += more
+        read = True
+    finally:
+        p.stdout.close()
+        end_shell(p, read)
     try:
-        env = json.loads(parts[1])
+        env = json.loads(out.split(mark)[1].decode("utf-8"))
     except ValueError:
         return None
-    return {k: v for k, v in env.items() if k not in SHELL_ONLY and isinstance(v, str)}
+    return {k: v for k, v in env_entries(env).items() if k not in SHELL_ONLY and k not in NOT_FROM_SHELL}
+
+
+def end_shell(p, read):
+    """A shell that gave its environment ends by itself: wait for it, and leave
+    the jobs its startup files started running, as a terminal does. One that
+    failed or hung is killed with everything it started."""
+    if read:
+        try:
+            p.wait(SHELL_EXIT_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(p.pid, 9)
+    except OSError:
+        pass
+    p.wait()
 
 
 def sh_quote(s):
@@ -986,7 +1157,7 @@ def main(argv):
         if rest[i] in opts:
             opts[rest[i]] = rest[i + 1] or None
     h = Helper(os.path.expanduser(folder), agent)
-    env = shell_env()
+    env = shell_env(os.path.expanduser(cwd))
     if env:
         os.environ.update(env)
     fork = bool(opts["--resume"] and opts["--fork"] == "1")
