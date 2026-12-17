@@ -155,6 +155,18 @@ fn core_error(out: &hc::Out) -> String {
         .to_string()
 }
 
+/// The kind of herdr-core's error (`{"error": {"kind"}}`, on stderr, where
+/// herdr-core prints its errors, or on stdout).
+fn core_error_kind(out: &hc::Out) -> Option<String> {
+    [&out.stderr, &out.stdout].into_iter().find_map(|text| {
+        serde_json::from_str::<Value>(text.trim())
+            .ok()?
+            .pointer("/error/kind")?
+            .as_str()
+            .map(String::from)
+    })
+}
+
 /// Types `text` into the agent's terminal and presses Enter. herdr-core
 /// refuses while the agent shows a question (typing would answer it);
 /// `force`: the window chose the answer to type into on purpose. A refusal
@@ -169,14 +181,7 @@ async fn send(address: String, text: String, force: Option<bool>) -> Result<(), 
     if out.ok() {
         return Ok(());
     }
-    let blocked = serde_json::from_str::<Value>(out.stdout.trim())
-        .ok()
-        .and_then(|v| {
-            v.pointer("/error/kind")
-                .and_then(Value::as_str)
-                .map(|k| k == "blocked")
-        })
-        .unwrap_or(false);
+    let blocked = core_error_kind(&out).as_deref() == Some("blocked");
     let e = core_error(&out);
     log::warn!("sending to {address} failed: {e}");
     Err(if blocked { format!("blocked: {e}") } else { e })
@@ -2163,6 +2168,16 @@ pub(crate) mod answers {
         )
     }
 
+    /// "no terminal" (`hc get zz9q` answered this, exit 3).
+    pub fn not_found(address: &str) -> String {
+        fail(
+            3,
+            "not_found",
+            &format!("no terminal \"{address}\""),
+            "see `hc ls --all`",
+        )
+    }
+
     /// What `exec --json` prints for a program that printed `stdout` and
     /// exited with `code` (its ExecResult; `hc exec --json -- printf hi`
     /// answered `{"code":0,"ms":50,"signal":null,"stderr":"","stdout":"aGk=",
@@ -2194,6 +2209,51 @@ pub(crate) mod answers {
 
 #[cfg(test)]
 mod tests {
+    use crate::answers;
+    use crate::hc::fake::Herdr;
+
+    #[tokio::test]
+    async fn a_send_refused_while_the_agent_asks_comes_back_as_blocked() {
+        // herdr-core refuses on stderr, exit 9 (its guide); the words are
+        // its own ("is blocked (", "typing would answer its dialog; read its
+        // screen first (hc read ", "), or --force").
+        let herdr = Herdr::new(&answers::fail(
+            9,
+            "blocked",
+            "t14 is blocked (question)",
+            "typing would answer its dialog; read its screen first (hc read t14), or --force",
+        ));
+        assert_eq!(
+            send("t14".into(), "yes please".into(), None).await,
+            Err("blocked: t14 is blocked (question)".to_string())
+        );
+        assert_eq!(herdr.calls(), ["send t14 yes please"]);
+    }
+
+    #[tokio::test]
+    async fn a_send_is_typed_into_the_terminal_and_forced_only_when_asked() {
+        // A send's answer (its SendResult): the turn it started.
+        let herdr = Herdr::new(&answers::say(
+            r#"{"started":true,"status":"working","turn":3}"#,
+        ));
+        assert_eq!(send("vps/t2".into(), "hi".into(), None).await, Ok(()));
+        assert_eq!(send("vps/t2".into(), "2".into(), Some(true)).await, Ok(()));
+        assert_eq!(send("vps/t2".into(), "3".into(), Some(false)).await, Ok(()));
+        assert_eq!(
+            herdr.calls(),
+            ["send vps/t2 hi", "send vps/t2 2 --force", "send vps/t2 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_send_that_fails_otherwise_says_why_in_herdr_cores_words() {
+        let _herdr = Herdr::new(&answers::not_found("t9"));
+        assert_eq!(
+            send("t9".into(), "hi".into(), None).await,
+            Err("no terminal \"t9\"".to_string())
+        );
+    }
+
     #[test]
     fn a_fork_point_is_an_id() {
         assert!(valid_point("ce8d6c6f-2c24-47b2-81a4-87101703756b"));
