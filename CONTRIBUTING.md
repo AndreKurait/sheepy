@@ -101,9 +101,15 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   your own shell sets (`$SHELL -i -l`), so what `~/.zshrc` or `~/.bashrc`
   puts on PATH (node from a version manager, say) is there for it and for
   the MCP servers it starts, as in a terminal. What the shell changed is
-  kept on each machine in `~/.sheepy/shell-env.json` (readable by you
-  only), so the shell runs once an hour there, or again as soon as a
-  startup file changes, rather than at every start. Two variables aren't
+  kept for each folder for an hour, so the shell doesn't run at every
+  start. It's kept in a temporary folder of yours that the system clears
+  (`$TMPDIR/sheepy-shell-env.json` on a Mac, `$XDG_RUNTIME_DIR` on
+  Linux), readable by you only, since startup files may export tokens;
+  where there's no such folder, nothing is kept. The shell runs again
+  for another `$SHELL` or PATH, or as soon as a startup file changes
+  (`~/.zshrc` and the like, `/etc/paths.d`); a change in a file those
+  read shows within the hour, or at once if you delete the kept file. A
+  shell that fails isn't kept. Two variables aren't
   taken from it: `ANTHROPIC_API_KEY`, which chat mode (`claude -p`) would
   always bill where a terminal asks first, and `CLAUDE_CONFIG_DIR`, which
   would put the chat's log where Sheepy doesn't look.
