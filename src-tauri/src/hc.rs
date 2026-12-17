@@ -176,7 +176,9 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
 }
 
 /// Runs `argv` on `machine` with `input` fed to its stdin (herdr-core
-/// exec -i), at most `timeout` seconds; its exit code.
+/// exec -i), at most `timeout` seconds; its exit code. herdr-core's own
+/// failures (the machine unreachable, too much input, the time up) are
+/// errors, not exit codes.
 pub async fn exec_with_input(
     machine: &str,
     argv: &[&str],
@@ -195,7 +197,12 @@ pub async fn exec_with_input(
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    stdin.write_all(input).await.map_err(|e| e.to_string())?;
+    // herdr-core stops reading when it has had enough (or ends early): what
+    // it says then is the answer, not the broken pipe.
+    match stdin.write_all(input).await {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.to_string()),
+        _ => {}
+    }
     drop(stdin);
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(timeout + 10),
@@ -204,7 +211,22 @@ pub async fn exec_with_input(
     .await
     .map_err(|_| format!("took longer than {timeout}s on {machine}"))?
     .map_err(|e| e.to_string())?;
-    Ok(out.status.code().unwrap_or(-1))
+    let code = out.status.code().unwrap_or(-1);
+    if code != 0 {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if let Some(e) = CoreError::parse(&stderr) {
+            return Err(e.words());
+        }
+        // herdr-core's note when it ended the program (its cli/output.rs).
+        let timed_out = stderr
+            .lines()
+            .last()
+            .is_some_and(|l| l.starts_with("[hc] timed out after "));
+        if code == 124 && timed_out {
+            return Err(format!("took longer than {timeout}s on {machine}"));
+        }
+    }
+    Ok(code)
 }
 
 /// `sh -c script` with `args` as $1.., on `on`.
@@ -359,6 +381,50 @@ mod tests {
             ]]
         );
         assert_eq!(herdr.stdin(0).as_deref(), Some(&b"some input"[..]));
+    }
+
+    /// herdr-core's own failures are errors; the program's exit code,
+    /// whatever it is, is the answer.
+    #[tokio::test]
+    async fn exec_with_input_tells_herdr_cores_errors_from_the_programs() {
+        {
+            let _herdr = fake::Herdr::answering(&Answer::error(
+                Kind::Unreachable,
+                "cannot reach vps: Connection refused",
+                "check that `ssh vps` logs in without a password prompt (keys or an agent)",
+            ));
+            assert_eq!(
+                exec_with_input("vps", &["true"], b"x", 3).await,
+                Err("cannot reach vps: Connection refused; \
+                     check that `ssh vps` logs in without a password prompt (keys or an agent)"
+                    .into())
+            );
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Exec::timed_out(3000).raw());
+            assert_eq!(
+                exec_with_input("vps", &["sleep", "9"], b"x", 3).await,
+                Err("took longer than 3s on vps".into())
+            );
+        }
+        {
+            // More than herdr-core takes: it stops reading and says so.
+            let herdr = fake::Herdr::new("true");
+            let big = vec![b'x'; fake::MAX_STDIN + (1 << 20)];
+            assert_eq!(
+                exec_with_input("vps", &["true"], &big, 3).await,
+                Err("at most 8 MB piped in".into())
+            );
+            assert_eq!(herdr.calls().len(), 1);
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Exec::exited(124, "", "its own words\n").raw());
+            assert_eq!(
+                exec_with_input("vps", &["timeout", "1", "x"], b"x", 3).await,
+                Ok(124),
+                "the program's own 124"
+            );
+        }
     }
 
     #[test]
