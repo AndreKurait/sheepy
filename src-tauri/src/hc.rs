@@ -110,6 +110,7 @@ pub async fn run(args: &[&str]) -> Result<Out, String> {
     let out = Command::new(bin())
         .args(args)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
@@ -125,7 +126,11 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = local_command(prog).args(rest).stdin(Stdio::null()).output();
+            let child = local_command(prog)
+                .args(rest)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output();
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -194,6 +199,7 @@ pub async fn exec_with_input(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| format!("can't run herdr-core: {e}"))?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
@@ -449,6 +455,63 @@ mod tests {
         let _home = fake::Home::new();
         let err = sh(None, "sleep 3", &[], 1).await.unwrap_err();
         assert_eq!(err, "sh took longer than 1s");
+    }
+
+    /// Whether process `pid` (one this test started) has ended: gone, or
+    /// only waiting to be reaped, within 5 s.
+    async fn ends(pid: &str) -> bool {
+        for _ in 0..50 {
+            let ps = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            if stat.is_empty() || stat.starts_with('Z') {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// Reads the pid a script left in `file`, once it's there.
+    async fn pid_in(file: &std::path::Path) -> String {
+        loop {
+            if let Ok(pid) = std::fs::read_to_string(file) {
+                return pid.trim().to_string();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A call Sheepy stops waiting for ends its process, here or through
+    /// herdr-core, rather than leaving it running.
+    #[tokio::test]
+    async fn a_call_given_up_on_ends_its_process() {
+        let home = fake::Home::new();
+        let err = sh(
+            None,
+            r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
+            &[],
+            1,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "sh took longer than 1s");
+        assert!(
+            ends(&pid_in(&home.join("pid")).await).await,
+            "the local one"
+        );
+
+        let herdr = fake::Herdr::new(
+            r#"echo $$ > "$HERDR_STAND_IN/pid.part"; mv "$HERDR_STAND_IN/pid.part" "$HERDR_STAND_IN/pid"; exec sleep 30"#,
+        );
+        let file = herdr.dir().join("pid");
+        let pid = tokio::select! {
+            _ = run(&["events", "--json"]) => panic!("it ended by itself"),
+            pid = pid_in(&file) => pid,
+        };
+        assert!(ends(&pid).await, "herdr-core's");
     }
 
     #[test]
