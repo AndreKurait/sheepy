@@ -30,7 +30,7 @@ pub fn bin() -> PathBuf {
 #[cfg(test)]
 pub mod fake {
     use std::cell::RefCell;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     thread_local! {
@@ -61,29 +61,31 @@ pub mod fake {
             let n = MADE.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir().join(format!("sheepy-herdr-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
-            let text = dir.join("herdr-core.sh");
-            std::fs::write(
-                &text,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\n{script}\n"),
-            )
-            .unwrap();
-            // Copied by another process, so this one never has the program
-            // open for writing: a child another test forked meanwhile would
-            // keep it open, and running it would fail ("Text file busy").
             let path = dir.join("herdr-core");
-            let copied = std::process::Command::new("cp")
-                .arg(&text)
-                .arg(&path)
-                .status();
-            assert!(
-                copied.unwrap().success(),
-                "couldn't make {}",
-                path.display()
+            program(
+                &path,
+                &format!("printf '%s\\n' \"$*\" >> \"$0.calls\"\n{script}"),
             );
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
             HERDR.with(|h| *h.borrow_mut() = Some(path));
             Herdr { dir }
+        }
+
+        /// herdr-core whose other machines are all this computer, each with
+        /// `home` as its home folder and only the system's programs on its
+        /// PATH: what `exec` (`--json` or `-i`) is to run there runs here,
+        /// answered as herdr-core answers (see `exec_answer`).
+        pub fn machine(home: &Path) -> Herdr {
+            Herdr::new(&format!(
+                r#"[ "$1" = exec ] || exit 2
+mode=$2; shift 6; [ "$1" = -- ] && shift
+HOME='{home}'; PATH=/usr/bin:/bin; export HOME PATH
+cd "$HOME" || exit 1
+[ "$mode" = -i ] && exec "$@"
+"$@" > "$0.out.$$" 2> "$0.err.$$"; code=$?
+printf '{{"code":%d,"ms":1,"signal":null,"stderr":"%s","stdout":"%s","timed_out":false,"truncated":false}}\n' "$code" "$(base64 < "$0.err.$$" | tr -d '\n')" "$(base64 < "$0.out.$$" | tr -d '\n')"
+rm -f "$0.out.$$" "$0.err.$$""#,
+                home = home.display()
+            ))
         }
 
         /// Its folder, where a script can leave files (`"$0.<name>"`).
@@ -99,6 +101,49 @@ pub mod fake {
                 .map(str::to_string)
                 .collect()
         }
+    }
+
+    /// What herdr-core prints for an `exec --json` that ran (and exits 0),
+    /// as a line for a stand-in's script. Its real answer, for
+    /// `exec --json -- sh -c 'echo hi; echo e >&2; exit 3'`:
+    /// {"code":3,"ms":49,"signal":null,"stderr":"ZQo=","stdout":"aGkK","timed_out":false,"truncated":false}
+    pub fn exec_answer(code: i32, stdout: &str, stderr: &str) -> String {
+        use base64::Engine as _;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        format!(
+            r#"echo '{{"code":{code},"ms":1,"signal":null,"stderr":"{}","stdout":"{}","timed_out":false,"truncated":false}}'"#,
+            b64(stderr),
+            b64(stdout)
+        )
+    }
+
+    /// What herdr-core prints for an `exec --on` a machine it doesn't
+    /// know, as a line for a stand-in's script: its real answer (on stdout,
+    /// exit code 4) for `exec --json --on <machine> -- true`.
+    pub fn unknown_machine(machine: &str) -> String {
+        format!(
+            r#"echo '{{"error":{{"hint":"no machines yet: hc machine add <ssh-target>","kind":"machine_unknown","message":"unknown machine \"{machine}\""}}}}'; exit 4"#
+        )
+    }
+
+    /// An sh script at `path`, ready to run. Copied into place by another
+    /// process, so this one never has the program open for writing: a
+    /// child another test forked meanwhile would keep it open, and running
+    /// it would fail ("Text file busy").
+    pub fn program(path: &Path, script: &str) {
+        let text = path.with_extension("text");
+        std::fs::write(&text, format!("#!/bin/sh\n{script}\n")).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&text)
+            .arg(path)
+            .status();
+        assert!(
+            copied.unwrap().success(),
+            "couldn't make {}",
+            path.display()
+        );
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     impl Drop for Herdr {
@@ -328,6 +373,71 @@ mod tests {
         assert_eq!(out.code, 4);
         assert_eq!(out.stdout, "hi there\n");
         assert_eq!(out.stderr, "e\n");
+    }
+
+    /// A fresh folder for one test.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sheepy-hc-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_machine_stand_in_runs_what_its_given_in_its_own_home() {
+        let home = folder("machine");
+        std::fs::write(home.join("notes.txt"), "kept\n").unwrap();
+        let herdr = fake::Herdr::machine(&home);
+        let out = sh(
+            Some("vps"),
+            r#"printf '%s|%s|' "$HOME" "$1"; cat notes.txt; echo oops >&2; exit 3"#,
+            &["it's $(x)"],
+            9,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.code, 3);
+        assert_eq!(out.stdout, format!("{}|it's $(x)|kept\n", home.display()));
+        assert_eq!(out.stderr, "oops\n");
+        let code = exec_with_input("vps", &["sh", "-c", "cat > fed.txt"], b"in", 9)
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(std::fs::read_to_string(home.join("fed.txt")).unwrap(), "in");
+        let script = r#"printf '%s|%s|' "$HOME" "$1"; cat notes.txt; echo oops >&2; exit 3"#;
+        assert_eq!(
+            herdr.calls(),
+            [
+                format!("exec --json --on vps --timeout 9 -- sh -c {script} sh it's $(x)"),
+                "exec -i --on vps --timeout 9 -- sh -c cat > fed.txt".to_string(),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn a_scripted_answer_reads_as_herdr_cores_own() {
+        let _herdr = fake::Herdr::new(&fake::exec_answer(2, "out\n", "err\n"));
+        let out = exec(Some("vps"), &["true".into()], 5).await.unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (2, "out\n", "err\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_program_that_isnt_there_says_so() {
+        let err = exec(None, &["/nonexistent/sheepy-program".into()], 5)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("can't run /nonexistent/sheepy-program: "),
+            "{err}"
+        );
+        assert_eq!(exec(None, &[], 5).await.unwrap_err(), "nothing to run");
+        // No stand-in: no herdr-core to feed.
+        let err = exec_with_input("vps", &["true"], b"", 5).await.unwrap_err();
+        assert!(err.starts_with("can't run herdr-core: "), "{err}");
     }
 
     #[tokio::test]
