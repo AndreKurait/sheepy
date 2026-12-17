@@ -221,6 +221,15 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
             }
             let v: serde_json::Value = serde_json::from_str(out.stdout.trim())
                 .map_err(|e| format!("herdr-core exec answered something unexpected: {e}"))?;
+            // herdr-core couldn't run it there (an unknown machine, say):
+            // { "error": { "kind", "message", "hint" } }.
+            if let Some(e) = v.get("error") {
+                return Err(e
+                    .get("message")
+                    .and_then(|m| m.as_str())
+                    .map(String::from)
+                    .unwrap_or_else(|| e.to_string()));
+            }
             let b64 = |k: &str| {
                 let s = v.get(k).and_then(|x| x.as_str()).unwrap_or("");
                 base64::engine::general_purpose::STANDARD
@@ -438,6 +447,15 @@ mod tests {
         // No stand-in: no herdr-core to feed.
         let err = exec_with_input("vps", &["true"], b"", 5).await.unwrap_err();
         assert!(err.starts_with("can't run herdr-core: "), "{err}");
+    }
+
+    #[tokio::test]
+    async fn exec_on_a_machine_herdr_core_doesnt_know_says_so() {
+        let _herdr = fake::Herdr::new(&fake::unknown_machine("vps"));
+        assert_eq!(
+            exec(Some("vps"), &["true".into()], 5).await.unwrap_err(),
+            r#"unknown machine "vps""#
+        );
     }
 
     #[tokio::test]
