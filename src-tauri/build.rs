@@ -69,6 +69,7 @@ const COMMANDS: &[&str] = &[
     "agent_settings_read",
     "agent_settings_write",
     "read_file",
+    "find_written",
     "comments_append",
     "user_name",
 ];

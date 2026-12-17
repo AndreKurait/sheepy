@@ -1,0 +1,71 @@
+# Using Sheepy
+
+Everything Sheepy does, part by part. For a first look, see the [README](../README.md).
+
+- **Sidebar**: sessions by host, then group, nested under it; a fork sits
+  under the session it came from (drag a session onto a group;
+  double-click a group to rename it; drag groups to reorder). Hover a host
+  for its CPU, memory and disk. Hide the sidebar with ⌃⌘S, resize it by
+  dragging its edge.
+- **Unread**: a session whose agent replied since you last opened it is
+  bold with a blue dot until you open it; the envelope on a row marks it
+  read or unread.
+- **New session** (**+** or ⌘K): a palette. Type a folder's path and pick
+  from the folders on that host; Tab or Enter goes in, ⌥⌫ goes up, and a
+  folder that isn't there can be created. Choose the host, group, agent
+  (Claude Code or Codex), model and effort.
+- **Conversation**: send with Enter (Shift+Enter for a new line); messages
+  sent while the agent works show as queued. Answer its questions in the
+  card, or type your own answer. Stop with Esc. ⌘F finds in the
+  conversation; select text to quote it with a comment. The header shows the
+  model and effort, and for Claude Code changes them (`/model`, `/effort`).
+- **Outline**: hover the conversation, then the ticks at its right edge,
+  for a list of your prompts; the one in view is marked, and clicking one
+  goes to it.
+- **Images**: paste (⌘V) or drop a screenshot into the message box to send
+  it with the message. To an agent in a terminal, it's saved on the
+  session's machine (`~/.sheepy/images`) and its path added to the message.
+- **Files** an agent names are links: they open beside the conversation,
+  Markdown drawn as GitHub draws it, redrawn as the file changes.
+- **Comments on a file**: select text in it and *Comment*. Drafts are kept
+  until you publish them (one, or *Publish all*); the session the file was
+  opened from is told, and its agent answers in the thread. Threads sit in
+  a margin beside their text (in a list when the viewer is narrow), can be
+  resolved and reopened, and say so when their text was deleted.
+- **Fork** (the header's fork button, or ⌘K): a new session with the
+  conversation so far, in the same folder, machine and group, with a
+  random name of its own (its sidebar row says Forked and sits under its
+  parent's); the original goes on as it was (Claude Code's
+  `--fork-session`, Codex's `thread/fork`). Or from any point: **Fork** on
+  a reply (hover it) forks through that reply (Codex: through its turn);
+  on a message of yours, from before it, with the message in the fork's
+  message box to send again or change. A fork's sidebar row says
+  **Forked**, and its chat shows where it began, linking to the
+  conversation it came from (resumed if it isn't running any more).
+  Claude Code copies a compacted conversation into its fork only from the
+  last compaction; Sheepy shows the rest too, from the original's log
+  (**Load earlier messages** goes on into it), to read and copy, not to
+  fork from.
+- **Sub-agents** fold under their session to the running ones; unfold for
+  the newest, or all.
+- **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
+  terminal app, an editor, tmux) are listed under their host. Read one, or
+  *Continue in Sheepy*: it ends there and resumes here, same conversation.
+- **Search** (⌘⇧F): what was said in every session on every machine, and
+  *Archived* to resume a finished one.
+- **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the
+  conversation, or a mouse's side buttons): between the sessions and
+  sub-agents you've looked at, as in a browser.
+- **Terminal** (⌃\`, the header's terminal button, or ⌘K): a shell at the
+  bottom of the window, as in VS Code, where the open session runs: this
+  computer's in the session's folder, or ssh to its machine. For what an
+  agent can't do itself, like signing in with a password or a security
+  key. Drag its top edge to resize it; hiding it leaves the shell running
+  until Sheepy quits.
+- **⌘K**: every action and every session. *Check setup…* reopens the setup
+  screen; *Show logs* opens Sheepy's log. *How long things take…* shows,
+  for each machine over the last 30 days, how long starting, resuming,
+  forking, restarting and opening sessions took: the typical time, the
+  slow one in ten, the slowest, and each step's typical time. Each one is
+  also in the log as a `timing:` line, with its steps.
+
