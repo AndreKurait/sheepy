@@ -353,7 +353,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
-    threading.Thread(target=errors, daemon=True).start()
+    heard = threading.Thread(target=errors, daemon=True)
+    heard.start()
     say("Sheepy runs Claude Code here%s. Open it in a terminal from Sheepy to use it here." % (" (session %s)" % resume if resume else ""))
 
     # Claude Code quitting is noticed at once, not at the next message:
@@ -407,6 +408,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             h.emit("error", text="the agent stopped taking input: %s" % e)
             break
     stop(p)
+    heard.join(2)  # all it said, before saying why it ended
     h.set(state="exited", **ended(h, p, said[0]))
 
 
@@ -599,8 +601,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
-    threading.Thread(target=errors, daemon=True).start()
-    request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
+    heard = threading.Thread(target=errors, daemon=True)
+    heard.start()
+    try:
+        request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
+    except (BrokenPipeError, OSError):
+        pass  # Codex is already gone: why is in what it said (below)
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     say("Sheepy runs Codex here%s. Open it in a terminal from Sheepy to use it here." % (" (thread %s)" % resume if resume else ""))
@@ -663,6 +669,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             h.emit("error", text="Codex stopped taking input: %s" % e)
             break
     stop(p)
+    heard.join(2)  # all it said, before saying why it ended
     h.set(state="exited", **ended(h, p, refused[0] or said[0]))
 
 
