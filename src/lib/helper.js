@@ -6,7 +6,7 @@
 const KEY = "sheepy.helper";
 
 /** The helper this Sheepy comes with (sheepy_agent.py VERSION): older ones are restarted on it. */
-export const HELPER_VERSION = 4;
+export const HELPER_VERSION = 5;
 const AGENT = "sheepy.agent";
 
 /** A helper's terminal: { key, agent }, or null for any other. */
@@ -45,7 +45,13 @@ export function withHelperStates(terminals, states) {
       status: { app: h.agent, state: STATUS[s?.state] ?? "idle" },
       // `fork`: the session it was forked from; `forkAt`: where in it, when
       // from a point in the conversation.
-      helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null },
+      helper: { ...h, session: s?.session ?? null, fork: s?.fork ?? null, forkAt: s?.fork_at ?? null, log: s?.log ?? null, model: s?.model ?? null, effort: s?.effort ?? null, state: s?.state ?? null, version: s ? (s.version ?? 1) : null,
+        // For notifications (helper 5 on; older ones say none of it): when its
+        // state last changed, the questions it's waiting on, work still running,
+        // messages queued, when the person last sent or answered, and whether
+        // they stopped this work.
+        stateAt: s?.state_at ?? null, asks: Array.isArray(s?.asks) ? s.asks : [], background: Array.isArray(s?.background) ? s.background : [],
+        queued: s?.queued ?? 0, inputAt: s?.input_at ?? null, stopped: Boolean(s?.stopped) },
     };
   });
 }

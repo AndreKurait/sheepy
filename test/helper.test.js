@@ -27,7 +27,13 @@ test("a helper's state becomes its terminal's status, title and details", () => 
   assert.equal(got[0].turn, 3, "finished turns, for unread");
   assert.equal(got[0].status_ms, 99);
   assert.equal(got[0].agent, "claude");
-  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1 });
+  assert.deepEqual(got[0].helper, { key: "aaaa1111", agent: "claude", session: "s1", fork: null, forkAt: null, log: "/l/s1.jsonl", model: "opus", effort: null, state: "waiting", version: 1,
+    stateAt: null, asks: [], background: [], queued: 0, inputAt: null, stopped: false }, "an older helper says nothing for notifications");
+  const now = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", state: "waiting", version: 5, state_at: 7, asks: [{ id: "r1", text: "Tea or coffee?" }],
+    background: [{ kind: "agent", since: 5 }], queued: 2, input_at: 3, stopped: true }] })[0].helper;
+  assert.deepEqual([now.stateAt, now.asks, now.background, now.queued, now.inputAt, now.stopped], [7, [{ id: "r1", text: "Tea or coffee?" }], [{ kind: "agent", since: 5 }], 2, 3, true]);
+  const odd = withHelperStates([ts[0]], { devdesk: [{ key: "aaaa1111", asks: "x", background: {} }] })[0].helper;
+  assert.deepEqual([odd.asks, odd.background], [[], []], "anything else there is nothing");
   const fork = withHelperStates([ts[1]], { "": [{ key: "bbbb2222", fork: "p1", fork_at: "T1" }] })[0].helper;
   assert.equal(fork.fork, "p1", "a fork names the session it came from");
   assert.equal(fork.forkAt, "T1", "and where in it");
