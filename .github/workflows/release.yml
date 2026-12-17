@@ -12,7 +12,8 @@
 # Nothing is released unless the checks pass on the commit it's built from
 # (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
 # tries again when GitHub fails, so a release doesn't need running again by
-# hand for GitHub's own errors.
+# hand for GitHub's own errors, and the app is built again on another Mac
+# image when its first build doesn't succeed (app.yml).
 #
 # Its notes (scripts/release-notes.mjs): what's new, from the "Release
 # notes" section of each pull request merged since the previous release
@@ -84,48 +85,25 @@ jobs:
     needs: version
     if: needs.version.outputs.release == 'true'
     uses: ./.github/workflows/ci.yml
+  # The app, built on a Mac and published. macos-15, not macos-latest: a
+  # newer image's runners have been slow to come, or not come at all. When
+  # its build doesn't succeed (cancelled for want of a runner, or failed),
+  # it's built again on macos-14.
   app:
     needs: [version, checks]
     if: needs.version.outputs.release == 'true'
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      - run: npm ci
-      - name: Stamp the version
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          jq --arg v "$VERSION" '.version = $v' src-tauri/tauri.conf.json > t.json && mv t.json src-tauri/tauri.conf.json
-          jq --arg v "$VERSION" '.version = $v' package.json > p.json && mv p.json package.json
-      - run: npx tauri build --bundles app
-      - name: Package
-        run: |
-          cd src-tauri/target/release/bundle/macos
-          ditto -c -k --keepParent Sheepy.app "$GITHUB_WORKSPACE/Sheepy-aarch64.zip"
-          cd "$GITHUB_WORKSPACE"
-          shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
-      - name: Release notes
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          PREV: ${{ needs.version.outputs.previous }}
-          TAG: ${{ needs.version.outputs.tag }}
-          SHA: ${{ github.sha }}
-        run: node scripts/release-notes.mjs > notes.md && cat notes.md
-      # Tries again when GitHub fails (its 500s), and carries on with a
-      # release an earlier try made (scripts/publish-release.sh).
-      - name: Publish
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.version.outputs.tag }}
-          SHA: ${{ github.sha }}
-          NOTES: notes.md
-        run: sh scripts/publish-release.sh Sheepy-aarch64.zip Sheepy-aarch64.zip.sha256
+    uses: ./.github/workflows/app.yml
+    with:
+      runner: macos-15
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
+  app-again:
+    needs: [version, checks, app]
+    if: always() && needs.version.outputs.release == 'true' && needs.checks.result == 'success' && needs.app.result != 'success'
+    uses: ./.github/workflows/app.yml
+    with:
+      runner: macos-14
+      tag: ${{ needs.version.outputs.tag }}
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
