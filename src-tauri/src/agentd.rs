@@ -70,7 +70,7 @@ pub fn helper_argv(
 
 // A command into the inbox, written whole before it's named .json, so the
 // helper never reads half of one.
-const SEND: &str = r#"d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
+pub(crate) const SEND: &str = r#"d="$HOME/.sheepy/agents/$1/inbox"; mkdir -p "$d" && cat > "$d/.$2" && mv "$d/.$2" "$d/$2.json""#;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -232,7 +232,7 @@ pub async fn clean(machine: Option<&str>, running: &[String]) -> Result<Vec<Stri
 // One helper's state ($1, a key), or nothing yet.
 /// A helper's state, and "gone" on the next line when its process isn't
 /// running any more (it crashed, or was killed, before saying so).
-const STATE_OF: &str = r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
+pub(crate) const STATE_OF: &str = r#"s=$(cat "$HOME/.sheepy/agents/$1/state" 2>/dev/null) || exit 0
 printf '%s\n' "$s"
 pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
 [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && echo gone

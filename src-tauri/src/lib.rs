@@ -990,20 +990,25 @@ async fn end_outside(machine: Option<String>, pid: u64, agent: String) -> Result
     if pid < 2 {
         return Err("not a process".into());
     }
-    let out = hc::sh(
-        machine.as_deref(),
-        STOP,
-        &[&pid.to_string(), kind.program()],
-        30,
-    )
-    .await?;
+    stop_agent(machine.as_deref(), pid, kind, "quit it where it runs").await?;
+    log::info!("ended {} {pid} outside Sheepy", kind.program());
+    Ok("ended".into())
+}
+
+/// Ends process `pid` on `machine` and everything it started (STOP), if
+/// it's still `kind`'s program. `quit_it`: what the person can do when it
+/// doesn't stop.
+async fn stop_agent(
+    machine: Option<&str>,
+    pid: u64,
+    kind: Agent,
+    quit_it: &str,
+) -> Result<(), String> {
+    let out = hc::sh(machine, STOP, &[&pid.to_string(), kind.program()], 30).await?;
     match out.code {
-        0 => {
-            log::info!("ended {} {pid} outside Sheepy", kind.program());
-            Ok("ended".into())
-        }
+        0 => Ok(()),
         3 => Err(format!("process {pid} isn't {} any more", kind.program())),
-        4 => Err("it didn't stop: quit it where it runs".into()),
+        4 => Err(format!("it didn't stop: {quit_it}")),
         _ => Err(format!("couldn't stop it: {}", out.stderr.trim())),
     }
 }
@@ -1040,14 +1045,13 @@ async fn take_over(
     if pid < 2 {
         return Err("not a process".into());
     }
-    let pid_s = pid.to_string();
-    let out = hc::sh(machine.as_deref(), STOP, &[&pid_s, kind.program()], 30).await?;
-    match out.code {
-        0 => {}
-        3 => return Err(format!("process {pid} isn't {} any more", kind.program())),
-        4 => return Err("it didn't stop: quit it where it runs, then try again".into()),
-        _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
-    }
+    stop_agent(
+        machine.as_deref(),
+        pid,
+        kind,
+        "quit it where it runs, then try again",
+    )
+    .await?;
     log::info!("took over {} {pid} ({session})", kind.program());
     resume(app, machine, cwd, session, title, Some(agent)).await
 }
@@ -1703,14 +1707,13 @@ async fn agent_from_terminal(
         return Err("not a session".into());
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
-    let pid_s = pid.to_string();
-    let out = hc::sh(machine.as_deref(), STOP, &[&pid_s, kind.program()], 30).await?;
-    match out.code {
-        0 => {}
-        3 => return Err(format!("process {pid} isn't {} any more", kind.program())),
-        4 => return Err("it didn't stop: quit it in the terminal, then try again".into()),
-        _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
-    }
+    stop_agent(
+        machine.as_deref(),
+        pid,
+        kind,
+        "quit it in the terminal, then try again",
+    )
+    .await?;
     let _ = hc::run(&["rm", &address]).await;
     let (new, _) = start_helper(
         machine.as_deref(),
@@ -1796,14 +1799,17 @@ fn login_answer(text: &str, machine: &str) -> Result<String, String> {
 /// the window offers to create it.
 const MISSING_FOLDER: &str = "missing-folder:";
 
-/// A folder on `machine` ("~" and "~/…" meaning that machine's home): "dir",
-/// "file" or "missing", and its full path.
-async fn folder_state_on(machine: Option<&str>, folder: &str) -> Result<(String, String), String> {
-    let script = r#"d=$1
+/// Prints the state of folder $1 ("~" and "~/…" meaning the home folder)
+/// and its full path, tab-separated.
+const FOLDER_STATE: &str = r#"d=$1
 case "$d" in "~") d=$HOME ;; "~/"*) d="$HOME/${d#??}" ;; esac
 if [ -d "$d" ]; then s=dir; elif [ -e "$d" ]; then s=file; else s=missing; fi
 printf '%s\t%s\n' "$s" "$d""#;
-    let out = hc::sh(machine, script, &[folder], 20).await?;
+
+/// A folder on `machine` ("~" and "~/…" meaning that machine's home): "dir",
+/// "file" or "missing", and its full path.
+async fn folder_state_on(machine: Option<&str>, folder: &str) -> Result<(String, String), String> {
+    let out = hc::sh(machine, FOLDER_STATE, &[folder], 20).await?;
     parse_folder_state(&out.stdout).ok_or_else(|| {
         let e = out.stderr.trim();
         if e.is_empty() {
@@ -2632,6 +2638,1867 @@ mod tests {
             setup_install("python".into(), Some("vps".into())).await,
             Err("Sheepy doesn't install python".to_string())
         );
+    }
+
+    // ---- Sessions: started, closed, restarted, forked, resumed, moved ----
+    //
+    // Each test has a machine of its own: where an agent's program is, is
+    // looked up once per machine and kept for the process (agent_argv).
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|p| p.to_string()).collect()
+    }
+
+    fn calls_of(of: &[Vec<String>]) -> Vec<String> {
+        let refs: Vec<Vec<&str>> = of
+            .iter()
+            .map(|c| c.iter().map(String::as_str).collect())
+            .collect();
+        let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+        calls(&slices)
+    }
+
+    /// A stand-in answering `case "$*"`: each (sh pattern, sh) in turn.
+    fn core_answering(cases: &[(&str, String)]) -> Herdr {
+        let mut script = String::from("case \"$*\" in\n");
+        for (pattern, body) in cases {
+            script.push_str(&format!("{pattern}) {body} ;;\n"));
+        }
+        script.push_str("esac");
+        Herdr::new(&script)
+    }
+
+    /// Patterns for the scripts Sheepy runs with exec (each one's own words).
+    const LOOKS_FOR_PROGRAM: &str = r#"*SHEEPY-PATH*"#;
+    const READS_A_HELPERS_STATE: &str = r#"*"&& echo gone"*"#;
+    const READS_STATES: &str = r#"*"tr -d"*"#;
+    const STOPS_A_PROCESS: &str = r#"*"echo stopped"*"#;
+    const CHECKS_A_FOLDER: &str = r#"*"s=missing"*"#;
+    const MAKES_A_FOLDER: &str = r#"*"mkdir -p --"*"#;
+
+    /// PROGRAM_LOOK's answer on a machine where `program` is in ~/.local/bin.
+    fn program_found(program: &str) -> String {
+        answers::say(&answers::exec(
+            0,
+            &format!("SHEEPY-PATH:/home/me/.local/bin/{program}\n"),
+        ))
+    }
+
+    fn look_for(machine: &str, program: &str) -> Vec<String> {
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            PROGRAM_LOOK,
+            "sh",
+            program,
+        ])
+    }
+
+    fn read_state(machine: &str, key: &str) -> Vec<String> {
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "10",
+            "--",
+            "sh",
+            "-c",
+            agentd::STATE_OF,
+            "sh",
+            key,
+        ])
+    }
+
+    /// A helper's state as sheepy_agent.py writes it, read by STATE_OF.
+    fn helper_said(state: &str, more: &str) -> String {
+        answers::say(&answers::exec(
+            0,
+            &format!(
+                r#"{{"agent": "claude", "state": "{state}", "session": null, "pid": 4242, "version": 7{more}}}"#
+            ),
+        ))
+    }
+
+    /// `run --bg --json`'s answer: the new terminal (RunResult).
+    fn started_as(address: &str) -> String {
+        answers::say(&answers::terminal(
+            address,
+            "live",
+            "/srv/shop",
+            labels(&[]),
+            Value::Null,
+        ))
+    }
+
+    /// The key a helper was started with (its sheepy.helper label).
+    fn helper_key(calls: &[String]) -> String {
+        let all = calls.join("\n");
+        let at = all.find("sheepy.helper=").expect("no helper started") + "sheepy.helper=".len();
+        all[at..]
+            .chars()
+            .take_while(char::is_ascii_hexdigit)
+            .collect()
+    }
+
+    fn claude_path() -> String {
+        "/home/me/.local/bin/claude".into()
+    }
+
+    /// How Claude Code starts in a terminal: its path and the flags it always gets.
+    fn claude_in_a_terminal() -> Vec<String> {
+        vec![
+            claude_path(),
+            "--dangerously-skip-permissions".into(),
+            "--settings".into(),
+            asks::settings(),
+        ]
+    }
+
+    fn names(clock: &timing::Clock) -> Vec<&str> {
+        clock.steps().iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    /// The close of `address`: keep off, kill, its state, rm.
+    fn closing(address: &str) -> Vec<Vec<String>> {
+        vec![
+            argv(&["keep", address, "--off"]),
+            argv(&["kill", address]),
+            argv(&["get", address, "--json"]),
+            argv(&["rm", address]),
+        ]
+    }
+
+    /// keep, kill and rm as herdr-core answers them, and get: live until
+    /// it's killed, then finished.
+    fn closes(address: &str, cwd: &str, labels_: Value) -> Vec<(&'static str, String)> {
+        let live = answers::terminal(address, "live", cwd, labels_.clone(), working());
+        let finished = answers::terminal(address, "finished", cwd, labels_, Value::Null);
+        vec![
+            (r#""keep "*"#, answers::say(&live)),
+            (
+                r#""kill "*"#,
+                format!(r#"touch "$0.killed"; {}"#, answers::say(&finished)),
+            ),
+            (
+                r#""get "*"#,
+                format!(
+                    r#"if [ -e "$0.killed" ]; then {}; else {}; fi"#,
+                    answers::say(&finished),
+                    answers::say(&live)
+                ),
+            ),
+            (
+                r#""rm "*"#,
+                answers::say(&format!(r#"{{"removed":"{address}"}}"#)),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_ends_its_program_then_removes_its_terminal() {
+        let herdr = core_answering(&closes("cs/t1", "/srv/shop", labels(&[])));
+        assert_eq!(close_session("cs/t1".into()).await, Ok(()));
+        assert_eq!(herdr.calls(), calls_of(&closing("cs/t1")));
+    }
+
+    #[tokio::test]
+    async fn closing_waits_while_its_terminal_is_still_live() {
+        // Live at the first look after kill, finished at the second.
+        let live = answers::terminal("t1", "live", "/w", labels(&[]), working());
+        let finished = answers::terminal("t1", "finished", "/w", labels(&[]), Value::Null);
+        let herdr = core_answering(&[
+            (r#""keep "*"#, answers::say(&live)),
+            (r#""kill "*"#, answers::say(&live)),
+            (
+                r#""get "*"#,
+                format!(
+                    r#"if [ -e "$0.looked" ]; then {}; else touch "$0.looked"; {}; fi"#,
+                    answers::say(&finished),
+                    answers::say(&live)
+                ),
+            ),
+            (r#""rm "*"#, answers::say(r#"{"removed":"t1"}"#)),
+        ]);
+        assert_eq!(close_session("t1".into()).await, Ok(()));
+        assert_eq!(
+            herdr.calls(),
+            [
+                "keep t1 --off",
+                "kill t1",
+                "get t1 --json",
+                "get t1 --json",
+                "rm t1"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_a_session_thats_gone_already_is_done() {
+        let herdr = Herdr::new(&answers::not_found("t1"));
+        assert_eq!(close_session("t1".into()).await, Ok(()));
+        assert_eq!(
+            herdr.calls(),
+            ["keep t1 --off", "kill t1", "get t1 --json", "rm t1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_cant_be_removed_isnt_called_closed() {
+        let _herdr = Herdr::new(&answers::fail(
+            4,
+            "machine_unknown",
+            "unknown machine \"cs\"",
+            "no machines yet: hc machine add <ssh-target>",
+        ));
+        assert_eq!(
+            close_session("cs/t1".into()).await,
+            Err("Couldn't close it: unknown machine \"cs\"".to_string())
+        );
+    }
+
+    const CLAUDE_LOG: &str =
+        "/home/me/.claude/projects/-srv-shop/0412402d-2239-43de-b2a4-2e360538da88.jsonl";
+    const CLAUDE_SESSION: &str = "0412402d-2239-43de-b2a4-2e360538da88";
+
+    #[tokio::test]
+    async fn a_restart_resumes_the_conversation_in_its_folder_with_its_labels() {
+        let placed = labels(&[
+            ("sheepy.group", "Shop"),
+            ("where", "Resumed / Brie"),
+            ("herdr.window", "2"),
+            ("sheepy.helper", "abc12345"),
+        ]);
+        let mut cases = closes("rs/t1", "/srv/shop", placed);
+        cases.push((LOOKS_FOR_PROGRAM, program_found("claude")));
+        cases.push((r#""run "*"#, started_as("rs/t5")));
+        let herdr = core_answering(&cases);
+        let mut clock = timing::Clock::new();
+        let new = restart_timed(
+            &mut clock,
+            "rs/t1".into(),
+            CLAUDE_LOG.into(),
+            Some("opus".into()),
+            Some("high".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("rs/t5".to_string()));
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "rs",
+            "--label",
+            "herdr.window=2",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "where=Resumed / Brie",
+            "--",
+        ]);
+        run.extend(claude_in_a_terminal());
+        run.extend(argv(&[
+            "--resume",
+            CLAUDE_SESSION,
+            "--model",
+            "opus",
+            "--effort",
+            "high",
+        ]));
+        let mut expected = vec![argv(&["get", "rs/t1", "--json"])];
+        expected.extend(closing("rs/t1"));
+        expected.push(look_for("rs", "claude"));
+        expected.push(run);
+        assert_eq!(herdr.calls(), calls_of(&expected));
+        assert_eq!(names(&clock), ["look", "close", "start"]);
+    }
+
+    #[tokio::test]
+    async fn a_codex_restart_takes_codexs_flags_and_its_resume() {
+        let mut cases = closes("rx/t1", "/srv/api", labels(&[]));
+        cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
+        cases.push((r#""run "*"#, started_as("rx/t2")));
+        let herdr = core_answering(&cases);
+        let log = "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-01a23391-ddb5-7183-a25d-c6052d8c7d86.jsonl";
+        let new = restart_timed(
+            &mut timing::Clock::new(),
+            "rx/t1".into(),
+            log.into(),
+            None,
+            Some("xhigh".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("rx/t2".to_string()));
+        let run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/api",
+            "--on",
+            "rx",
+            "--",
+            "/home/me/.local/bin/codex",
+            "resume",
+            "01a23391-ddb5-7183-a25d-c6052d8c7d86",
+            "-c",
+            "model_reasoning_effort=xhigh",
+        ]);
+        assert_eq!(herdr.calls().last(), calls_of(&[run]).last());
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_cant_be_done_says_why_before_closing_anything() {
+        let herdr = Herdr::new(&answers::not_found("rz/t1"));
+        let mut clock = timing::Clock::new();
+        assert_eq!(
+            restart_timed(
+                &mut clock,
+                "rz/t1".into(),
+                "/tmp/a b.jsonl".into(),
+                None,
+                None
+            )
+            .await,
+            Err("couldn't tell which conversation this is".to_string())
+        );
+        assert_eq!(
+            restart_timed(
+                &mut clock,
+                "rz/t1".into(),
+                CLAUDE_LOG.into(),
+                Some("--x".into()),
+                None
+            )
+            .await,
+            Err("not a model name: --x".to_string())
+        );
+        assert_eq!(
+            restart_timed(&mut clock, "rz/t1".into(), CLAUDE_LOG.into(), None, None).await,
+            Err("no terminal \"rz/t1\"".to_string())
+        );
+        assert_eq!(herdr.calls(), ["get rz/t1 --json"], "only looked");
+    }
+
+    const FORK_AT: &str = "ce8d6c6f-2c24-47b2-81a4-87101703756b";
+
+    #[tokio::test]
+    async fn a_fork_starts_a_helper_on_the_conversation_through_a_point_in_it() {
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                answers::say(&answers::terminal(
+                    "fk/t1",
+                    "live",
+                    "/srv/shop",
+                    labels(&[("sheepy.group", "Shop")]),
+                    working(),
+                )),
+            ),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("fk/t8")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("idle", r#", "ready_ms": 1800"#),
+            ),
+        ]);
+        let mut clock = timing::Clock::new();
+        let new = fork_timed(
+            &mut clock,
+            "fk/t1".into(),
+            CLAUDE_LOG.into(),
+            "  Brie   Otter  fork ".into(),
+            Some(FORK_AT.into()),
+        )
+        .await;
+        assert_eq!(new, Ok("fk/t8".to_string()));
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "fk",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie Otter fork",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            None,
+            None,
+            Some("Brie Otter fork"),
+        ));
+        run.extend(argv(&["--fork", "1", "--fork-at", FORK_AT]));
+        assert_eq!(
+            got,
+            calls_of(&[
+                argv(&["get", "fk/t1", "--json"]),
+                look_for("fk", "claude"),
+                run,
+                read_state("fk", &key)
+            ])
+        );
+        assert_eq!(names(&clock), ["look", "start", "ready", "agent"]);
+        assert_eq!(
+            clock.steps()[3],
+            ("agent".to_string(), 1800),
+            "the agent's own start, as the helper saw it"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_that_doesnt_start_is_removed_and_says_why() {
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                answers::say(&answers::terminal(
+                    "fz/t1",
+                    "live",
+                    "/srv/shop",
+                    labels(&[]),
+                    working(),
+                )),
+            ),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("fz/t8")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said(
+                    "exited",
+                    r#", "error": "it quit as it started (exit code 1)""#,
+                ),
+            ),
+            (
+                r#""kill "*"#,
+                answers::say(&answers::terminal(
+                    "fz/t8",
+                    "finished",
+                    "/srv/shop",
+                    labels(&[]),
+                    Value::Null,
+                )),
+            ),
+            (r#""rm "*"#, answers::say(r#"{"removed":"fz/t8"}"#)),
+        ]);
+        let new = fork_timed(
+            &mut timing::Clock::new(),
+            "fz/t1".into(),
+            CLAUDE_LOG.into(),
+            "Fork".into(),
+            None,
+        )
+        .await;
+        assert_eq!(
+            new,
+            Err("the fork didn't start: the chat stopped as it started: it quit as it started (exit code 1)".to_string())
+        );
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "fz",
+            "--label",
+            "sheepy.title=Fork",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            None,
+            None,
+            Some("Fork"),
+        ));
+        // No point given: a fork of all of it.
+        run.extend(argv(&["--fork", "1"]));
+        assert_eq!(
+            got,
+            calls_of(&[
+                argv(&["get", "fz/t1", "--json"]),
+                look_for("fz", "claude"),
+                run,
+                read_state("fz", &key),
+                argv(&["kill", "fz/t8"]),
+                argv(&["rm", "fz/t8"]),
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fork_from_what_isnt_a_point_or_a_conversation_is_refused() {
+        let herdr = Herdr::new("");
+        let mut clock = timing::Clock::new();
+        assert_eq!(
+            fork_timed(
+                &mut clock,
+                "t1".into(),
+                CLAUDE_LOG.into(),
+                "F".into(),
+                Some("--model".into())
+            )
+            .await,
+            Err("not a point in the conversation".to_string())
+        );
+        assert_eq!(
+            fork_timed(
+                &mut clock,
+                "t1".into(),
+                "/tmp/notes.txt.jsonl".into(),
+                "F".into(),
+                None
+            )
+            .await,
+            Err("couldn't tell which conversation this is".to_string())
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_resume_goes_on_in_sheepys_chat_when_its_helper_starts() {
+        let herdr = core_answering(&[
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("ru/t4")),
+            (READS_A_HELPERS_STATE, helper_said("idle", "")),
+        ]);
+        let mut clock = timing::Clock::new();
+        let r = resume_timed(
+            &mut clock,
+            Some("ru".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            Some("Brie".into()),
+            None,
+        )
+        .await;
+        assert_eq!(r, Ok("ru/t4".to_string()));
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "ru",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            got,
+            calls_of(&[look_for("ru", "claude"), run, read_state("ru", &key)])
+        );
+        assert_eq!(names(&clock), ["start", "ready"]);
+    }
+
+    #[tokio::test]
+    async fn a_resume_whose_helper_stops_goes_on_in_a_terminal() {
+        // The helper's run answers t4; the terminal's, t5.
+        let herdr = core_answering(&[
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*" python3 "*"#, started_as("rt/t4")),
+            (r#""run "*"#, started_as("rt/t5")),
+            (READS_A_HELPERS_STATE, helper_said("exited", "")),
+            (
+                r#""kill "*"#,
+                answers::say(&answers::terminal(
+                    "rt/t4",
+                    "finished",
+                    "/srv/shop",
+                    labels(&[]),
+                    Value::Null,
+                )),
+            ),
+            (r#""rm "*"#, answers::say(r#"{"removed":"rt/t4"}"#)),
+        ]);
+        let mut clock = timing::Clock::new();
+        let r = resume_timed(
+            &mut clock,
+            Some("rt".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            Some("Brie Otter".into()),
+            None,
+        )
+        .await;
+        assert_eq!(r, Ok("rt/t5".to_string()));
+        let mut terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "rt",
+            "--label",
+            "where=Resumed / Brie Otter",
+            "--",
+        ]);
+        terminal.extend(claude_in_a_terminal());
+        terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
+        let got = herdr.calls();
+        let tail = calls_of(&[argv(&["kill", "rt/t4"]), argv(&["rm", "rt/t4"]), terminal]);
+        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        assert_eq!(names(&clock), ["start", "ready", "terminal"]);
+    }
+
+    #[tokio::test]
+    async fn a_resume_whose_chat_cant_start_goes_on_in_a_terminal_named_by_its_id() {
+        let spawn_failed = answers::fail(
+            1,
+            "spawn_failed",
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        );
+        let herdr = core_answering(&[
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*" python3 "*"#, spawn_failed),
+            (r#""run "*"#, started_as("rc/t5")),
+        ]);
+        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("rc".into()),
+            "".into(),
+            codex_id.into(),
+            None,
+            Some("codex".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("rc/t5".to_string()));
+        let terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--on",
+            "rc",
+            "--label",
+            "where=Resumed / 01a23391",
+            "--",
+            "/home/me/.local/bin/codex",
+            "resume",
+            codex_id,
+        ]);
+        assert_eq!(herdr.calls().last(), calls_of(&[terminal]).last());
+    }
+
+    #[tokio::test]
+    async fn only_a_conversations_id_is_resumed() {
+        let herdr = Herdr::new("");
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("rq".into()),
+            "/w".into(),
+            "a b".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(r, Err("not a session id".to_string()));
+        assert_eq!(
+            resume_timed(
+                &mut timing::Clock::new(),
+                Some("rq".into()),
+                "/w".into(),
+                CLAUDE_SESSION.into(),
+                None,
+                Some("kiro".into())
+            )
+            .await,
+            Err("Sheepy doesn't start kiro sessions".to_string())
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new());
+    }
+
+    /// STOP's answers (its exit codes and what it prints), through exec.
+    fn stop_said(code: i32, said: &str, stderr: &str) -> String {
+        answers::say(&answers::exec_with_stderr(code, said, stderr))
+    }
+
+    fn stopping(machine: &str, pid: &str, program: &str) -> Vec<String> {
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "30",
+            "--",
+            "sh",
+            "-c",
+            STOP,
+            "sh",
+            pid,
+            program,
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_session_outside_sheepy_is_ended_only_while_its_still_that_agent() {
+        let herdr = core_answering(&[
+            (r#"*" sh 101 claude""#, stop_said(0, "stopped\n", "")),
+            (r#"*" sh 102 claude""#, stop_said(3, "not claude\n", "")),
+            (r#"*" sh 103 claude""#, stop_said(4, "running\n", "")),
+            (r#"*" sh 104 claude""#, stop_said(1, "", "ps: not found\n")),
+        ]);
+        let end = |pid| end_outside(Some("eo".into()), pid, "claude".into());
+        assert_eq!(end(101).await, Ok("ended".to_string()));
+        assert_eq!(
+            end(102).await,
+            Err("process 102 isn't claude any more".to_string())
+        );
+        assert_eq!(
+            end(103).await,
+            Err("it didn't stop: quit it where it runs".to_string())
+        );
+        assert_eq!(
+            end(104).await,
+            Err("couldn't stop it: ps: not found".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[
+                stopping("eo", "101", "claude"),
+                stopping("eo", "102", "claude"),
+                stopping("eo", "103", "claude"),
+                stopping("eo", "104", "claude"),
+            ])
+        );
+        assert_eq!(
+            end_outside(Some("eo".into()), 1, "claude".into()).await,
+            Err("not a process".to_string())
+        );
+        assert_eq!(
+            end_outside(Some("eo".into()), 200, "kiro".into()).await,
+            Err("Sheepy doesn't start kiro sessions".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[
+                stopping("eo", "101", "claude"),
+                stopping("eo", "102", "claude"),
+                stopping("eo", "103", "claude"),
+                stopping("eo", "104", "claude"),
+            ]),
+            "nothing more run"
+        );
+    }
+
+    #[tokio::test]
+    async fn taking_over_stops_the_agent_there_first() {
+        let _herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+        assert_eq!(
+            stop_agent(
+                Some("tk"),
+                300,
+                Agent::Codex,
+                "quit it where it runs, then try again"
+            )
+            .await,
+            Err("it didn't stop: quit it where it runs, then try again".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn back_to_the_chat_stops_the_terminals_agent_then_starts_a_helper() {
+        let herdr = core_answering(&[
+            (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
+            (r#""rm "*"#, answers::say(r#"{"removed":"af/t3"}"#)),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("af/t9")),
+        ]);
+        let new = agent_from_terminal(
+            "af/t3".into(),
+            4242,
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            Some("Brie".into()),
+            Some("Shop".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("af/t9".to_string()));
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "af",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            None,
+            None,
+            None,
+        ));
+        assert_eq!(
+            got,
+            calls_of(&[
+                stopping("af", "4242", "claude"),
+                argv(&["rm", "af/t3"]),
+                look_for("af", "claude"),
+                run
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn back_to_the_chat_leaves_a_terminal_whose_agent_wont_stop() {
+        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+        let r = agent_from_terminal(
+            "ag/t3".into(),
+            4242,
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/w".into(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err("it didn't stop: quit it in the terminal, then try again".to_string())
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[stopping("ag", "4242", "claude")]),
+            "not removed"
+        );
+        for (pid, session) in [(1, CLAUDE_SESSION), (4242, ""), (4242, "a;b")] {
+            let r = agent_from_terminal(
+                "ag/t3".into(),
+                pid,
+                "claude".into(),
+                session.into(),
+                "/w".into(),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(r, Err("not a session".to_string()), "{pid} {session:?}");
+        }
+    }
+
+    /// The helper's inbox takes a command (exec -i reads it first), and
+    /// its state then says it exited.
+    fn helper_stops(machine_key: &str) -> Vec<(&'static str, String)> {
+        let exited = format!(
+            r#"{machine_key}	{{"agent": "claude", "state": "exited", "pid": 4242, "version": 7}}"#
+        );
+        vec![
+            (r#""exec -i "*"#, r#"cat > "$0.input""#.to_string()),
+            (
+                READS_STATES,
+                answers::say(&answers::exec(0, &format!("{exited}\n"))),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_helper_restarted_on_this_sheepys_goes_on_with_the_same_conversation() {
+        let mut cases = helper_stops("abc12345");
+        cases.extend([
+            (r#""rm "*"#, answers::say(r#"{"removed":"ar/t3"}"#)),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("ar/t6")),
+        ]);
+        let herdr = core_answering(&cases);
+        let new = agent_restart(
+            "ar/t3".into(),
+            "abc12345".into(),
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            Some("Brie".into()),
+            Some("Shop".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("ar/t6".to_string()));
+        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
+        assert_eq!(fed, r#"{"c":"stop"}"#);
+        let got = herdr.calls();
+        let key = helper_key(&got);
+        assert_ne!(key, "abc12345", "a new helper, with a key of its own");
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "ar",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            Some(CLAUDE_SESSION),
+            None,
+            None,
+            None,
+        ));
+        let tail = calls_of(&[argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run]);
+        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        assert_eq!(
+            agent_restart(
+                "ar/t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                "x y".into(),
+                "/w".into(),
+                None,
+                None
+            )
+            .await,
+            Err("not a session".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn open_in_terminal_stops_the_helper_then_resumes_there_in_its_group() {
+        let mut cases = helper_stops("abc12345");
+        cases.extend([
+            (r#""rm "*"#, answers::say(r#"{"removed":"ot/t3"}"#)),
+            (LOOKS_FOR_PROGRAM, program_found("claude")),
+            (r#""run "*"#, started_as("ot/t7")),
+            (
+                r#""label "*"#,
+                answers::say(&answers::terminal(
+                    "ot/t7",
+                    "live",
+                    "/srv/shop",
+                    labels(&[("sheepy.group", "Shop")]),
+                    Value::Null,
+                )),
+            ),
+        ]);
+        let herdr = core_answering(&cases);
+        let new = agent_to_terminal(
+            "ot/t3".into(),
+            "abc12345".into(),
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+            "/srv/shop".into(),
+            Some("Brie".into()),
+            Some("Shop".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("ot/t7".to_string()));
+        let mut terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "ot",
+            "--label",
+            "where=Resumed / Brie",
+            "--",
+        ]);
+        terminal.extend(claude_in_a_terminal());
+        terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
+        let got = herdr.calls();
+        let tail = calls_of(&[
+            argv(&["rm", "ot/t3"]),
+            look_for("ot", "claude"),
+            terminal,
+            argv(&["label", "ot/t7", "sheepy.group=Shop"]),
+        ]);
+        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+    }
+
+    #[tokio::test]
+    async fn a_helper_that_cant_be_stopped_stays_where_it_is() {
+        let herdr = Herdr::new("cat > /dev/null; exit 1");
+        assert_eq!(
+            agent_to_terminal(
+                "ou/t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/w".into(),
+                None,
+                None
+            )
+            .await,
+            Err("couldn't reach the session".to_string())
+        );
+        assert_eq!(
+            agent_restart(
+                "ou/t3".into(),
+                "abc12345".into(),
+                "claude".into(),
+                CLAUDE_SESSION.into(),
+                "/w".into(),
+                None,
+                None
+            )
+            .await,
+            Err("couldn't reach the session".to_string())
+        );
+        // Only the two stop commands were sent: nothing removed or started.
+        let got = herdr.calls();
+        let send = |call: &str| {
+            let name = call.rsplit(' ').next().unwrap().to_string();
+            argv(&[
+                "exec",
+                "-i",
+                "--on",
+                "ou",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                agentd::SEND,
+                "sh",
+                "abc12345",
+                &name,
+            ])
+        };
+        assert_eq!(got, calls_of(&[send(&got[0]), send(&got[1])]));
+    }
+
+    #[tokio::test]
+    async fn prewarming_finds_each_agents_program_and_keeps_it() {
+        let herdr = core_answering(&[
+            (r#"*SHEEPY-PATH*" sh claude""#, program_found("claude")),
+            // Codex isn't there: the lookup prints the mark alone.
+            (
+                r#"*SHEEPY-PATH*" sh codex""#,
+                answers::say(&answers::exec(0, "SHEEPY-PATH:\n")),
+            ),
+        ]);
+        assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
+        assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
+        assert_eq!(
+            herdr.calls(),
+            calls_of(&[
+                look_for("pw", "claude"),
+                look_for("pw", "codex"),
+                look_for("pw", "codex")
+            ]),
+            "claude's path is kept; codex is looked for again"
+        );
+        assert_eq!(
+            agent_argv(Some("pw"), Agent::Codex).await,
+            ["codex"],
+            "by its name when not found"
+        );
+    }
+
+    /// A machine whose programs are known already (prewarm), so starting a
+    /// session there looks only at its folder.
+    async fn warmed(machine: &str) {
+        assert_eq!(prewarm(Some(machine.into())).await, ["claude", "codex"]);
+    }
+
+    fn programs_found() -> Vec<(&'static str, String)> {
+        vec![
+            (r#"*SHEEPY-PATH*" sh claude""#, program_found("claude")),
+            (r#"*SHEEPY-PATH*" sh codex""#, program_found("codex")),
+        ]
+    }
+
+    fn folder_is(state: &str, path: &str) -> String {
+        answers::say(&answers::exec(0, &format!("{state}\t{path}\n")))
+    }
+
+    fn checking(machine: &str, folder: &str) -> Vec<String> {
+        argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            FOLDER_STATE,
+            "sh",
+            folder,
+        ])
+    }
+
+    /// The calls after the first `skip`.
+    fn after(herdr: &Herdr, skip: usize) -> Vec<String> {
+        herdr.calls()[skip..].to_vec()
+    }
+
+    /// How many lines prewarm's two lookups are in `.calls()`.
+    fn warming(machine: &str) -> usize {
+        calls_of(&[look_for(machine, "claude"), look_for(machine, "codex")]).len()
+    }
+
+    #[tokio::test]
+    async fn a_new_session_starts_in_sheepys_chat_in_its_folder_group_and_name() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns1"]))),
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
+            (r#""run "*"#, started_as("ns1/t4")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("idle", r#", "ready_ms": 900"#),
+            ),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns1").await;
+        let mut clock = timing::Clock::new();
+        let r = start_session(
+            &mut clock,
+            Some("ns1".into()),
+            Some(" /srv/shop ".into()),
+            Some(" Shop  front ".into()),
+            Some("opus".into()),
+            Some("high".into()),
+            None,
+            None,
+            None,
+            Some("Brie Otter".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("ns1/t4".to_string()));
+        let got = after(&herdr, warming("ns1"));
+        let key = helper_key(&got);
+        let mut run = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "ns1",
+            "--label",
+            "sheepy.group=Shop front",
+            "--label",
+            "sheepy.title=Brie Otter",
+            "--label",
+            &format!("sheepy.helper={key}"),
+            "--label",
+            "sheepy.agent=claude",
+            "--",
+        ]);
+        run.extend(agentd::helper_argv(
+            &key,
+            "claude",
+            &claude_path(),
+            None,
+            Some("opus"),
+            Some("high"),
+            Some("Brie Otter"),
+        ));
+        assert_eq!(
+            got,
+            calls_of(&[
+                argv(&["machine", "ls", "--json"]),
+                checking("ns1", "/srv/shop"),
+                run,
+                read_state("ns1", &key)
+            ])
+        );
+        assert_eq!(
+            names(&clock),
+            ["machine", "look", "start", "ready", "agent"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_whose_chat_cant_start_runs_in_a_terminal() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns2"]))),
+            (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
+            (r#""run "*" python3 "*"#, started_as("ns2/t4")),
+            (r#""run "*"#, started_as("ns2/t5")),
+            (
+                READS_A_HELPERS_STATE,
+                helper_said("exited", r#", "error": "it didn't start""#),
+            ),
+            (
+                r#""kill "*"#,
+                answers::say(&answers::terminal(
+                    "ns2/t4",
+                    "finished",
+                    "/srv/shop",
+                    labels(&[]),
+                    Value::Null,
+                )),
+            ),
+            (r#""rm "*"#, answers::say(r#"{"removed":"ns2/t4"}"#)),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns2").await;
+        let mut clock = timing::Clock::new();
+        let r = start_session(
+            &mut clock,
+            Some("ns2".into()),
+            Some("/srv/shop".into()),
+            Some("Shop".into()),
+            Some("opus".into()),
+            None,
+            None,
+            None,
+            Some(true),
+            Some("Brie Otter".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("ns2/t5".to_string()));
+        let mut terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/shop",
+            "--on",
+            "ns2",
+            "--label",
+            "sheepy.group=Shop",
+            "--label",
+            "sheepy.title=Brie Otter",
+            "--",
+        ]);
+        terminal.extend(claude_in_a_terminal());
+        terminal.extend(argv(&["--model", "opus", "--name", "Brie Otter"]));
+        let got = herdr.calls();
+        let tail = calls_of(&[argv(&["kill", "ns2/t4"]), argv(&["rm", "ns2/t4"]), terminal]);
+        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        assert_eq!(
+            names(&clock),
+            ["machine", "look", "start", "ready", "terminal"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_codex_session_asked_for_a_terminal_gets_one_at_once() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns3"]))),
+            (r#""run "*"#, started_as("ns3/t2")),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns3").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("ns3".into()),
+            None,
+            None,
+            Some("gpt-5.6-sol".into()),
+            Some("high".into()),
+            None,
+            Some("codex".into()),
+            Some(false),
+            Some("Gouda".into()),
+        )
+        .await;
+        assert_eq!(r, Ok("ns3/t2".to_string()));
+        let terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--on",
+            "ns3",
+            "--label",
+            "sheepy.title=Gouda",
+            "--",
+            "/home/me/.local/bin/codex",
+            "-m",
+            "gpt-5.6-sol",
+            "-c",
+            "model_reasoning_effort=high",
+        ]);
+        assert_eq!(
+            after(&herdr, warming("ns3")),
+            calls_of(&[argv(&["machine", "ls", "--json"]), terminal])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_on_a_host_herdr_core_doesnt_reach_adds_it_first() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["vps"]))),
+            (
+                r#""machine add ns4 "*"#,
+                answers::say(r#"{"name":"ns4","target":"ns4","id":"id-ns4","host":"ns4.example.com","version":"0.1.21"}"#),
+            ),
+            (r#""machine add "*"#, format!("echo 'ssh: Could not resolve hostname nowhere' >&2; {}", answers::fail(5, "unreachable", "nowhere is unreachable: ssh exited with 255", ""))),
+            (r#""run "*"#, started_as("ns4/t1")),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns4").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("ns4".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .await;
+        assert_eq!(r, Ok("ns4/t1".to_string()));
+        let mut terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--on",
+            "ns4",
+            "--",
+        ]);
+        terminal.extend(claude_in_a_terminal());
+        assert_eq!(
+            after(&herdr, warming("ns4")),
+            calls_of(&[
+                argv(&["machine", "ls", "--json"]),
+                argv(&[
+                    "machine",
+                    "add",
+                    "ns4",
+                    "--name",
+                    "ns4",
+                    "--install",
+                    "--json"
+                ]),
+                terminal
+            ])
+        );
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("nowhere".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err(r#"couldn't connect nowhere: {"error":{"hint":"","kind":"unreachable","message":"nowhere is unreachable: ssh exited with 255"}}"#.to_string())
+        );
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("-oProxy=x".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(r, Err("not a host".to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_new_session_in_a_folder_that_isnt_one_says_so() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns5"]))),
+            (
+                r#"*"s=missing"*" sh /etc/hosts""#,
+                folder_is("file", "/etc/hosts"),
+            ),
+            (
+                r#"*"s=missing"*" sh ~/new""#,
+                folder_is("missing", "/home/me/new"),
+            ),
+            (
+                r#"*"s=missing"*" sh /root/x""#,
+                answers::say(&answers::exec_with_stderr(2, "", "sh: can't cd\n")),
+            ),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns5").await;
+        let start = |folder: &str, create| {
+            let folder = Some(folder.to_string());
+            async move {
+                start_session(
+                    &mut timing::Clock::new(),
+                    Some("ns5".into()),
+                    folder,
+                    None,
+                    None,
+                    None,
+                    create,
+                    None,
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            start("/etc/hosts", None).await,
+            Err("/etc/hosts on ns5 is a file, not a folder".to_string())
+        );
+        assert_eq!(
+            start("~/new", Some(false)).await,
+            Err("missing-folder:/home/me/new".to_string())
+        );
+        assert_eq!(
+            start("/root/x", None).await,
+            Err("couldn't check /root/x on ns5: sh: can't cd".to_string())
+        );
+        assert_eq!(start("-rf", None).await, Err("not a folder".to_string()));
+        assert_eq!(
+            after(&herdr, warming("ns5")),
+            calls_of(&[
+                argv(&["machine", "ls", "--json"]),
+                checking("ns5", "/etc/hosts"),
+                argv(&["machine", "ls", "--json"]),
+                checking("ns5", "~/new"),
+                argv(&["machine", "ls", "--json"]),
+                checking("ns5", "/root/x"),
+                argv(&["machine", "ls", "--json"]),
+            ]),
+            "nothing started, and an option is never looked at"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_creates_its_folder_when_asked() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns6"]))),
+            (CHECKS_A_FOLDER, folder_is("missing", "/home/me/new one")),
+            (
+                r#"*"mkdir -p --"*" sh /home/me/new one""#,
+                answers::say(&answers::exec(0, "")),
+            ),
+            (
+                MAKES_A_FOLDER,
+                answers::say(&answers::exec_with_stderr(
+                    1,
+                    "",
+                    "mkdir: /home/me/ro: Permission denied\n",
+                )),
+            ),
+            (r#""run "*"#, started_as("ns6/t1")),
+        ]);
+        let herdr = core_answering(&cases);
+        warmed("ns6").await;
+        let mut clock = timing::Clock::new();
+        let r = start_session(
+            &mut clock,
+            Some("ns6".into()),
+            Some("~/new one".into()),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            Some(false),
+            None,
+        )
+        .await;
+        assert_eq!(r, Ok("ns6/t1".to_string()));
+        let mkdir = argv(&[
+            "exec",
+            "--json",
+            "--on",
+            "ns6",
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            r#"mkdir -p -- "$1""#,
+            "sh",
+            "/home/me/new one",
+        ]);
+        let mut terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/home/me/new one",
+            "--on",
+            "ns6",
+            "--",
+        ]);
+        terminal.extend(claude_in_a_terminal());
+        assert_eq!(
+            after(&herdr, warming("ns6")),
+            calls_of(&[
+                argv(&["machine", "ls", "--json"]),
+                checking("ns6", "~/new one"),
+                mkdir,
+                terminal
+            ])
+        );
+        assert_eq!(names(&clock), ["machine", "look", "create", "terminal"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_sessions_folder_that_cant_be_created_says_why() {
+        let mut cases = programs_found();
+        cases.extend([
+            (r#""machine ls "*"#, answers::say(&machine_list(&["ns7"]))),
+            (CHECKS_A_FOLDER, folder_is("missing", "/home/me/ro")),
+            (
+                MAKES_A_FOLDER,
+                answers::say(&answers::exec_with_stderr(
+                    1,
+                    "",
+                    "mkdir: /home/me/ro: Permission denied\n",
+                )),
+            ),
+        ]);
+        let _herdr = core_answering(&cases);
+        warmed("ns7").await;
+        let r = start_session(
+            &mut timing::Clock::new(),
+            Some("ns7".into()),
+            Some("~/ro".into()),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err(
+                "couldn't create /home/me/ro on ns7: mkdir: /home/me/ro: Permission denied"
+                    .to_string()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_session_with_what_its_agent_cant_take_isnt_started() {
+        let herdr = Herdr::new("");
+        let start = |agent: Option<&str>, model: Option<&str>, effort: Option<&str>| {
+            let (agent, model, effort) = (
+                agent.map(String::from),
+                model.map(String::from),
+                effort.map(String::from),
+            );
+            async move {
+                start_session(
+                    &mut timing::Clock::new(),
+                    Some("ns8".into()),
+                    None,
+                    None,
+                    model,
+                    effort,
+                    None,
+                    agent,
+                    None,
+                    None,
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            start(Some("kiro"), None, None).await,
+            Err("Sheepy doesn't start kiro sessions".to_string())
+        );
+        assert_eq!(
+            start(None, Some("opus; rm"), None).await,
+            Err("not a model name: opus; rm".to_string())
+        );
+        assert_eq!(
+            start(Some("codex"), None, Some("max+")).await,
+            Err("not a Codex reasoning effort: max+".to_string())
+        );
+        assert_eq!(herdr.calls(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_pasted_image_is_saved_on_its_sessions_machine() {
+        use base64::Engine as _;
+        let herdr = Herdr::new(r#"cat > "$0.input"; echo "/home/me/.sheepy/images/$7""#);
+        let png = b"\x89PNG\r\n\x1a\n fake";
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let path = save_image(Some("si".into()), "PNG".into(), data)
+            .await
+            .unwrap();
+        let name = path.strip_prefix("~/.sheepy/images/").unwrap();
+        let stamp = name
+            .strip_prefix("pasted-")
+            .unwrap()
+            .strip_suffix(".png")
+            .unwrap();
+        assert!(
+            !stamp.is_empty() && stamp.chars().all(|c| c.is_ascii_digit()),
+            "{name}"
+        );
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&[
+                "exec",
+                "-i",
+                "--on",
+                "si",
+                "--timeout",
+                "60",
+                "--",
+                "sh",
+                "-c",
+                SAVE_IMAGE,
+                "sh",
+                name
+            ]])
+        );
+        assert_eq!(
+            std::fs::read(herdr.dir().join("herdr-core.input")).unwrap(),
+            png
+        );
+    }
+
+    #[tokio::test]
+    async fn an_image_that_cant_be_saved_or_isnt_one_says_so() {
+        let herdr =
+            Herdr::new(r#"cat > /dev/null; echo 'mkdir: Read-only file system' >&2; exit 1"#);
+        assert_eq!(
+            save_image(Some("si2".into()), "gif".into(), "R0lGODlh".into()).await,
+            Err("couldn't save the image on si2".to_string())
+        );
+        let got = herdr.calls();
+        let name = got[0].rsplit(' ').next().unwrap();
+        assert!(
+            name.starts_with("pasted-") && name.ends_with(".gif"),
+            "{name}"
+        );
+        let sent = calls(&[&[
+            "exec",
+            "-i",
+            "--on",
+            "si2",
+            "--timeout",
+            "60",
+            "--",
+            "sh",
+            "-c",
+            SAVE_IMAGE,
+            "sh",
+            name,
+        ]]);
+        assert_eq!(got, sent);
+        assert_eq!(
+            save_image(Some("si2".into()), "svg".into(), "PHN2Zz4=".into()).await,
+            Err("not an image".to_string())
+        );
+        assert_eq!(
+            save_image(Some("si2".into()), "png".into(), "not base64!".into()).await,
+            Err("not an image".to_string())
+        );
+        assert_eq!(herdr.calls(), sent, "nothing more sent");
+    }
+
+    /// The trust question on Claude Code's screen, as `read` prints it.
+    const TRUST_SCREEN: &str = " Quick safety check: Is this a project you created or one you trust?\n\n ❯ No, exit\n   Yes, I trust this folder\n\n Enter to confirm · Esc to cancel\n";
+
+    fn blocked(msg: &str) -> Value {
+        json!({ "state": "blocked", "app": "claude", "kind": "question", "msg": msg, "title": "" })
+    }
+
+    #[tokio::test]
+    async fn the_trust_question_of_a_session_sheepy_started_is_answered_yes() {
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                answers::say(&answers::terminal(
+                    "tf/t1",
+                    "live",
+                    "/srv/shop",
+                    labels(&[]),
+                    blocked("Do you trust the files in this folder?"),
+                )),
+            ),
+            (
+                r#""read "*"#,
+                format!("printf '%s' {}", answers::quote(TRUST_SCREEN)),
+            ),
+            (
+                r#""keys "*"#,
+                answers::say(r#"{"status":"working","turn":1}"#),
+            ),
+        ]);
+        trust_folder("tf/t1".into()).await;
+        assert_eq!(
+            herdr.calls(),
+            [
+                "get tf/t1 --json",
+                "read tf/t1 --lines 30",
+                "keys tf/t1 down enter"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_past_the_question_or_ended_is_left_alone() {
+        {
+            // Another question first (a permission), then working: past it.
+            let ask = answers::terminal(
+                "tg/t1",
+                "live",
+                "/w",
+                labels(&[]),
+                blocked("Allow Bash(ls)?"),
+            );
+            let busy = answers::terminal("tg/t1", "live", "/w", labels(&[]), working());
+            let herdr = Herdr::new(&format!(
+                r#"if [ -e "$0.asked" ]; then {}; else touch "$0.asked"; {}; fi"#,
+                answers::say(&busy),
+                answers::say(&ask)
+            ));
+            trust_folder("tg/t1".into()).await;
+            assert_eq!(
+                herdr.calls(),
+                ["get tg/t1 --json", "get tg/t1 --json"],
+                "nothing pressed"
+            );
+        }
+        {
+            let herdr = Herdr::new(&answers::say(&answers::terminal(
+                "th/t1",
+                "finished",
+                "/w",
+                labels(&[]),
+                Value::Null,
+            )));
+            trust_folder("th/t1".into()).await;
+            assert_eq!(herdr.calls(), ["get th/t1 --json"]);
+        }
+        {
+            let herdr = Herdr::new(&answers::not_found("ti/t1"));
+            trust_folder("ti/t1".into()).await;
+            assert_eq!(herdr.calls(), ["get ti/t1 --json"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_trust_question_on_another_menu_presses_nothing() {
+        let herdr = core_answering(&[
+            (
+                r#""get "*"#,
+                answers::say(&answers::terminal(
+                    "tj/t1",
+                    "live",
+                    "/w",
+                    labels(&[]),
+                    blocked("trust this MCP server?"),
+                )),
+            ),
+            (
+                r#""read "*"#,
+                "printf '❯ 1. Use this server\\n  2. Skip\\n'".to_string(),
+            ),
+        ]);
+        trust_folder("tj/t1".into()).await;
+        assert_eq!(herdr.calls(), ["get tj/t1 --json", "read tj/t1 --lines 30"]);
     }
 
     #[test]
