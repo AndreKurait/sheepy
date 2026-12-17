@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -25,8 +25,9 @@ def gate(step):
 `;
 
 // Claude Code: answers initialize, then for each message plays the next
-// script: lines out, a wait (ms), a gate, or "answer" (until Sheepy answers
-// a question).
+// script: lines out, a wait (ms), a gate, "answer" (until Sheepy answers
+// a question), "interrupt" (until Sheepy asks it to stop, answered as
+// recorded) or "exit" (it quits at once).
 const CLAUDE = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
@@ -35,6 +36,12 @@ scripts = json.load(open(base + ".script"))
 seen = open(base + ".requests", "a")
 def out(o): print(json.dumps(o), flush=True)
 lines = iter(sys.stdin)
+def until(wanted):
+    for l in lines:
+        seen.write(l); seen.flush()
+        got = json.loads(l)
+        if wanted(got):
+            return got
 for line in lines:
     seen.write(line); seen.flush()
     m = json.loads(line)
@@ -47,23 +54,28 @@ for line in lines:
             elif isinstance(step, str) and step.startswith("until:"):
                 gate(step)
             elif step == "answer":
-                for l in lines:
-                    seen.write(l); seen.flush()
-                    if json.loads(l).get("type") == "control_response":
-                        break
+                until(lambda got: got.get("type") == "control_response")
+            elif step == "interrupt":
+                got = until(lambda got: got.get("type") == "control_request" and got["request"].get("subtype") == "interrupt")
+                out({"type": "control_response", "response": {"subtype": "success", "request_id": got["request_id"], "response": {"still_queued": []}}})
+            elif step == "exit":
+                os._exit(1)
             else:
                 out(step)
 `;
 
 // Codex's app-server: answers initialize and the thread, then plays a
-// script for each turn/start.
+// script for each turn/start: lines out, a wait (ms), a gate, "answer"
+// (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
+// it to stop the turn) or "exit".
 const CODEX = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
 scripts = json.load(open(base + ".script"))
 seen = open(base + ".requests", "a")
 def out(o): print(json.dumps(o), flush=True)
-for line in sys.stdin:
+lines = iter(sys.stdin)
+for line in lines:
     seen.write(line); seen.flush()
     m = json.loads(line)
     if "id" not in m or "method" not in m:
@@ -75,12 +87,121 @@ for line in sys.stdin:
         for step in (scripts.pop(0) if scripts else []):
             if isinstance(step, (int, float)):
                 time.sleep(step / 1000)
-            elif isinstance(step, str):
+            elif isinstance(step, str) and step.startswith("until:"):
                 gate(step)
+            elif step == "answer":
+                for l in lines:
+                    seen.write(l); seen.flush()
+                    got = json.loads(l)
+                    if "id" in got and "method" not in got:
+                        break
+            elif step == "interrupt":
+                for l in lines:
+                    seen.write(l); seen.flush()
+                    got = json.loads(l)
+                    if got.get("method") == "turn/interrupt":
+                        out({"jsonrpc": "2.0", "id": got["id"], "result": {}})
+                        break
+            elif step == "exit":
+                os._exit(1)
             else:
                 out(step)
     else:
         out({"jsonrpc": "2.0", "id": m["id"], "result": {}})
+`;
+
+// The helper under a harness that makes two meetings of its threads happen
+// every time, as `spec` says:
+// - { listing: n, answer }: its reader thread is held where it lists the
+//   questions waiting (inside asking()), the nth time it gets there, while
+//   the person's `answer` reaches it: a question arriving as the person
+//   answers another. The hold ends once the answer is handled, or a second
+//   after the helper took it from its inbox. Hooks: Claude Code's question
+//   texts are made as they're listed (ask_text), and Codex's request ids are
+//   looked up (their hash). Writes <program>.held: whether the answer was
+//   handled meanwhile.
+// - { sent: true }: once it has written a message, an answer or a turn to
+//   the agent, the helper goes on only after the agent's turn has ended or
+//   it asks something (idle, waiting), or a second: an agent that's done
+//   before the helper goes on.
+const HOLD = `
+import json, os, sys, threading, time
+helper, spec, home, program = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], sys.argv[6]
+sys.path.insert(0, os.path.dirname(helper))
+import sheepy_agent as sa
+
+answered = threading.Event()
+settled = threading.Condition()
+settles = [0]
+emit = sa.Helper.emit
+def emitting(self, event_type, **fields):
+    emit(self, event_type, **fields)
+    if event_type == "asked":
+        answered.set()
+    if event_type == "status" and fields.get("state") in ("idle", "waiting"):
+        with settled:
+            settles[0] += 1
+            settled.notify_all()
+sa.Helper.emit = emitting
+
+listing = {"frame": None, "count": 0, "held": False}
+def hold():
+    if not spec.get("listing") or listing["held"] or threading.current_thread() is threading.main_thread():
+        return
+    f = sys._getframe(1)
+    while f is not None and f.f_code.co_name != "asking":
+        f = f.f_back
+    if f is None:
+        return
+    if f is not listing["frame"]:
+        listing["frame"] = f
+        listing["count"] += 1
+    if listing["count"] != spec["listing"]:
+        return
+    listing["held"] = True
+    path = os.path.join(home, "inbox", "0000-held.json")
+    with open(path + ".tmp", "w") as fh:
+        json.dump(spec["answer"], fh)
+    os.replace(path + ".tmp", path)
+    deadline = time.time() + 5
+    while os.path.exists(path) and time.time() < deadline:
+        time.sleep(0.005)
+    meanwhile = answered.wait(1)
+    with open(program + ".held", "w") as fh:
+        fh.write("answered while held" if meanwhile else "the answer waited")
+
+ask_text = sa.ask_text
+def held_text(*a):
+    hold()
+    return ask_text(*a)
+sa.ask_text = held_text
+
+class Id(int):
+    def __hash__(self):
+        hold()
+        return int.__hash__(self)
+
+class Json:
+    dumps, dump, load = staticmethod(json.dumps), staticmethod(json.dump), staticmethod(json.load)
+    @staticmethod
+    def loads(text, **kw):
+        m = json.loads(text, **kw)
+        if isinstance(m, dict) and type(m.get("id")) is int:
+            m["id"] = Id(m["id"])
+        return m
+sa.json = Json
+
+to_agent = sa.to_agent
+def sent(h, p, lock, obj):
+    before = settles[0]
+    to_agent(h, p, lock, obj)
+    work = obj.get("type") in ("user", "control_response") or obj.get("method") == "turn/start" or ("result" in obj and "method" not in obj)
+    if spec.get("sent") and work and threading.current_thread() is threading.main_thread():
+        with settled:
+            settled.wait_for(lambda: settles[0] > before, timeout=1)
+sa.to_agent = sent
+
+sys.exit(sa.main(sys.argv[3:]))
 `;
 
 const sys = (subtype, more = {}) => ({ type: "system", subtype, ...more });
@@ -96,17 +217,25 @@ const note = (method, params) => ({ jsonrpc: "2.0", method, params });
  * `commands` (each after `gap` ms, and once the state matches its `when`,
  * if it has one), and records every change of the state's notification
  * fields. `gates` names states to wait for: once one is seen, its gate
- * opens and a script's `until(name)` step goes on. Returns
- * { states, events, dir, program }.
+ * opens and a script's `until(name)` step goes on. `hold`: runs the helper
+ * under HOLD, with that spec. Returns { states, events, requests (what the
+ * stand-in was sent), stderr (the helper's), dir, program }.
  */
-async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {} } = {}) {
+async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = {}, hold = null } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `sheepy-signals-${agent}-`));
   const program = join(dir, agent);
   writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
   writeFileSync(program + ".script", JSON.stringify(scripts));
   chmodSync(program, 0o755);
   const home = join(dir, "agent");
-  const p = spawn("python3", [HELPER, home, agent, dir, program], { stdio: "ignore" });
+  let argv = [HELPER, home, agent, dir, program];
+  if (hold) {
+    writeFileSync(join(dir, "hold.py"), HOLD);
+    argv = [join(dir, "hold.py"), HELPER, JSON.stringify(hold), ...argv.slice(1)];
+  }
+  const err = openSync(join(dir, "helper.err"), "w");
+  const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1" } });
+  closeSync(err);
   const states = [];
   let last = "";
   const look = () => {
@@ -133,8 +262,8 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   clearInterval(poll);
   look();
   p.kill();
-  const events = readFileSync(join(home, "events.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  return { states, events, dir, program };
+  const lines = (path) => readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  return { states, events: lines(join(home, "events.jsonl")), requests: lines(program + ".requests"), stderr: readFileSync(join(dir, "helper.err"), "utf8"), dir, program };
 }
 // Waits until `done()`, or GATE_SECONDS; the test's assertions then say what was missing.
 async function until(done) {
@@ -144,12 +273,22 @@ async function until(done) {
 const gate = (name) => `until:${name}`;
 // Its states in order, from its own status events (every change, however quick).
 const words = (events) => events.filter((e) => e.t === "status").map((e) => e.state).filter((s) => s !== "starting");
+// Its questions, answers, states, errors and end, in order, a line each.
+const trail = (events) => events.flatMap((e) => e.t === "status" ? [`status ${e.state}`]
+  : e.t === "ask" || e.t === "asked" ? [`${e.t} ${e.id}${e.cancelled ? " cancelled" : ""}`]
+  : e.t === "error" ? [`error ${e.text}`] : e.t === "exit" ? [`exit ${e.code}`] : []);
+// A state as the tests compare it: all but its times.
+const settled = ({ input_at, state_at, ...s }) => s;
 const send = (text = "go") => ({ c: "send", text });
+const bash = (id, command) => askOf(id, "Bash", { command });
+const ask = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+const approval = (id, command) => ask(id, "item/commandExecution/requestApproval", { threadId: "main", turnId: "T1", itemId: `i${id}`, command });
 
 test("Claude Code is asked for its session state, as its Agent SDK asks", async () => {
   const { program } = await run("claude", [], [], { settle: 100 });
   assert.equal(readFileSync(program + ".env", "utf8"), "1");
 });
+
 
 test("Claude Code: a turn ending while a sub-agent runs isn't idle; idle is when it says so", async () => {
   // As recorded: results come while its sub-agent runs; idle once, at the end.
@@ -182,6 +321,9 @@ test("Claude Code without session state (an older one): a turn's end is idle, as
   assert.deepEqual(words(events), ["idle", "working", "idle"]);
   assert.equal(states.at(-1).turns, 1);
 });
+
+const toolResult = (text) => ({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_1", content: text }] } });
+const idle = (turns, more = {}) => ({ state: "idle", turns, asks: [], background: [], queued: 0, stopped: false, ...more });
 
 test("Claude Code's question: waiting, with the question in the state; answered, gone", async () => {
   const q = { questions: [{ question: "Tea or coffee?", header: "Drink", options: [{ label: "Tea" }, { label: "Coffee" }] }] };
@@ -278,6 +420,108 @@ test("Codex: an interrupted turn is stopped; the next message clears it", async 
   assert.ok(states.some((s) => s.state === "idle" && s.stopped));
   assert.equal(states.at(-1).stopped, false);
   assert.equal(states.at(-1).turns, 2);
+});
+
+// The helper says it's working before it writes the message or answer that
+// starts the agent: an agent quicker than the helper's next line then
+// doesn't leave it "working" after the turn has ended.
+test("Claude Code: a turn that's over before the helper goes on still ends idle, after a message and after an answer", async () => {
+  const { states, events } = await run("claude", [
+    [state("running"), said("done"), result(), state("idle")],
+    [state("running"), bash("r1", "ls"), "answer", state("running"), said("listed"), result(), state("idle")],
+  ], [send(), { ...send("again"), when: (s) => s.state === "idle" && s.turns === 1 },
+    { c: "answer", id: "r1", behavior: "allow", when: (s) => s.state === "waiting" }], { hold: { sent: true } });
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "ask r1", "status waiting", "asked r1", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+test("Codex: a turn that's over before the helper goes on still ends idle, after a message and after an answer", async () => {
+  const { states, events } = await run("codex", [
+    [note("turn/started", { threadId: "main", turn: { id: "T1" } }), note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })],
+    [note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(5, "make"), "answer", note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } })],
+  ], [send(), { ...send("again"), when: (s) => s.state === "idle" && s.turns === 1 },
+    { c: "answer", id: 5, behavior: "allow", when: (s) => s.state === "waiting" }], { hold: { sent: true } });
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "ask 5", "status waiting", "asked 5", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+// A question arriving while the person answers another: the helper's
+// reader thread lists the questions (asking()) while its commands thread
+// takes the answered one away. HOLD stops the reader in the middle of that
+// list until the answer has been handled, so the two always meet there.
+test("Claude Code: a question arriving as the person answers another; both reach it, and the helper keeps reading", async () => {
+  const { states, events, requests, stderr, program } = await run("claude", [[
+    state("running"), bash("r1", "echo one"), bash("r2", "echo two"), "answer", "answer",
+    state("running"), said("done"), result(), state("idle"),
+  ]], [send(), { c: "answer", id: "r2", behavior: "allow", when: (s) => s.asks.length === 1 && s.asks[0].id === "r2" }],
+  { hold: { listing: 2, answer: { c: "answer", id: "r1", behavior: "allow" } } });
+  assert.equal(stderr, "");
+  assert.equal(readFileSync(program + ".held", "utf8"), "the answer waited", "the list and the answer, one at a time");
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "ask r2", "asked r1", "asked r2", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+  assert.deepEqual(requests.filter((r) => r.type === "control_response").map((r) => r.response), [
+    { subtype: "success", request_id: "r1", response: { behavior: "allow", updatedInput: { command: "echo one" } } },
+    { subtype: "success", request_id: "r2", response: { behavior: "allow", updatedInput: { command: "echo two" } } },
+  ]);
+});
+
+test("Codex: an approval arriving as the person answers another; both reach it, and the helper keeps reading", async () => {
+  const { states, events, requests, stderr, program } = await run("codex", [[
+    note("turn/started", { threadId: "main", turn: { id: "T1" } }), approval(90, "make one"), approval(91, "make two"), "answer", "answer",
+    note("turn/completed", { threadId: "main", turn: { id: "T1", status: "completed" } }),
+  ]], [send(), { c: "answer", id: 91, behavior: "allow", when: (s) => s.asks.length === 1 && s.asks[0].id === 91 }],
+  { hold: { listing: 2, answer: { c: "answer", id: 90, behavior: "allow" } } });
+  assert.equal(stderr, "");
+  assert.equal(readFileSync(program + ".held", "utf8"), "the answer waited", "the list and the answer, one at a time");
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask 90", "status waiting", "ask 91", "asked 90", "asked 91", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+  assert.deepEqual(requests.filter((r) => "result" in r && !("method" in r)), [
+    { jsonrpc: "2.0", id: 90, result: { decision: "accept" } },
+    { jsonrpc: "2.0", id: 91, result: { decision: "accept" } },
+  ]);
+});
+
+// Once the agent is gone, nothing waits on the person and nothing runs.
+const gone = { state: "exited", turns: 0, asks: [], background: [], queued: 0, stopped: false };
+
+test("Claude Code: once it has quit or been stopped, its state has no questions or background work left", async () => {
+  const busy = (s) => s.state === "waiting" && s.asks.length === 1 && s.background.length === 2;
+  const script = (end) => [[state("running"), tasks("local_bash", "local_agent"), bash("r1", "make deploy"), ...end]];
+  const [quit, stopped] = await Promise.all([
+    run("claude", script([gate("busy"), "exit"]), [send()], { gates: { busy } }),
+    run("claude", script([]), [send(), { c: "stop", when: busy }]),
+  ]);
+  for (const [how, { states, events }] of [["quit", quit], ["stopped", stopped]]) {
+    assert.ok(states.some(busy), `${how}: a question and background work first`);
+    assert.deepEqual(settled(states.at(-1)), gone, how);
+    assert.deepEqual(trail(events).slice(-2), [`exit ${how === "quit" ? 1 : 0}`, "status exited"], how);
+  }
+});
+
+test("Codex: once it has quit or been stopped, its state has no questions or sub-agents left", async () => {
+  const busy = (s) => s.state === "waiting" && s.asks.length === 1 && s.background.length === 1;
+  const script = (end) => [[note("turn/started", { threadId: "main", turn: { id: "T1" } }),
+    note("turn/started", { threadId: "sub-1", turn: { id: "S1" } }), approval(7, "make deploy"), ...end]];
+  const [quit, stopped] = await Promise.all([
+    run("codex", script([gate("busy"), "exit"]), [send()], { gates: { busy } }),
+    run("codex", script([]), [send(), { c: "stop", when: busy }]),
+  ]);
+  for (const [how, { states, events }] of [["quit", quit], ["stopped", stopped]]) {
+    assert.ok(states.some(busy), `${how}: an approval and a sub-agent first`);
+    assert.deepEqual(settled(states.at(-1)), gone, how);
+    assert.deepEqual(trail(events).slice(-2), [`exit ${how === "quit" ? 1 : 0}`, "status exited"], how);
+  }
+});
+
+test("Codex: a message queued before the person stopped the turn is new work when it starts", async () => {
+  const { states, events, requests } = await run("codex", [
+    [note("turn/started", { threadId: "main", turn: { id: "T1" } }), note("turn/started", { threadId: "sub-1", turn: { id: "S1" } }), "interrupt",
+      note("turn/completed", { threadId: "main", turn: { id: "T1", status: "interrupted" } }), note("turn/completed", { threadId: "sub-1", turn: { id: "S1", status: "completed" } })],
+    [note("turn/started", { threadId: "main", turn: { id: "T2" } }), note("turn/completed", { threadId: "main", turn: { id: "T2", status: "completed" } })],
+  ], [send(), { ...send("next"), when: (s) => s.background.length === 1 }, { c: "interrupt", when: (s) => s.queued === 1 }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2), "the queued message's turn isn't the stopped one");
+  assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "go" }], [{ type: "text", text: "next" }]]);
 });
 
 test("what a question is about, in a line, for any kind of question", async () => {
