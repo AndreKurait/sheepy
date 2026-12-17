@@ -15,7 +15,7 @@ const FAKE = `#!/usr/bin/env python3
 import json, sys
 import os
 open(sys.argv[0] + ".args", "w").write(json.dumps(sys.argv[1:]))
-open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK")}))
+open(sys.argv[0] + ".env", "w").write(json.dumps({k: os.environ.get(k) for k in ("FROM_SHELL", "PATH", "SHLVL", "SSH_AUTH_SOCK", "ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR")}))
 for line in sys.stdin:
     m = json.loads(line)
     if m.get("type") == "control_request":
@@ -265,4 +265,34 @@ test("a shell that fails isn't run again at every start", async () => {
   assert.equal((await run([], env)).agentEnv.FROM_SHELL, null);
   assert.equal((await run([], env)).agentEnv.FROM_SHELL, null);
   assert.equal(runsOf(broken), 1);
+});
+
+test("a startup file that prints bytes that aren't UTF-8: the agent still gets the shell's environment", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = standIn(dir, '#!/bin/sh\nprintf "caf\\351 \\377\\n"\nexport FROM_SHELL=yes\neval "$4"\nprintf "\\376\\n"\n');
+  const { agentEnv } = await run([], { SHELL: shell, SHEEPY_SHELL_ENV: "", HOME: dir });
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+});
+
+test("a startup file that leaves a job running: the shell's environment at once, not after its 10 s", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = standIn(dir, '#!/bin/sh\nsleep 30 &\nexport FROM_SHELL=yes\neval "$4"\n');
+  const started = Date.now();
+  const { agentEnv } = await run([], { SHELL: shell, SHEEPY_SHELL_ENV: "", HOME: dir });
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.ok(Date.now() - started < 5000, `started in ${Date.now() - started} ms`);
+});
+
+test("the shell's API key and Claude Code folder aren't taken: chat mode would bill the key without asking, and log where Sheepy doesn't look", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = standIn(dir, '#!/bin/sh\nexport FROM_SHELL=yes ANTHROPIC_API_KEY=sk-from-rc CLAUDE_CONFIG_DIR="$HOME/.claude-work"\neval "$4"\n');
+  const env = { SHELL: shell, SHEEPY_SHELL_ENV: "", HOME: dir, ANTHROPIC_API_KEY: undefined, CLAUDE_CONFIG_DIR: undefined };
+  const { agentEnv } = await run([], env);
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.equal(agentEnv.ANTHROPIC_API_KEY, null);
+  assert.equal(agentEnv.CLAUDE_CONFIG_DIR, null);
+  const { env: kept } = JSON.parse(readFileSync(join(dir, ".sheepy", "shell-env.json"), "utf8"));
+  assert.equal(kept.ANTHROPIC_API_KEY, undefined, "nor kept");
+  const own = await run([], { ...env, ANTHROPIC_API_KEY: "sk-sheepy" });
+  assert.equal(own.agentEnv.ANTHROPIC_API_KEY, "sk-sheepy", "one Sheepy itself was started with stays");
 });

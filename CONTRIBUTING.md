@@ -103,7 +103,10 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   the MCP servers it starts, as in a terminal. What the shell changed is
   kept on each machine in `~/.sheepy/shell-env.json` (readable by you
   only), so the shell runs once an hour there, or again as soon as a
-  startup file changes, rather than at every start.
+  startup file changes, rather than at every start. Two variables aren't
+  taken from it: `ANTHROPIC_API_KEY`, which chat mode (`claude -p`) would
+  always bill where a terminal asks first, and `CLAUDE_CONFIG_DIR`, which
+  would put the chat's log where Sheepy doesn't look.
 - **Sub-agents** are the `agent-<id>.jsonl` logs beside a session, with the
   `.meta.json` Claude Code writes for each. Each Task call in the
   conversation links to its own.

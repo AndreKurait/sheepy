@@ -22,7 +22,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, os, subprocess, sys, threading, time
+import glob, json, os, select, subprocess, sys, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -807,6 +807,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
 # What a shell's environment has that the agent shouldn't take: its own state.
 SHELL_ONLY = {"PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "TERM", "COLUMNS", "LINES"}
+# Not taken from the shell, as before Sheepy read it. In chat mode (-p)
+# Claude Code always uses an ANTHROPIC_API_KEY, where a terminal asks first,
+# so one exported in ~/.zshrc would quietly move a subscription to API
+# billing. And with CLAUDE_CONFIG_DIR its logs go where Sheepy doesn't look.
+NOT_FROM_SHELL = {"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}
 # What the person's shell sets, kept on each machine so that a chat start
 # doesn't run their shell every time (about a second, more with slow startup
 # files). It's read again after SHELL_ENV_MAX_AGE seconds, for another $SHELL,
@@ -895,33 +900,41 @@ def keep_shell_env(shell, env):
 
 def read_shell_env(shell, timeout):
     """The environment `shell` makes as an interactive login shell, without
-    its own state (SHELL_ONLY), or None when it fails or takes over `timeout`
-    seconds."""
-    mark = "__sheepy_env_%d__" % os.getpid()
+    its own state (SHELL_ONLY) or NOT_FROM_SHELL, or None when it fails or
+    takes over `timeout` seconds. Read up to the end of the dump rather than
+    of the output, which a job a startup file leaves running keeps open; what
+    the startup files print around it may be in any encoding."""
+    mark = ("__sheepy_env_%d__" % os.getpid()).encode()
     dump = "%s -c %s" % (sh_quote(sys.executable), sh_quote(
-        "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark, mark)))
+        "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark.decode(), mark.decode())))
     try:
         p = subprocess.Popen([shell, "-i", "-l", "-c", dump], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, universal_newlines=True, start_new_session=True)
+                             stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         return None
+    out = b""
+    until = time.monotonic() + timeout
     try:
-        out, _ = p.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
+        while out.count(mark) < 2:
+            left = until - time.monotonic()
+            if left <= 0 or not select.select([p.stdout], [], [], left)[0]:
+                return None
+            more = os.read(p.stdout.fileno(), 65536)
+            if not more:
+                return None
+            out += more
+    finally:
+        p.stdout.close()
         try:
             os.killpg(p.pid, 9)
         except OSError:
             pass
         p.wait()
-        return None
-    parts = out.split(mark)
-    if len(parts) < 3:
-        return None
     try:
-        env = json.loads(parts[1])
+        env = json.loads(out.split(mark)[1].decode("utf-8"))
     except ValueError:
         return None
-    return {k: v for k, v in env.items() if k not in SHELL_ONLY and isinstance(v, str)}
+    return {k: v for k, v in env.items() if k not in SHELL_ONLY and k not in NOT_FROM_SHELL and isinstance(v, str)}
 
 
 def sh_quote(s):
