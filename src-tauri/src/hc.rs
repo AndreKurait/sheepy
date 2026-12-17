@@ -67,6 +67,44 @@ impl Out {
     }
 }
 
+/// An error herdr-core printed: one line of JSON on stderr,
+/// `{"error": {"kind", "message", "hint"}}` (its cli.rs, `fail`).
+#[derive(Debug, PartialEq, Eq)]
+pub struct CoreError {
+    pub kind: String,
+    pub message: String,
+    pub hint: String,
+}
+
+impl CoreError {
+    /// The error in `text` (herdr-core's stderr), if it is one: the whole of
+    /// it, else its last line.
+    pub fn parse(text: &str) -> Option<CoreError> {
+        let text = text.trim();
+        let last = text.lines().last().unwrap_or("");
+        [text, last].into_iter().find_map(|t| {
+            let v: serde_json::Value = serde_json::from_str(t).ok()?;
+            let e = v.get("error")?;
+            let field = |k: &str| e.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(CoreError {
+                kind: field("kind"),
+                message: field("message"),
+                hint: field("hint"),
+            })
+            .filter(|e| !e.message.is_empty())
+        })
+    }
+
+    /// In plain words for the person: what happened, then what to do.
+    pub fn words(&self) -> String {
+        if self.hint.is_empty() {
+            self.message.clone()
+        } else {
+            format!("{}; {}", self.message, self.hint)
+        }
+    }
+}
+
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
     let out = Command::new(bin())
@@ -112,7 +150,9 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
             args.extend(argv.iter().map(String::as_str));
             let out = run(&args).await?;
             if !out.ok() && out.stdout.trim().is_empty() {
-                return Err(out.stderr.trim().to_string());
+                return Err(CoreError::parse(&out.stderr)
+                    .map(|e| e.words())
+                    .unwrap_or_else(|| out.stderr.trim().to_string()));
             }
             let v: serde_json::Value = serde_json::from_str(out.stdout.trim())
                 .map_err(|e| format!("herdr-core exec answered something unexpected: {e}"))?;
@@ -187,7 +227,7 @@ pub async fn sh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fake::answer::Exec;
+    use fake::answer::{Answer, Exec, Kind};
 
     #[tokio::test]
     async fn herdr_core_is_the_tests_stand_in_and_never_the_real_one() {
@@ -255,10 +295,35 @@ mod tests {
             assert_eq!(herdr.calls(), [call]);
         }
         {
-            let _herdr = fake::Herdr::new("echo 'vps is unreachable' >&2; exit 1");
+            let herdr = fake::Herdr::answering(&Answer::error(
+                Kind::Unreachable,
+                "cannot reach vps: ssh: connect to host vps port 22: Connection refused",
+                "check that `ssh vps` logs in without a password prompt (keys or an agent)",
+            ));
             assert_eq!(
                 exec(Some("vps"), &argv, 2).await.unwrap_err(),
-                "vps is unreachable"
+                "cannot reach vps: ssh: connect to host vps port 22: Connection refused; \
+                 check that `ssh vps` logs in without a password prompt (keys or an agent)"
+            );
+            assert_eq!(herdr.calls(), [call]);
+        }
+        {
+            let _herdr = fake::Herdr::answering(&Answer::error(
+                Kind::MachineUnknown,
+                "unknown machine \"vps\"",
+                "no machines yet: hc machine add <ssh-target>",
+            ));
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "unknown machine \"vps\"; no machines yet: hc machine add <ssh-target>"
+            );
+        }
+        {
+            let _herdr = fake::Herdr::new("echo 'not herdr-core JSON' >&2; exit 1");
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "not herdr-core JSON",
+                "anything else: its words"
             );
         }
         {
