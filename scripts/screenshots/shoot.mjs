@@ -23,6 +23,7 @@ const SHOTS = {
   "chat-dark": ["chat", "dark"],
   "new-session": ["new-session", "light"],
   "viewer": ["viewer", "light"],
+  "terminal": ["terminal", "dark"],
 };
 const only = process.argv[2];
 const shots = Object.entries(SHOTS).filter(([name]) => !only || name.startsWith(only));

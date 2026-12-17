@@ -88,6 +88,49 @@ A charge that times out is retried, never declined outright.
 | 4xx | Our request is wrong |
 `;
 
+// The agent's own screen, for the Terminal view: what Claude Code draws in
+// its terminal for the end of the conversation above, `cols` wide.
+function agentScreen(cols: number) {
+  const w = Math.min(cols - 2, 100);
+  const esc = (c: string) => `\x1b[${c}m`, off = esc("0");
+  const orange = (t: string) => `${esc("38;2;215;119;87")}${t}${off}`;
+  const dim = (t: string) => `${esc("2")}${t}${off}`;
+  const bold = (t: string) => `${esc("1")}${t}${off}`;
+  const box = (lines: string[], color = dim) => [
+    color(`╭${"─".repeat(w - 2)}╮`),
+    ...lines.map((l) => `${color("│")} ${l}${" ".repeat(Math.max(0, w - 4 - l.replace(/\x1b\[[0-9;]*m/g, "").length))} ${color("│")}`),
+    color(`╰${"─".repeat(w - 2)}╯`),
+  ];
+  const removed = (t: string) => `${esc("48;2;92;34;38")}${t.padEnd(w - 8)}${off}`;
+  const added = (t: string) => `${esc("48;2;30;72;44")}${t.padEnd(w - 8)}${off}`;
+  return [
+    ...box([`${orange("✻")} Welcome to ${bold("Claude Code")}!`, "", dim("  cwd: /Users/sam/code/storefront")], orange),
+    "",
+    dim("> Looks right. Go ahead, and add a test for the double charge."),
+    "",
+    `${esc("32")}⏺${off} ${bold("Update")}(src/checkout/pay.ts)`,
+    `  ⎿  Updated ${bold("src/checkout/pay.ts")} with 1 addition and 1 removal`,
+    `       ${dim("40")}   const order = await orders.get(id);`,
+    `       ${removed("41 -   await processor.charge(order);")}`,
+    `       ${added("41 +   await withRetry(() => processor.charge(order, { idempotencyKey: order.id }));")}`,
+    `       ${dim("42")}   await orders.markPaid(order.id);`,
+    "",
+    `${esc("32")}⏺${off} ${bold("Write")}(src/checkout/retry.ts)`,
+    `  ⎿  Wrote ${bold("18")} lines to ${bold("src/checkout/retry.ts")}`,
+    "",
+    `${esc("32")}⏺${off} ${bold("Bash")}(npm test -- checkout)`,
+    `  ⎿  ${esc("32")}✓${off} src/checkout/pay.test.ts ${dim("(9 tests)")}`,
+    `     ${esc("32")}✓${off} src/checkout/retry.test.ts ${dim("(5 tests)")}`,
+    `     ${bold("Tests")}  ${esc("32")}14 passed${off} (14)`,
+    "",
+    `⏺ Done. A timed-out charge is now retried with the same key, and the new test`,
+    `  checks the processor saw ${bold("one")} charge. All 14 checkout tests pass.`,
+    "",
+    ...box([">"]),
+    dim("  ? for shortcuts"),
+  ].join("\r\n");
+}
+
 const STATS = "cpu=23\nmem_total=34359738368\nmem_used=19864223744\nuptime=413000\nload=2.1 1.8 1.6\ndisk=/|994662584320|402653184000";
 
 Object.assign(handlers, {
@@ -113,6 +156,10 @@ Object.assign(handlers, {
   herdr_holder: () => "demo",
   list_dirs: ({ folder }: any) => ({ state: "dir", path: folder, dirs: ["api", "docs-site", "storefront", "warehouse"] }),
   read_file: ({ path }: any) => ({ path, size: DOC.length, mtime: 1, text: DOC, data: null }),
+  terminal_open: ({ id, cols }: any) => {
+    const data = btoa(String.fromCharCode(...new TextEncoder().encode(agentScreen(cols))));
+    setTimeout(() => emit("pty", { id, data }), 50);
+  },
   follow: ({ id }: any) => {
     if (id === "session:t1") setTimeout(() => emit("log", {
       id, first: true, from: 0, to: CONVERSATION.length,
@@ -124,11 +171,14 @@ Object.assign(handlers, {
 localStorage.clear();
 localStorage.setItem("view", JSON.stringify({ theme }));
 localStorage.setItem("target", JSON.stringify({ kind: "session", address: "t1" }));
+// The Terminal view, chosen as the person would (kept per session).
+if (scene === "terminal") localStorage.setItem("view.term:t1", "1");
 
 // What each scene does once the window is drawn.
 const key = (k: string, mods: KeyboardEventInit = {}) => window.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, ...mods }));
 const SCENES: Record<string, () => void> = {
   chat: () => {},
+  terminal: () => {},
   "new-session": () => window.dispatchEvent(new Event("sheepy:new-session")),
   palette: () => key("k", { metaKey: true }),
   // The plan the agent named, opened from its link in the conversation.

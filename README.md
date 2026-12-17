@@ -62,6 +62,8 @@ for search. Both go in `~/.local/bin`.
   editor or tmux show up too. Read them here, or continue them in Sheepy.
 - **Search and history.** Search what was said in every session on every
   machine, and resume finished ones.
+- **The agent's own screen.** Switch a session from **Chat** to **Terminal**
+  to watch and type into the agent's terminal, live.
 - **A real terminal.** A shell opens at the bottom of the window in the
   session's folder, for anything the agent can't do on its own.
 
@@ -73,6 +75,12 @@ for search. Both go in `~/.local/bin`.
   <tr>
     <td align="center">Start a session on any machine</td>
     <td align="center">Open the files an agent mentions</td>
+  </tr>
+  <tr>
+    <td colspan="2"><img src="docs/screenshots/terminal.png" alt="The Terminal view: Claude Code's own screen for the same session, live"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center">Or switch to the agent's own terminal</td>
   </tr>
 </table>
 
