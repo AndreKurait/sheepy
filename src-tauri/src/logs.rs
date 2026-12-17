@@ -144,10 +144,11 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
-/// agent's machine; nothing without it.
+/// agent's machine (isolated, `-I`: nothing imported from the folder it's
+/// run in); nothing without it.
 const AGENTS_PY: &str = include_str!("agents.py");
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
-py=$1; shift; exec python3 -c "$py" "$@""#;
+py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
 /// the model and effort of its session's latest reply, and when it was.
@@ -587,6 +588,34 @@ mod tests {
     }
 
     use super::*;
+
+    /// agents.py may be run in any folder: none of that folder's modules
+    /// is imported in its place.
+    #[test]
+    fn agents_py_never_imports_the_folders_modules() {
+        let dir =
+            std::env::temp_dir().join(format!("sheepy-agents-isolated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("json.py"),
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .args([
+                "-c",
+                super::PYTHON,
+                "sh",
+                "import json, sys; sys.stdout.write(json.dumps('ok'))",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "\"ok\"");
+    }
 
     #[test]
     fn retries_back_off_to_a_cap_and_start_over_after_a_good_read() {

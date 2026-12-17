@@ -10,7 +10,7 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper, run with `python3 -c`: always the one this Sheepy came with.
+/// The helper, run with `python3 -I -c`: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
@@ -45,6 +45,9 @@ pub fn helper_argv(
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "python3".into(),
+        // Isolated: `-c` alone imports from the session's folder first, so a
+        // `json.py` in a cloned repository would run as the helper started.
+        "-I".into(),
         "-c".into(),
         HELPER.into(),
         format!("~/.sheepy/agents/{key}"),
@@ -498,10 +501,10 @@ mod tests {
             Some(" "),
             Some("Brie Otter"),
         );
-        assert_eq!(&argv[..2], &["python3", "-c"]);
-        assert_eq!(argv[2], HELPER);
+        assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
+        assert_eq!(argv[3], HELPER);
         assert_eq!(
-            &argv[3..],
+            &argv[4..],
             &[
                 "~/.sheepy/agents/abc12345",
                 "claude",
@@ -524,7 +527,36 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(none.len(), 7);
+        assert_eq!(none.len(), 8);
+    }
+
+    /// The helper starts in the session's folder, which may be a cloned
+    /// repository: Python run as it is mustn't import that folder's modules.
+    #[test]
+    fn the_helper_never_imports_the_session_folders_modules() {
+        let dir =
+            std::env::temp_dir().join(format!("sheepy-helper-isolated-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("json.py"),
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        )
+        .unwrap();
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        // Python and its options up to `-c`, with other code to run.
+        let code = argv.iter().position(|a| a == "-c").unwrap();
+        let out = Command::new(&argv[0])
+            .args(&argv[1..=code])
+            .arg("import json, sys; sys.stdout.write(json.dumps(sys.path[0]))")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert!(out.status.success());
+        let first: String = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(first, "", "the folder isn't on the import path");
     }
 
     #[test]
