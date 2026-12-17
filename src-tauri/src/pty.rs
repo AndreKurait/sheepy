@@ -54,13 +54,20 @@ pub fn terminal_open(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    if !valid_address(&address) {
+    let cmd = attach_command(&address)?;
+    start(to_window(app), &ptys, id, cmd, cols, rows)
+        .map_err(|e| format!("can't attach to {address}: {e}"))
+}
+
+/// `hc attach <address>`, for a view of that terminal's screen.
+fn attach_command(address: &str) -> Result<CommandBuilder, String> {
+    if !valid_address(address) {
         return Err(format!("not a terminal: {address}"));
     }
     let mut cmd = CommandBuilder::new(hc::bin());
-    cmd.args(["attach", &address]);
+    cmd.args(["attach", address]);
     cmd.env("TERM", "xterm-256color");
-    start(app, &ptys, id, cmd, cols, rows).map_err(|e| format!("can't attach to {address}: {e}"))
+    Ok(cmd)
 }
 
 /// Opens a shell in the bottom panel as `id`, `cols` by `rows`: on this
@@ -78,25 +85,24 @@ pub async fn shell_open(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    let cmd = shell_command(machine.as_deref(), cwd).await?;
+    let at = machine.as_deref().unwrap_or("this computer");
+    start(to_window(app), &ptys, id, cmd, cols, rows)
+        .map_err(|e| format!("can't open a shell on {at}: {e}"))
+}
+
+/// What shell_open runs: the login shell here, or ssh to `machine`.
+async fn shell_command(
+    machine: Option<&str>,
+    cwd: Option<String>,
+) -> Result<CommandBuilder, String> {
     let cwd = cwd.filter(|c| valid_cwd(c));
-    let mut cmd = match machine.as_deref() {
-        None => {
-            let shell = std::env::var("SHELL")
-                .ok()
-                .filter(|s| s.starts_with('/'))
-                .unwrap_or_else(|| "/bin/zsh".into());
-            let mut cmd = CommandBuilder::new(shell);
-            cmd.arg("-l");
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-            if let Some(dir) = cwd
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_dir())
-                .or(home)
-            {
-                cmd.cwd(dir);
-            }
-            cmd
-        }
+    let mut cmd = match machine {
+        None => login_shell(
+            std::env::var("SHELL").ok(),
+            std::env::var_os("HOME").map(std::path::PathBuf::from),
+            cwd.as_deref(),
+        ),
         Some(name) => {
             let out = hc::run(&["machine", "ls", "--json"]).await?;
             let list: serde_json::Value = serde_json::from_str(out.stdout.trim())
@@ -109,14 +115,43 @@ pub async fn shell_open(
     };
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    let at = machine.as_deref().unwrap_or("this computer");
-    start(app, &ptys, id, cmd, cols, rows).map_err(|e| format!("can't open a shell on {at}: {e}"))
+    Ok(cmd)
+}
+
+/// The person's login shell (`shell`, their $SHELL, when it's a path; else
+/// zsh, macOS's own), in `cwd` when that's a folder here, else in `home`.
+fn login_shell(
+    shell: Option<String>,
+    home: Option<std::path::PathBuf>,
+    cwd: Option<&str>,
+) -> CommandBuilder {
+    let shell = shell
+        .filter(|s| s.starts_with('/'))
+        .unwrap_or_else(|| "/bin/zsh".into());
+    let mut cmd = CommandBuilder::new(shell);
+    cmd.arg("-l");
+    if let Some(dir) = cwd
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or(home)
+    {
+        cmd.cwd(dir);
+    }
+    cmd
+}
+
+/// Sends a view's events to the window, as "pty".
+fn to_window(app: AppHandle) -> impl Fn(serde_json::Value) + Send + 'static {
+    move |event| {
+        let _ = app.emit("pty", event);
+    }
 }
 
 /// Runs `cmd` in a new pseudo-terminal kept as `id` (replacing one there),
-/// its output sent to the window as "pty" events until it ends.
+/// its output given to `emit` ({ id, data }, base64) until it ends ({ id,
+/// exit }).
 fn start(
-    app: AppHandle,
+    emit: impl Fn(serde_json::Value) + Send + 'static,
     ptys: &Ptys,
     id: String,
     cmd: CommandBuilder,
@@ -138,11 +173,11 @@ fn start(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     let data = base64::engine::general_purpose::STANDARD.encode(&buf[..n]);
-                    let _ = app.emit("pty", json!({ "id": tid, "data": data }));
+                    emit(json!({ "id": tid, "data": data }));
                 }
             }
         }
-        let _ = app.emit("pty", json!({ "id": tid, "exit": true }));
+        emit(json!({ "id": tid, "exit": true }));
     });
     let mut all = ptys.0.lock().unwrap();
     if let Some(mut old) = all.remove(&id) {
@@ -221,13 +256,20 @@ fn shell_quote(s: &str) -> String {
 /// What was typed in a view.
 #[tauri::command]
 pub fn terminal_input(ptys: State<'_, Ptys>, id: String, data: String) -> Result<(), String> {
+    input(&ptys, &id, &data)
+}
+
+fn input(ptys: &Ptys, id: &str, data: &str) -> Result<(), String> {
     let mut all = ptys.0.lock().unwrap();
-    let pty = all.get_mut(&id).ok_or("that terminal view is closed")?;
+    let pty = all.get_mut(id).ok_or(CLOSED)?;
     pty.writer
         .write_all(data.as_bytes())
         .map_err(|e| e.to_string())?;
     pty.writer.flush().map_err(|e| e.to_string())
 }
+
+/// What's said of a view that isn't open (any more).
+const CLOSED: &str = "that terminal view is closed";
 
 /// A view's new size.
 #[tauri::command]
@@ -237,8 +279,12 @@ pub fn terminal_resize(
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
+    resize(&ptys, &id, cols, rows)
+}
+
+fn resize(ptys: &Ptys, id: &str, cols: u16, rows: u16) -> Result<(), String> {
     let all = ptys.0.lock().unwrap();
-    let pty = all.get(&id).ok_or("that terminal view is closed")?;
+    let pty = all.get(id).ok_or(CLOSED)?;
     pty.master
         .resize(size(cols, rows))
         .map_err(|e| e.to_string())
@@ -247,7 +293,11 @@ pub fn terminal_resize(
 /// Closes a view: detaches from the session, which goes on.
 #[tauri::command]
 pub fn terminal_close(ptys: State<'_, Ptys>, id: String) {
-    if let Some(mut pty) = ptys.0.lock().unwrap().remove(&id) {
+    close(&ptys, &id);
+}
+
+fn close(ptys: &Ptys, id: &str) {
+    if let Some(mut pty) = ptys.0.lock().unwrap().remove(id) {
         let _ = pty.child.kill();
     }
 }
@@ -331,6 +381,242 @@ mod tests {
         assert_eq!((s.cols, s.rows), (10, 2));
         let s = size(120, 40);
         assert_eq!((s.cols, s.rows), (120, 40));
+    }
+
+    /// The events a view sends, as they come.
+    struct Events(std::sync::mpsc::Receiver<serde_json::Value>);
+
+    fn events() -> (impl Fn(serde_json::Value) + Send + 'static, Events) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            move |event| {
+                let _ = tx.send(event);
+            },
+            Events(rx),
+        )
+    }
+
+    impl Events {
+        /// The next event, waiting for it (at most 10 s, then the test fails).
+        fn next(&self) -> serde_json::Value {
+            self.0
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the view sent nothing more")
+        }
+
+        /// What the view shows, decoded, from now until it has shown `text`.
+        fn shown_until(&self, id: &str, text: &str) -> String {
+            let mut shown = String::new();
+            while !shown.contains(text) {
+                let event = self.next();
+                assert_eq!(event["id"], id);
+                assert_eq!(event.get("exit"), None, "ended before {text:?}: {shown:?}");
+                let data = event["data"].as_str().unwrap();
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                shown.push_str(&String::from_utf8_lossy(&bytes));
+            }
+            shown
+        }
+
+        /// Waits for the view to say its program ended.
+        fn ended(&self, id: &str) {
+            loop {
+                let event = self.next();
+                if event.get("exit").is_some() {
+                    assert_eq!(event, json!({ "id": id, "exit": true }));
+                    return;
+                }
+            }
+        }
+    }
+
+    fn size_of(ptys: &Ptys, id: &str) -> (u16, u16) {
+        let s = ptys.0.lock().unwrap()[id].master.get_size().unwrap();
+        (s.cols, s.rows)
+    }
+
+    #[test]
+    fn a_view_shows_its_terminal_takes_what_is_typed_and_resizes_until_closed() {
+        // hc attach as the stand-in: it says what it attached to, then
+        // prints back the line it's typed.
+        let herdr = hc::fake::Herdr::new(
+            r#"printf 'attached to %s\n' "$2"; read line; printf 'typed %s\n' "$line"; read wait"#,
+        );
+        let ptys = Ptys::default();
+        let (emit, events) = events();
+        let cmd = attach_command("devdesk/t7").unwrap();
+        start(emit, &ptys, "v1".into(), cmd, 80, 24).unwrap();
+        assert_eq!(
+            events.shown_until("v1", "attached to devdesk/t7\r\n"),
+            "attached to devdesk/t7\r\n"
+        );
+        assert_eq!(herdr.calls(), ["attach devdesk/t7"]);
+        input(&ptys, "v1", "hello\r").unwrap();
+        // The terminal echoes what's typed, then the program answers.
+        assert_eq!(
+            events.shown_until("v1", "typed hello\r\n"),
+            "hello\r\ntyped hello\r\n"
+        );
+        assert_eq!(size_of(&ptys, "v1"), (80, 24));
+        resize(&ptys, "v1", 120, 40).unwrap();
+        assert_eq!(size_of(&ptys, "v1"), (120, 40));
+        resize(&ptys, "v1", 0, 0).unwrap();
+        assert_eq!(size_of(&ptys, "v1"), (10, 2), "kept sane");
+        close(&ptys, "v1");
+        events.ended("v1");
+        assert!(ptys.0.lock().unwrap().is_empty());
+        assert_eq!(input(&ptys, "v1", "x").unwrap_err(), CLOSED);
+        assert_eq!(resize(&ptys, "v1", 80, 24).unwrap_err(), CLOSED);
+        close(&ptys, "v1");
+    }
+
+    #[test]
+    fn a_view_opened_again_under_its_id_replaces_the_one_there() {
+        let ptys = Ptys::default();
+        let (emit_old, old) = events();
+        let mut first = CommandBuilder::new("sh");
+        first.args(["-c", "echo first; read line"]);
+        start(emit_old, &ptys, "v1".into(), first, 80, 24).unwrap();
+        assert_eq!(old.shown_until("v1", "first\r\n"), "first\r\n");
+        let (emit_new, new) = events();
+        let mut second = CommandBuilder::new("sh");
+        second.args(["-c", "echo second; read line; echo got $line"]);
+        start(emit_new, &ptys, "v1".into(), second, 80, 24).unwrap();
+        // The first one's program is ended while the second still waits for its line.
+        old.ended("v1");
+        assert_eq!(new.shown_until("v1", "second\r\n"), "second\r\n");
+        input(&ptys, "v1", "x\r").unwrap();
+        assert_eq!(new.shown_until("v1", "got x\r\n"), "x\r\ngot x\r\n");
+        new.ended("v1");
+        assert_eq!(ptys.0.lock().unwrap().len(), 1, "one view under the id");
+        close(&ptys, "v1");
+    }
+
+    #[test]
+    fn a_view_attaches_only_to_a_terminal_address() {
+        let herdr = hc::fake::Herdr::new("");
+        let cmd = attach_command("devdesk/t7").unwrap();
+        assert_eq!(
+            cmd.get_argv(),
+            &[
+                herdr.dir().join("herdr-core").into_os_string(),
+                "attach".into(),
+                "devdesk/t7".into()
+            ]
+        );
+        assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
+        for bad in ["t7; rm -rf /", "--help", ""] {
+            assert_eq!(
+                attach_command(bad).err(),
+                Some(format!("not a terminal: {bad}"))
+            );
+        }
+        assert_eq!(herdr.calls(), Vec::<String>::new(), "nothing run");
+    }
+
+    /// `machine ls --json` as herdr-core answers it (its schema's MachineView).
+    fn machines_answer() -> String {
+        json!({ "machines": [
+            { "name": "devdesk", "target": "me@devdesk.example.com:2222", "id": "m1",
+              "host": "devdesk.example.com", "version": "0.1.21", "state": "connected" },
+        ]})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_shell_on_a_machine_is_ssh_to_the_target_herdr_core_keeps() {
+        let herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+        let cmd = shell_command(Some("devdesk"), Some("/srv/my api".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            cmd.get_argv(),
+            &[
+                "ssh",
+                "-t",
+                "-p",
+                "2222",
+                "--",
+                "me@devdesk.example.com",
+                r#"cd -- '/srv/my api' 2>/dev/null; exec "${SHELL:-sh}" -l"#
+            ]
+            .map(std::ffi::OsString::from)
+        );
+        assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
+        assert_eq!(cmd.get_env("COLORTERM"), Some("truecolor".as_ref()));
+        // A folder that isn't an absolute path is left out: its home.
+        let home = shell_command(Some("devdesk"), Some("srv".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            home.get_argv(),
+            &["ssh", "-t", "-p", "2222", "--", "me@devdesk.example.com"]
+                .map(std::ffi::OsString::from)
+        );
+        assert_eq!(herdr.calls(), ["machine ls --json", "machine ls --json"]);
+    }
+
+    #[tokio::test]
+    async fn a_shell_on_a_machine_herdr_core_doesnt_know_says_so() {
+        {
+            let _herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+            let err = shell_command(Some("elsewhere"), None).await.err();
+            assert_eq!(err.as_deref(), Some("no ssh target for elsewhere"));
+        }
+        {
+            // herdr-core's errors are JSON on stderr (its guide, `hc --help`).
+            let _herdr = hc::fake::Herdr::new(
+                r#"echo '{"error":{"hint":"see `hc --help`","kind":"usage","message":"no core"}}' >&2; exit 2"#,
+            );
+            let err = shell_command(Some("devdesk"), None).await.err();
+            assert_eq!(
+                err.as_deref(),
+                Some(
+                    r#"can't list the machines: {"error":{"hint":"see `hc --help`","kind":"usage","message":"no core"}}"#
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_shell_here_is_the_login_shell_in_the_folder_else_home() {
+        let dir = std::env::temp_dir().join(format!(
+            "sheepy-pty-{}-a_shell_here_is_the_login_shell",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let home = std::path::PathBuf::from("/home/me");
+        let cmd = login_shell(Some("/bin/bash".into()), Some(home.clone()), dir.to_str());
+        assert_eq!(
+            cmd.get_argv(),
+            &["/bin/bash", "-l"].map(std::ffi::OsString::from)
+        );
+        assert_eq!(cmd.get_cwd(), Some(&dir.clone().into_os_string()));
+        let missing = dir.join("gone");
+        let cmd = login_shell(
+            Some("/bin/bash".into()),
+            Some(home.clone()),
+            missing.to_str(),
+        );
+        assert_eq!(
+            cmd.get_cwd(),
+            Some(&home.clone().into_os_string()),
+            "not there: home"
+        );
+        let cmd = login_shell(Some("bash".into()), None, None);
+        assert_eq!(
+            cmd.get_argv(),
+            &["/bin/zsh", "-l"].map(std::ffi::OsString::from),
+            "not a path: zsh"
+        );
+        assert_eq!(cmd.get_cwd(), None);
+        assert_eq!(
+            login_shell(None, Some(home), None).get_argv()[0],
+            std::ffi::OsString::from("/bin/zsh")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A program run in a pseudo-terminal the way a view runs hc attach:
