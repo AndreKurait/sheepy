@@ -288,9 +288,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     seq = [0]
 
     def send(obj):
-        with out_lock:
-            p.stdin.write(json.dumps(obj) + "\n")
-            p.stdin.flush()
+        to_agent(h, p, out_lock, obj)
 
     # Our MCP requests waiting for their answer: request id -> (what, server).
     mcp_asked = {}
@@ -316,13 +314,9 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             rechecks[0] = 0
         control("mcp_status", track=("status", None))
 
-    try:
-        init = control("initialize", hooks=None)
-    except OSError:
-        # It quit before its first message: its last words are why.
-        h.set(state="starting", session=None if fork else resume)
-        h.set(state="exited", **ended(h, p, last_words(p)))
-        return
+    # An agent already gone takes nothing (to_agent): the loop below sees it
+    # ended, and its last words are why.
+    init = control("initialize", hooks=None)
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     naming = {"named": False, "asked": False, "done": False}
@@ -439,7 +433,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
-    threading.Thread(target=errors, daemon=True).start()
+    heard = threading.Thread(target=errors, daemon=True)
+    heard.start()
     say("Sheepy runs Claude Code here%s. Open it in a terminal from Sheepy to use it here." % (" (session %s)" % resume if resume else ""))
 
     # Claude Code quitting is noticed at once, not at the next message:
@@ -498,7 +493,28 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             h.emit("error", text="the agent stopped taking input: %s" % e)
             break
     stop(p)
+    heard.join(2)  # all it said, before saying why it ended
     h.set(state="exited", **ended(h, p, said[0]))
+
+
+def to_agent(h, p, lock, obj):
+    """A line to the agent. When it has quit (its input is gone), nothing
+    more: the helper notices it ended and says why, in its own words when
+    it said any. One that's still running but won't take input is an error,
+    as before."""
+    try:
+        with lock:
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+    except (BrokenPipeError, ValueError):  # ValueError: its input closed here
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        if p.poll() is None:
+            raise
+        if h.state.get("state") != "starting":
+            h.emit("error", text="%s quit" % ("Codex" if h.agent == "codex" else "Claude Code"))
 
 
 def ended(h, p, why):
@@ -508,16 +524,6 @@ def ended(h, p, why):
         return {}
     code = p.poll()
     return {"error": why or ("it quit as it started (exit code %s)" % code if code is not None else "it didn't start")}
-
-
-def last_words(p):
-    """What an agent that quit at once said last on stderr (read to its end)."""
-    try:
-        p.wait(timeout=5)
-        lines = [l.strip() for l in p.stderr.read().splitlines() if l.strip()]
-    except Exception:
-        return None
-    return lines[-1][:500] if lines else None
 
 
 def stop(p):
@@ -582,9 +588,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     refused = [None]  # why Codex wouldn't start or resume the thread
 
     def write(obj):
-        with out_lock:
-            p.stdin.write(json.dumps(obj) + "\n")
-            p.stdin.flush()
+        to_agent(h, p, out_lock, obj)
 
     seq_lock = threading.Lock()
 
@@ -725,20 +729,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 h.emit("notice", text=line[:500])
 
     threading.Thread(target=read, daemon=True).start()
-    said_all = threading.Thread(target=errors, daemon=True)
-    said_all.start()
-    try:
-        request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
-    except OSError:
-        # It quit before its first message: its last words (all read once it's gone) are why.
-        try:
-            p.wait(timeout=5)
-        except Exception:
-            pass
-        said_all.join(2)
-        h.set(state="starting", session=None if fork else resume)
-        h.set(state="exited", **ended(h, p, refused[0] or said[0]))
-        return
+    heard = threading.Thread(target=errors, daemon=True)
+    heard.start()
+    request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     say("Sheepy runs Codex here%s. Open it in a terminal from Sheepy to use it here." % (" (thread %s)" % resume if resume else ""))
@@ -808,6 +801,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             h.emit("error", text="Codex stopped taking input: %s" % e)
             break
     stop(p)
+    heard.join(2)  # all it said, before saying why it ended
     h.set(state="exited", **ended(h, p, refused[0] or said[0]))
 
 

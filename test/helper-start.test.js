@@ -3,7 +3,7 @@
 // session in a terminal straight away instead of waiting 20 s (issue #43).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,6 +63,23 @@ test("Codex quitting as it starts: exited at once, its last words the reason", a
   assert.ok(ended);
 });
 
+test("Codex gone before the helper's first request: still its own words, not a broken pipe", async () => {
+  // Quits at once, before anything's sent to it, a few times over: the race CI hit.
+  for (let i = 0; i < 5; i++) {
+    const { state, ended } = await start("codex", `#!/bin/sh\nexec 0<&-\necho "codex: bad config at ~/.codex/config.toml" >&2\nexit 1\n`);
+    assert.equal(state?.state, "exited");
+    assert.equal(state.error, "codex: bad config at ~/.codex/config.toml", `try ${i + 1}`);
+    assert.ok(ended);
+  }
+});
+
+test("Claude Code quitting as it starts with a word on stderr: that's the reason", async () => {
+  for (let i = 0; i < 3; i++) {
+    const { state } = await start("claude", `#!/bin/sh\necho "error: unknown option --input-format" >&2\nexit 1\n`);
+    assert.equal(state?.error, "error: unknown option --input-format", `try ${i + 1}`);
+  }
+});
+
 test("Claude Code quitting as it starts, silently: exited at once, with its exit code", async () => {
   const { state, ms, ended } = await start("claude", `#!/bin/sh\nexit 3\n`, ["--resume", "0412402d-2239-43de-b2a4-2e360538da88"]);
   assert.equal(state?.state, "exited");
@@ -97,5 +114,46 @@ for (const agent of ["claude", "codex"]) {
     assert.equal(state.error, `${agent}: not signed in`);
     assert.ok(ms < 4000, `took ${ms} ms`);
     assert.ok(ended);
+  });
+}
+
+// The race itself, every time: an agent that's gone (its input closed) by
+// the helper's first request, its words still on its stderr. The helper is
+// run with Popen replaced by such a process.
+const GONE = `
+import importlib.util, io, json, os, sys
+spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
+agent = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(agent)
+
+class Gone(io.StringIO):
+    def write(self, _):
+        raise BrokenPipeError(32, "Broken pipe")
+    def flush(self):
+        raise BrokenPipeError(32, "Broken pipe")
+
+class Quit:
+    def __init__(self, *a, **k):
+        self.stdin = Gone()
+        self.stdout = io.StringIO("")
+        self.stderr = io.StringIO(sys.argv[4] + "\\n")
+    def poll(self): return 1
+    def wait(self, timeout=None): return 1
+    def terminate(self): pass
+    def kill(self): pass
+
+agent.subprocess.Popen = Quit
+h = agent.Helper(sys.argv[2], sys.argv[3])
+run = agent.run_codex if sys.argv[3] == "codex" else agent.run_claude
+run(h, sys.argv[2], sys.argv[3], "0412402d-2239-43de-b2a4-2e360538da88", None, None)
+print(json.dumps(h.state))
+`;
+for (const [agent, said] of [["codex", "codex: not signed in; run codex login"], ["claude", "error: unknown option --input-format"]]) {
+  test(`${agent === "codex" ? "Codex" : "Claude Code"} already gone at the first request: its own words, every time`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "sheepy-race-"));
+    const out = execFileSync("python3", ["-c", GONE, HELPER, join(dir, "agent"), agent, said], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const state = JSON.parse(out.trim().split("\n").pop());
+    assert.equal(state.state, "exited");
+    assert.equal(state.error, said);
   });
 }
