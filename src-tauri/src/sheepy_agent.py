@@ -28,7 +28,7 @@
 #                           [--model <m>] [--effort <e>]
 #
 # Python 3.7 and the standard library only, like agents.py.
-import glob, json, os, select, stat, subprocess, sys, tempfile, threading, time
+import glob, json, os, pwd, select, stat, subprocess, sys, tempfile, threading, time
 
 POLL = 0.15
 # This helper's version, in its state: Sheepy restarts an idle session's
@@ -969,7 +969,7 @@ def shell_env(cwd, timeout=10):
     can't be had (no shell, or one that failed or took too long)."""
     if os.environ.get("SHEEPY_SHELL_ENV") == "0":
         return None
-    shell = os.environ.get("SHELL") or ""
+    shell = os.environ.get("SHELL") or login_shell()
     if not shell or not os.path.exists(shell):
         return None
     # Sheepy passes "." and starts the helper in the folder: key by where that is.
@@ -985,6 +985,16 @@ def shell_env(cwd, timeout=10):
         stamp.update(startup_stamp(zsh_files(env.get("ZDOTDIR"))))  # as ~/.zshenv set it
         keep_shell_env(shell, folder, stamp, env)
     return env or None
+
+
+def login_shell():
+    """The person's login shell from the account database, for a start whose
+    environment has no $SHELL (a launchd job's: it sets only what its plist
+    lists, so ~/.toolbox/bin and the rest of the shell's PATH were never read)."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_shell
+    except (KeyError, OSError):
+        return ""
 
 
 def startup_paths():

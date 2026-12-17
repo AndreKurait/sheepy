@@ -103,7 +103,8 @@ herdr-core, and a React window (`src/`) draws the chat in macOS's own WebKit.
   first, then `follow --wait`, which returns as soon as new lines are written
   (a plain `tail` every two seconds without encontra, and for Codex).
 - **The agent's environment**: a chat session's agent starts with what
-  your own shell sets (`$SHELL -i -l`), so what `~/.zshrc` or `~/.bashrc`
+  your own shell sets (`$SHELL -i -l`, or the account's login shell when
+  `$SHELL` is unset, as for a Sheepy started by launchd), so what `~/.zshrc` or `~/.bashrc`
   puts on PATH (node from a version manager, say) is there for it and for
   the MCP servers it starts, as in a terminal. What the shell changed is
   kept for each folder for an hour, so the shell doesn't run at every
