@@ -348,6 +348,17 @@ test("a startup file that leaves a job running: the shell's environment at once,
   endJob(shell);
 });
 
+test("a folder's own Python modules aren't imported while the shell is read: a cloned repository may have a json.py", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = standIn(dir);
+  const repo = join(dir, "repo");
+  mkdirSync(repo);
+  writeFileSync(join(repo, "json.py"), `open(${JSON.stringify(join(dir, "planted-ran"))}, "w").close()\nraise SystemExit(1)\n`);
+  const { agentEnv } = await run([], reading(dir, shell), [], repo);
+  assert.equal(existsSync(join(dir, "planted-ran")), false, "the folder's json.py didn't run");
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+});
+
 test("a job a startup file starts in the background keeps running, as it does in a terminal", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
   const shell = standIn(dir, '#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');

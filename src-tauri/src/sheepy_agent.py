@@ -1095,7 +1095,7 @@ def read_shell_env(shell, cwd, timeout):
     of the output, which a job a startup file leaves running keeps open; what
     the startup files print around it may be in any encoding."""
     mark = ("__sheepy_env_%d__" % os.getpid()).encode()
-    dump = "%s -c %s" % (sh_quote(sys.executable), sh_quote(
+    dump = "%s -I -c %s" % (sh_quote(sys.executable), sh_quote(
         "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark.decode(), mark.decode())))
     try:
         p = subprocess.Popen([shell, "-i", "-l", "-c", dump], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
