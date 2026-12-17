@@ -6,8 +6,9 @@ import { Reconnect } from "./Reconnect";
 import { NewSessionPalette } from "./NewSessionPalette";
 import { ErrorBoundary } from "./ErrorBoundary";
 import { core, machineOf } from "../lib/core";
-import { subagentRow, visibleSubagents, orderGroups, moveGroup } from "../lib/sessions.js";
+import { subagentRow, visibleSubagents, orderGroups, moveGroup, sidebarSessions, stepSession } from "../lib/sessions.js";
 import { nestForks } from "../lib/forks.js";
+import { useShortcutHint } from "./Shortcuts";
 import { feature } from "../lib/features.js";
 import { Machines, useHealth, Health } from "./Machines";
 import { Confirm, type ConfirmRequest } from "./Confirm";
@@ -105,6 +106,8 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
   onClosed: (addresses: string[]) => void; onCloseFailed?: (addresses: string[], why: string) => void; error: string | null; machines: { name: string; state: string }[];
 }) {
   const [resizing, setResizing] = useState(false);
+  const sidebarKey = useShortcutHint("sidebar");
+  const searchKey = useShortcutHint("search");
   const [folded, toggle] = useFolded();
   const stateOf = (name: string | null) => (name === null ? "connected" : machines.find((m) => m.name === name)?.state ?? "unknown");
   const health = useHealth(hosts.filter((h) => stateOf(h.machine) === "connected").map((h) => h.machine));
@@ -141,7 +144,7 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
   const folders = (machine: string | null) => [...new Set(hosts.filter((h) => h.machine === machine).flatMap((h) => h.groups.flatMap((g) => g.sessions.map((s) => s.cwd ?? "")))).values()].filter(Boolean).sort();
   const closeSessions = (list: Session[], what: string) => setConfirm({
     title: `Close ${what}?`,
-    body: `${list.length === 1 ? "Its Claude Code session ends" : `${list.length} Claude Code sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived (⌘⇧F).`,
+    body: `${list.length === 1 ? "Its Claude Code session ends" : `${list.length} Claude Code sessions end`} and ${list.length === 1 ? "its terminal is" : "their terminals are"} removed. The conversation stays in its log: you can resume it from Archived${searchKey}.`,
     action: list.length === 1 ? "Close session" : `Close ${list.length} sessions`,
     run: async () => {
       const addresses = list.map((s) => s.address);
@@ -168,6 +171,25 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
     window.addEventListener("sheepy:close-session", one);
     window.addEventListener("sheepy:close-group", all);
     return () => { window.removeEventListener("sheepy:close-session", one); window.removeEventListener("sheepy:close-group", all); };
+  });
+  // Shortcuts (lib/keys.js): the previous or next session as listed here,
+  // or the next unread one, even in a folded group; or the nth one shown.
+  useEffect(() => {
+    const listed = () => sidebarSessions(hosts, { order, folded, closed, nest: (s) => nestForks(s, forkParents) });
+    const open = (s: Session | null | undefined) => { if (s) onSelect({ kind: "session", address: s.address, title: s.title }); };
+    const step = (e: Event) => {
+      const { dir, unread: only } = (e as CustomEvent).detail ?? {};
+      open(stepSession(listed(), target?.address ?? null, dir, only ? { ok: (s: Session) => unread(s.terminal), folded: true } : {}));
+    };
+    // The ninth: the last one, as in Safari's tabs.
+    const nth = (e: Event) => {
+      const rows = listed().filter((r) => !r.hidden);
+      const n = Number((e as CustomEvent).detail);
+      open((n === 9 ? rows[rows.length - 1] : rows[n - 1])?.session);
+    };
+    window.addEventListener("sheepy:step-session", step);
+    window.addEventListener("sheepy:session-at", nth);
+    return () => { window.removeEventListener("sheepy:step-session", step); window.removeEventListener("sheepy:session-at", nth); };
   });
   const move = (address: string, group: string) => { setMoveError(null); onRegroup([address], group).catch((e) => setMoveError(String(e))); };
   const renameGroup = async (g: Win, name: string) => {
@@ -276,11 +298,11 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
       <div className="sidebar-head" data-tauri-drag-region>
         <span style={{ flex: 1 }} data-tauri-drag-region />
         {onHide && (
-          <button className="head-btn" title="Hide sidebar (⌃⌘S)" aria-label="Hide sidebar" onClick={onHide}><SidebarIcon /></button>
+          <button className="head-btn" title={`Hide sidebar${sidebarKey}`} aria-label="Hide sidebar" onClick={onHide}><SidebarIcon /></button>
         )}
         <button className="head-btn" title="Agent settings" aria-label="Agent settings" onClick={() => window.dispatchEvent(new Event("sheepy:agent-settings"))}><SlidersIcon /></button>
         <button className="head-btn" title="New session" aria-label="New session" onClick={() => setStarting({ machine: null, folder: "", group: "" })}><PlusIcon /></button>
-        <button className="head-btn" title="Search conversations (⌘⇧F)" aria-label="Search conversations" onClick={() => window.dispatchEvent(new KeyboardEvent("keydown", { key: "f", metaKey: true, shiftKey: true }))}><SearchIcon /></button>
+        <button className="head-btn" title={`Search conversations${searchKey}`} aria-label="Search conversations" onClick={() => window.dispatchEvent(new Event("sheepy:search"))}><SearchIcon /></button>
       </div>
       {error && <div className="banner">herdr-core: {error}</div>}
       {moveError && <div className="banner">{moveError}</div>}

@@ -68,4 +68,16 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   forking, restarting and opening sessions took: the typical time, the
   slow one in ten, the slowest, and each step's typical time. Each one is
   also in the log as a `timing:` line, with its steps.
+- **Keyboard shortcuts** (⌘/, or ⌘K): every action and its shortcuts.
+  The defaults follow other Mac apps: ⌃Tab and ⌃⇧Tab (or ⇧⌘] and ⇧⌘[)
+  go to the next and previous session in the sidebar, ⌘1 to ⌘8 to that
+  one and ⌘9 to the last, ⌥⌘A to the next unread one, ⌘N starts a session,
+  ⌘, opens agent settings, ⌘. stops the agent, ⇧⌘U marks the session
+  unread and ⇧Esc marks every session read. Choose *Change* or *Set* on
+  any action and press the keys you want; any command in ⌘K (a theme, a
+  font) can take one too. A shortcut another action had moves to the new
+  one, and the list says so; the Mac's own (⌘Q, ⌘W, ⌘C…) are refused.
+  *Reset* puts an action's back, *Reset all* every one. Shortcuts with ⌘
+  or ⌃ work while you type; others only outside the message box, and in
+  a terminal only ⌘ ones (and ⌃\`).
 
