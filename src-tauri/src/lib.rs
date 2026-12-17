@@ -427,20 +427,37 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// Prints the answer after SHEEPY-PATH:, or nothing.
 const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "${SHELL:-/bin/sh}" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
+/// The programs found so far, by machine and name, for the whole app. In
+/// tests, for the test's thread only, so one test's answers don't leak
+/// into another's.
+fn found_programs<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static FOUND: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+            std::sync::OnceLock::new();
+        f(&mut FOUND.get_or_init(Default::default).lock().unwrap())
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static FOUND: std::cell::RefCell<std::collections::HashMap<String, String>> =
+                Default::default();
+        }
+        FOUND.with(|found| f(&mut found.borrow_mut()))
+    }
+}
+
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
 async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
-    static FOUND: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
-        std::sync::OnceLock::new();
-    let cache = FOUND.get_or_init(Default::default);
     let program = agent.program();
     let key = format!("{}\u{0}{program}", machine.unwrap_or(""));
-    let cached = cache.lock().unwrap().get(&key).cloned();
+    let cached = found_programs(|found| found.get(&key).cloned());
     let path = match cached {
         Some(p) => p,
         None => match find_program(machine, program).await {
             Some(p) => {
-                cache.lock().unwrap().insert(key, p.clone());
+                found_programs(|found| found.insert(key, p.clone()));
                 p
             }
             None => program.into(),
@@ -469,7 +486,7 @@ async fn ssh_hosts() -> Vec<String> {
         set.spawn(async move {
             let out = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                tokio::process::Command::new("ssh")
+                hc::local_command("ssh")
                     .args(["-G", "--", &host])
                     .stdin(std::process::Stdio::null())
                     .output(),
@@ -538,7 +555,7 @@ fn is_git_host(name: &str, user: Option<&str>, hostname: Option<&str>) -> bool {
 /// Every `Host` name in ~/.ssh/config and the files it includes, without
 /// wildcards or negations.
 fn config_hosts() -> Vec<String> {
-    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+    let Some(home) = hc::home() else {
         return vec![];
     };
     let mut seen = std::collections::BTreeSet::new();
@@ -1286,7 +1303,7 @@ async fn start_session(
         .filter(|f| !f.is_empty())
         .or_else(|| {
             if machine.is_none() {
-                std::env::var("HOME").ok()
+                hc::home().and_then(|h| h.to_str().map(String::from))
             } else {
                 None
             }
@@ -1569,8 +1586,8 @@ async fn save_image(machine: Option<String>, ext: String, data: String) -> Resul
     let name = format!("pasted-{stamp}.{ext}");
     match machine.as_deref() {
         None => {
-            let home = std::env::var("HOME").map_err(|_| "no home folder".to_string())?;
-            let dir = std::path::Path::new(&home).join(".sheepy").join("images");
+            let home = hc::home().ok_or("no home folder")?;
+            let dir = home.join(".sheepy").join("images");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(&name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -1732,7 +1749,7 @@ async fn machine_login(machine: String) -> Result<String, String> {
         return Err("not a machine name".into());
     }
     let bin = hc::bin();
-    let run = tokio::process::Command::new("script")
+    let run = hc::local_command("script")
         .args(["-q", "/dev/null"])
         .arg(&bin)
         .args(["machine", "login", &machine])
@@ -2257,10 +2274,13 @@ mod tests {
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
         let out = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
-        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert_eq!((out.code, out.stdout.as_str()), (0, "stopped\n"));
         let _ = child.wait().await;
-        let gone = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
-        assert_eq!((gone.code, gone.stdout.trim()), (0, "gone"));
+        // Not the pid just reaped, which another process may have now: one
+        // no process can have (beyond Linux's and macOS's largest).
+        let none = i32::MAX.to_string();
+        let gone = hc::sh(None, STOP, &[&none, "sleep"], 20).await.unwrap();
+        assert_eq!((gone.code, gone.stdout.as_str()), (0, "gone\n"));
     }
 
     #[test]
@@ -2306,9 +2326,7 @@ mod tests {
 
     #[test]
     fn the_program_is_found_as_a_file_not_a_function() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = hc::fake::Folder::new();
         let exe = dir.join("codex");
         // Not executable yet: it must not be taken for the program.
         std::fs::write(&exe, "").unwrap();
@@ -2331,7 +2349,34 @@ mod tests {
             program_path(&run(dir.to_str().unwrap()), "codex").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program found is remembered, for this test's thread only: another
+    /// test (thread) asks its own stand-in again.
+    #[tokio::test]
+    async fn programs_found_are_remembered_per_test() {
+        let here = hc::fake::Herdr::answering(
+            &hc::fake::answer::Exec::exited(0, "SHEEPY-PATH:/x/codex\n", "").answer(),
+        );
+        assert_eq!(agent_argv(Some("vps"), Agent::Codex).await, ["/x/codex"]);
+        assert_eq!(agent_argv(Some("vps"), Agent::Codex).await, ["/x/codex"]);
+        assert_eq!(here.calls().len(), 1, "asked once");
+        let there = std::thread::spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let herdr = hc::fake::Herdr::answering(
+                    &hc::fake::answer::Exec::exited(0, "SHEEPY-PATH:/y/codex\n", "").answer(),
+                );
+                let argv = agent_argv(Some("vps"), Agent::Codex).await;
+                (argv, herdr.calls().len())
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(there, (vec!["/y/codex".to_string()], 1));
     }
 
     #[test]
@@ -2441,7 +2486,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_dirs_on_this_computer() {
-        let base = std::env::temp_dir().join(format!("sheepy-dirs-{}", std::process::id()));
+        let home = hc::fake::Home::new();
+        let base = hc::fake::Folder::new();
         std::fs::create_dir_all(base.join("alpha")).unwrap();
         std::fs::create_dir_all(base.join("with space")).unwrap();
         std::fs::create_dir_all(base.join(".hidden")).unwrap();
@@ -2461,9 +2507,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file["state"], "file");
-        let home = list_dirs(None, "~".into()).await.unwrap();
-        assert_eq!(home["path"], std::env::var("HOME").unwrap());
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(home.join("code")).unwrap();
+        let listed = list_dirs(None, "~".into()).await.unwrap();
+        assert_eq!(
+            listed,
+            serde_json::json!({"path": home.to_str().unwrap(), "state": "dir", "dirs": [".tmp", "code"]})
+        );
     }
 
     #[test]
@@ -2486,24 +2535,27 @@ mod tests {
 
     #[tokio::test]
     async fn folder_state_on_this_computer() {
-        let home = std::env::var("HOME").unwrap();
+        let fake = hc::fake::Home::new();
+        let home = fake.to_str().unwrap().to_string();
         assert_eq!(
             folder_state_on(None, "~").await.unwrap(),
             ("dir".into(), home.clone())
         );
-        let missing = format!("/tmp/sheepy-no-such-folder-{}", std::process::id());
-        assert_eq!(folder_state_on(None, &missing).await.unwrap().0, "missing");
-        let file = format!("/tmp/sheepy-a-file-{}", std::process::id());
-        std::fs::write(&file, "x").unwrap();
-        assert_eq!(folder_state_on(None, &file).await.unwrap().0, "file");
-        let _ = std::fs::remove_file(&file);
-        let spaced = format!("~/sheepy no such folder {}", std::process::id());
-        let (state, path) = folder_state_on(None, &spaced).await.unwrap();
-        assert_eq!(state, "missing");
+        let missing = fake.join("no such folder");
+        let missing = missing.to_str().unwrap();
         assert_eq!(
-            path,
-            format!("{home}/sheepy no such folder {}", std::process::id())
+            folder_state_on(None, missing).await.unwrap(),
+            ("missing".into(), missing.into())
         );
+        let file = fake.write("a-file", "x");
+        let file = file.to_str().unwrap();
+        assert_eq!(
+            folder_state_on(None, file).await.unwrap(),
+            ("file".into(), file.into())
+        );
+        let (state, path) = folder_state_on(None, "~/no such folder").await.unwrap();
+        assert_eq!(state, "missing");
+        assert_eq!(path, format!("{home}/no such folder"));
     }
 
     #[test]
@@ -2590,26 +2642,20 @@ mod tests {
 
     #[test]
     fn a_login_shell_whose_startup_files_reset_its_arguments_still_finds_the_program() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-set-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("claude");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
         let shell = dir.join("resets");
         // A login shell whose startup files run `set --`, and whose PATH has claude.
-        std::fs::write(
+        hc::fake::write_program(
             &shell,
-            format!(
+            &format!(
                 "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
                 bin.display()
             ),
-        )
-        .unwrap();
-        for f in [&exe, &shell] {
-            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-        }
+        );
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
@@ -2624,31 +2670,24 @@ mod tests {
             program_path(&found, "claude").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_login_shell_without_whence_or_type_p_still_finds_the_program() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-dash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("codex");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
         let shell = dir.join("dashlike");
         // A login shell like dash: no whence, no type -P; its PATH has codex.
-        std::fs::write(
+        hc::fake::write_program(
             &shell,
-            format!(
+            &format!(
                 "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
                 bin.display()
             ),
-        )
-        .unwrap();
-        for f in [&exe, &shell] {
-            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-        }
+        );
         let out = std::process::Command::new("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
@@ -2663,7 +2702,6 @@ mod tests {
             program_path(&found, "codex").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

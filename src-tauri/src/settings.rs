@@ -132,20 +132,10 @@ mod tests {
 
     #[tokio::test]
     async fn saving_keeps_a_backup_and_refuses_what_wouldnt_parse() {
-        let home = std::env::temp_dir().join(format!("sheepy-settings-{}", std::process::id()));
-        std::fs::create_dir_all(home.join(".codex")).unwrap();
-        std::fs::write(home.join(".codex/config.toml"), "model = \"a\"\n").unwrap();
-        let script = |inner: &str| format!("HOME='{}'; export HOME; {inner}", home.display());
-        let w = WRITE;
-        let out = hc::sh(
-            None,
-            &script(w),
-            &[".codex/config.toml", "model = \"b\"\n"],
-            10,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.code, 0, "{}", out.stderr);
+        let home = crate::hc::fake::Home::new();
+        home.write(".codex/config.toml", "model = \"a\"\n");
+        let saved = write(None, "codex", "model = \"b\"\n").await.unwrap();
+        assert_eq!(saved, home.join(".codex/config.toml").to_str().unwrap());
         assert_eq!(
             std::fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
             "model = \"b\"\n"
@@ -157,6 +147,5 @@ mod tests {
         assert!(!home.join(".codex/config.toml.sheepy-new").exists());
         // What wouldn't parse never reaches the file.
         assert!(write(None, "codex", "model = \n").await.is_err());
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -87,7 +87,7 @@ pub async fn shell_open(
                 .unwrap_or_else(|| "/bin/zsh".into());
             let mut cmd = CommandBuilder::new(shell);
             cmd.arg("-l");
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = hc::home();
             if let Some(dir) = cwd
                 .map(std::path::PathBuf::from)
                 .filter(|p| p.is_dir())

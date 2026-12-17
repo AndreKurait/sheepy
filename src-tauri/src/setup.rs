@@ -43,6 +43,19 @@ const ENCONTRA_FIND: &str = r#"for s in "$HOME/.local/bin/encontra" "$(command -
 done
 exit 1"#;
 
+/// Where a download comes from: `url`. In tests, the fake home's
+/// `downloads/<in_tests>` (`hc::fake::download`), so no test reaches the
+/// internet or runs a real installer.
+#[cfg(not(test))]
+fn download(url: &'static str, _in_tests: &str) -> String {
+    url.to_string()
+}
+
+#[cfg(test)]
+fn download(_url: &'static str, in_tests: &str) -> String {
+    hc::fake::download(in_tests)
+}
+
 /// What your computer has of what Sheepy needs.
 pub async fn status() -> Value {
     let core = hc::bin();
@@ -77,8 +90,9 @@ pub async fn find_encontra(on: Option<&str>) -> Option<String> {
 
 /// Runs herdr-core's official installer, then starts the core.
 pub async fn install_herdr_core() -> Result<String, String> {
-    let script = format!("curl -fsSL {HERDR_CORE_INSTALLER} | sh");
-    let run = tokio::process::Command::new("sh")
+    let installer = download(HERDR_CORE_INSTALLER, "herdr-core-install.sh");
+    let script = format!("curl -fsSL {installer} | sh");
+    let run = hc::local_command("sh")
         .args(["-c", &script])
         .stdin(std::process::Stdio::null())
         .output();
@@ -119,7 +133,8 @@ pub async fn install_herdr_core() -> Result<String, String> {
 /// reach GitHub, the Linux build is downloaded here, checked, and sent over.
 pub async fn install_encontra(on: Option<&str>) -> Result<String, String> {
     let place = on.unwrap_or("your computer");
-    let out = hc::sh(on, ENCONTRA_INSTALL, &[ENCONTRA_RELEASES], 180).await?;
+    let releases = download(ENCONTRA_RELEASES, "encontra");
+    let out = hc::sh(on, ENCONTRA_INSTALL, &[&releases], 180).await?;
     match out.code {
         0 => {
             log::info!("installed encontra on {place}");
@@ -145,7 +160,8 @@ want=$(awk '{print $1}' "$d/e.sha"); have=$(shasum -a 256 < "$d/e.tgz" | awk '{p
 [ -n "$want" ] && [ "$want" = "$have" ] || exit 5
 tar -xzf "$d/e.tgz" -C "$d" encontra"#;
     let dir_s = dir.to_string_lossy().to_string();
-    let got = hc::sh(None, fetch, &[ENCONTRA_RELEASES, &dir_s], 180).await?;
+    let releases = download(ENCONTRA_RELEASES, "encontra");
+    let got = hc::sh(None, fetch, &[&releases, &dir_s], 180).await?;
     let result = if got.code != 0 {
         Err(format!(
             "couldn't download encontra for {machine} here either ({})",
@@ -190,8 +206,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_install_script_refuses_a_damaged_download() {
-        // A fake release: a tarball whose published checksum doesn't match.
-        let dir = std::env::temp_dir().join(format!("sheepy-setup-test-{}", std::process::id()));
+        // A fake release, where the fake home's downloads are: a tarball
+        // whose published checksum doesn't match.
+        let home = hc::fake::Home::new();
+        let dir = home.join("downloads/encontra");
         std::fs::create_dir_all(&dir).unwrap();
         let target = if cfg!(target_os = "macos") {
             "aarch64-apple-darwin"
@@ -216,12 +234,10 @@ mod tests {
             "0000  x\n",
         )
         .unwrap();
-        let home = dir.join("home");
-        std::fs::create_dir_all(&home).unwrap();
-        let url = format!("file://{}", dir.display());
-        let script = format!("HOME='{}'; export HOME; {ENCONTRA_INSTALL}", home.display());
-        let out = hc::sh(None, &script, &[&url], 30).await.unwrap();
-        assert_eq!(out.code, 5, "{} {}", out.stdout, out.stderr);
+        assert_eq!(
+            install_encontra(None).await.unwrap_err(),
+            "couldn't install encontra on your computer: the encontra download is damaged (checksum mismatch)"
+        );
         assert!(!home.join(".local/bin/encontra").exists());
 
         // With the right checksum it installs.
@@ -239,30 +255,79 @@ mod tests {
             format!("{sum}  x\n"),
         )
         .unwrap();
-        let out = hc::sh(None, &script, &[&url], 30).await.unwrap();
-        assert_eq!(out.code, 0, "{} {}", out.stdout, out.stderr);
-        assert!(home.join(".local/bin/encontra").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            install_encontra(None).await.unwrap(),
+            "encontra is installed on your computer"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".local/bin/encontra")).unwrap(),
+            "#!/bin/sh\necho fake\n"
+        );
+    }
+
+    /// Every download is a file in the fake home: herdr-core's installer
+    /// can't be the real one, and runs, when a test gives one, in the fake
+    /// home; the core is then started through the stand-in.
+    #[tokio::test]
+    async fn no_test_downloads_or_runs_a_real_installer() {
+        let home = hc::fake::Home::new();
+        let h = home.display();
+        assert_eq!(
+            [
+                download(HERDR_CORE_INSTALLER, "herdr-core-install.sh"),
+                download(ENCONTRA_RELEASES, "encontra"),
+                download(RELEASES_API, "sheepy-latest.json"),
+                download(INSTALLER, "sheepy-install.sh"),
+            ],
+            [
+                format!("file://{h}/downloads/herdr-core-install.sh"),
+                format!("file://{h}/downloads/encontra"),
+                format!("file://{h}/downloads/sheepy-latest.json"),
+                format!("file://{h}/downloads/sheepy-install.sh"),
+            ]
+        );
+        let err = install_herdr_core().await.unwrap_err();
+        assert!(
+            err.starts_with("herdr-core didn't install: curl: (37)"),
+            "nothing to download: {err}"
+        );
+        home.write(
+            "downloads/herdr-core-install.sh",
+            r#"echo "installing in $HOME" > "$HOME/installed""#,
+        );
+        let herdr = hc::fake::Herdr::answering(&hc::fake::answer::Answer::ok(&json!({})));
+        assert_eq!(
+            install_herdr_core().await.unwrap(),
+            "herdr-core is installed and running"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("installed")).unwrap(),
+            format!("installing in {h}\n")
+        );
+        assert_eq!(herdr.calls(), [["server", "start"]]);
+        assert_eq!(
+            latest_release().await.unwrap_err(),
+            "couldn't reach GitHub",
+            "no release file: no GitHub"
+        );
     }
 
     #[tokio::test]
     async fn a_missing_download_says_so() {
-        let dir = std::env::temp_dir().join(format!("sheepy-setup-none-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("home")).unwrap();
-        let script = format!(
-            "HOME='{}'; export HOME; {ENCONTRA_INSTALL}",
-            dir.join("home").display()
+        let home = hc::fake::Home::new();
+        let out = install_encontra(None).await.unwrap_err();
+        let target = if cfg!(target_os = "macos") {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-unknown-linux-musl"
+        };
+        assert_eq!(
+            out,
+            format!(
+                "couldn't install encontra on your computer: curl: (37) Couldn't open file {}/downloads/encontra/encontra-{target}.tar.gz",
+                home.display()
+            )
         );
-        let out = hc::sh(
-            None,
-            &script,
-            &[&format!("file://{}/nothing", dir.display())],
-            30,
-        )
-        .await
-        .unwrap();
-        assert_eq!(out.code, 6);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -290,14 +355,15 @@ pub fn newer(latest: &str, current: &str) -> bool {
 
 /// The latest release's tag and its notes, from GitHub (no account needed).
 pub async fn latest_release() -> Result<(String, Option<String>), String> {
-    let run = tokio::process::Command::new("curl")
+    let api = download(RELEASES_API, "sheepy-latest.json");
+    let run = hc::local_command("curl")
         .args([
             "-fsSL",
             "-H",
             "Accept: application/vnd.github+json",
             "-A",
             "Sheepy",
-            RELEASES_API,
+            &api,
         ])
         .stdin(std::process::Stdio::null())
         .output();
@@ -339,8 +405,9 @@ pub async fn install_update() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = app_folder(&exe)
         .ok_or("this isn't an installed Sheepy (a development build updates from its source)")?;
-    let script = format!("curl -fsSL {INSTALLER} | sh");
-    let run = tokio::process::Command::new("sh")
+    let installer = download(INSTALLER, "sheepy-install.sh");
+    let script = format!("curl -fsSL {installer} | sh");
+    let run = hc::local_command("sh")
         .args(["-c", &script])
         .env("SHEEPY_NO_OPEN", "1")
         .env("SHEEPY_APPS", &dir)

@@ -15,8 +15,8 @@ pub fn bin() -> PathBuf {
     return fake::bin();
     #[cfg(not(test))]
     {
-        if let Some(home) = std::env::var_os("HOME") {
-            let local = PathBuf::from(home).join(".local/bin/herdr-core");
+        if let Some(home) = home() {
+            let local = home.join(".local/bin/herdr-core");
             if local.exists() {
                 return local;
             }
@@ -25,89 +25,29 @@ pub fn bin() -> PathBuf {
     }
 }
 
-/// A stand-in for herdr-core in tests, so they can drive what runs it
-/// without the real one, which could end a developer's own terminals.
-#[cfg(test)]
-pub mod fake {
-    use std::cell::RefCell;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    thread_local! {
-        /// Per test thread, so tests running at once don't share one. A
-        /// `#[tokio::test]` runs its tasks on its own thread; work moved to
-        /// another thread finds no stand-in and fails to start herdr-core.
-        static HERDR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    }
-
-    /// Where no herdr-core is: what a test without a stand-in runs.
-    const NONE: &str = "/nonexistent/herdr-core";
-
-    pub(super) fn bin() -> PathBuf {
-        HERDR
-            .with(|h| h.borrow().clone())
-            .unwrap_or_else(|| PathBuf::from(NONE))
-    }
-
-    /// herdr-core for this test's thread, until dropped: `script`, sh with
-    /// the call's arguments as `$@`, run after the call is noted for `calls`.
-    pub struct Herdr {
-        dir: PathBuf,
-    }
-
-    impl Herdr {
-        pub fn new(script: &str) -> Herdr {
-            static MADE: AtomicUsize = AtomicUsize::new(0);
-            let n = MADE.fetch_add(1, Ordering::Relaxed);
-            let dir = std::env::temp_dir().join(format!("sheepy-herdr-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let text = dir.join("herdr-core.sh");
-            std::fs::write(
-                &text,
-                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\n{script}\n"),
-            )
-            .unwrap();
-            // Copied by another process, so this one never has the program
-            // open for writing: a child another test forked meanwhile would
-            // keep it open, and running it would fail ("Text file busy").
-            let path = dir.join("herdr-core");
-            let copied = std::process::Command::new("cp")
-                .arg(&text)
-                .arg(&path)
-                .status();
-            assert!(
-                copied.unwrap().success(),
-                "couldn't make {}",
-                path.display()
-            );
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            HERDR.with(|h| *h.borrow_mut() = Some(path));
-            Herdr { dir }
-        }
-
-        /// Its folder, where a script can leave files (`"$0.<name>"`).
-        pub fn dir(&self) -> &std::path::Path {
-            &self.dir
-        }
-
-        /// The calls it got, oldest first: each one's arguments, space-separated.
-        pub fn calls(&self) -> Vec<String> {
-            std::fs::read_to_string(self.dir.join("herdr-core.calls"))
-                .unwrap_or_default()
-                .lines()
-                .map(str::to_string)
-                .collect()
-        }
-    }
-
-    impl Drop for Herdr {
-        fn drop(&mut self) {
-            HERDR.with(|h| *h.borrow_mut() = None);
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
+/// The home folder of this computer's user ($HOME). In tests, the test's
+/// fake home (`fake::Home`), never the real one.
+pub fn home() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(fake::home());
+    #[cfg(not(test))]
+    std::env::var_os("HOME").map(PathBuf::from)
 }
+
+/// A program to run on this computer, with the environment Sheepy has. In
+/// tests, with only the fake home's (`fake::machine_env`), so nothing a test
+/// runs reaches the real home, shell or PATH.
+pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(test)]
+    cmd.env_clear().envs(fake::machine_env(&fake::home()));
+    cmd
+}
+
+/// The test harness: a fake home and a herdr-core stand-in (see its docs).
+#[cfg(test)]
+pub mod fake;
 
 /// The machine an address is on (`vps/t1f`), or None for this computer.
 pub fn machine_of(address: &str) -> Option<&str> {
@@ -147,7 +87,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = Command::new(prog).args(rest).stdin(Stdio::null()).output();
+            let child = local_command(prog).args(rest).stdin(Stdio::null()).output();
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -247,23 +187,31 @@ pub async fn sh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fake::answer::Exec;
 
     #[tokio::test]
     async fn herdr_core_is_the_tests_stand_in_and_never_the_real_one() {
+        assert_eq!(bin(), PathBuf::from(fake::NO_HERDR));
         let none = run(&["ls"]).await.unwrap_err();
-        assert!(none.contains("can't run herdr-core"), "{none}");
+        assert_eq!(none, "can't run herdr-core: Not a directory (os error 20)");
         let herdr = fake::Herdr::new("echo listed");
         let out = run(&["ls", "--json"]).await.unwrap();
-        assert_eq!(out.stdout, "listed\n");
-        assert_eq!(herdr.calls(), ["ls --json"]);
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (0, "listed\n", "")
+        );
+        assert_eq!(herdr.calls(), [["ls", "--json"]]);
         drop(herdr);
-        assert!(run(&["ls"]).await.is_err(), "gone with the stand-in");
+        assert_eq!(
+            run(&["ls"]).await.unwrap_err(),
+            none,
+            "gone with the stand-in"
+        );
     }
 
     #[tokio::test]
     async fn exec_on_a_machine_goes_through_herdr_core_and_decodes_its_answer() {
-        // "hi\n" and "e", base64.
-        let herdr = fake::Herdr::new(r#"echo '{"code": 3, "stdout": "aGkK", "stderr": "ZQ=="}'"#);
+        let herdr = fake::Herdr::answering(&Exec::exited(3, "hi\n", "e").answer());
         let out = exec(Some("vps"), &["echo".into(), "hi".into()], 7)
             .await
             .unwrap();
@@ -273,17 +221,38 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            ["exec --json --on vps --timeout 7 -- echo hi"]
+            [[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "7",
+                "--",
+                "echo",
+                "hi"
+            ]]
         );
     }
 
     #[tokio::test]
     async fn exec_on_a_machine_says_why_it_failed() {
         let argv = ["true".to_string()];
+        let call = [
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--timeout",
+            "2",
+            "--",
+            "true",
+        ];
         {
-            let _herdr = fake::Herdr::new(r#"echo '{"timed_out": true, "code": -1}'"#);
+            let herdr = fake::Herdr::answering(&Exec::timed_out(2004).answer());
             let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
             assert_eq!(err, "took longer than 2s on vps");
+            assert_eq!(herdr.calls(), [call]);
         }
         {
             let _herdr = fake::Herdr::new("echo 'vps is unreachable' >&2; exit 1");
@@ -293,25 +262,38 @@ mod tests {
             );
         }
         {
-            let _herdr = fake::Herdr::new("echo not json");
+            let herdr = fake::Herdr::new("echo not json");
             let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
-            assert!(
-                err.starts_with("herdr-core exec answered something unexpected"),
-                "{err}"
+            assert_eq!(
+                err,
+                "herdr-core exec answered something unexpected: expected ident at line 1 column 2"
             );
+            assert_eq!(herdr.calls(), [call]);
         }
     }
 
     #[tokio::test]
     async fn exec_with_input_feeds_it_and_gives_the_exit_code() {
-        let herdr = fake::Herdr::new(r#"cat > "$0.input"; exit 5"#);
+        let herdr = fake::Herdr::answering(&Exec::exited(5, "", "").raw());
         let code = exec_with_input("vps", &["tee", "f"], b"some input", 3)
             .await
             .unwrap();
         assert_eq!(code, 5);
-        assert_eq!(herdr.calls(), ["exec -i --on vps --timeout 3 -- tee f"]);
-        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
-        assert_eq!(fed, "some input");
+        assert_eq!(
+            herdr.calls(),
+            [[
+                "exec",
+                "-i",
+                "--on",
+                "vps",
+                "--timeout",
+                "3",
+                "--",
+                "tee",
+                "f"
+            ]]
+        );
+        assert_eq!(herdr.stdin(0).as_deref(), Some(&b"some input"[..]));
     }
 
     #[test]
@@ -322,6 +304,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_runs_directly() {
+        let _home = fake::Home::new();
         let out = sh(None, "echo \"$1\"; echo e >&2; exit 4", &["hi there"], 5)
             .await
             .unwrap();
@@ -332,7 +315,16 @@ mod tests {
 
     #[tokio::test]
     async fn local_exec_times_out() {
+        let _home = fake::Home::new();
         let err = sh(None, "sleep 3", &[], 1).await.unwrap_err();
-        assert!(err.contains("longer than 1s"), "{err}");
+        assert_eq!(err, "sh took longer than 1s");
+    }
+
+    #[test]
+    fn the_home_is_the_tests_own() {
+        assert_eq!(home(), Some(PathBuf::from(fake::NO_HOME)));
+        let fake = fake::Home::new();
+        assert_eq!(home().as_deref(), Some(fake.path()));
+        assert_ne!(home(), std::env::var_os("HOME").map(PathBuf::from));
     }
 }
