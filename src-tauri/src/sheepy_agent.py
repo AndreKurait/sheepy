@@ -807,19 +807,96 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
 
 # What a shell's environment has that the agent shouldn't take: its own state.
 SHELL_ONLY = {"PWD", "OLDPWD", "SHLVL", "_", "PS1", "PS2", "PS3", "PS4", "PROMPT", "RPROMPT", "TERM", "COLUMNS", "LINES"}
+# What the person's shell sets, kept on each machine so that a chat start
+# doesn't run their shell every time (about a second, more with slow startup
+# files). It's read again after SHELL_ENV_MAX_AGE seconds, for another $SHELL,
+# or once a startup file changes. Only the person can read it: startup files
+# may export tokens.
+SHELL_ENV_FILE = "~/.sheepy/shell-env.json"
+SHELL_ENV_MAX_AGE = 3600
+# The files an interactive login shell reads, in the home folder (and in
+# $ZDOTDIR, zsh's own).
+STARTUP_FILES = (".zshenv", ".zprofile", ".zshrc", ".zlogin", ".profile", ".bash_profile", ".bash_login", ".bashrc")
 
 
 def shell_env(timeout=10):
-    """The person's environment as their own shell makes it (an interactive
+    """What the person's own shell sets in the environment (an interactive
     login shell: ~/.zshrc, ~/.bashrc and the like, where version managers put
     node, python and the rest on PATH). Sheepy starts this helper without one,
-    so the agent, and the MCP servers it starts, would miss them. None when it
-    can't be had (no shell, or one that took too long)."""
+    so the agent, and the MCP servers it starts, would miss them. Only what
+    the shell changes, so that a later start keeps its own terminal's
+    variables (SSH_AUTH_SOCK, say), and kept a while (SHELL_ENV_FILE). None
+    when it can't be had (no shell, or one that failed or took too long)."""
     if os.environ.get("SHEEPY_SHELL_ENV") == "0":
         return None
     shell = os.environ.get("SHELL") or ""
     if not shell or not os.path.exists(shell):
         return None
+    env = kept_shell_env(shell)
+    if env is None:
+        made = read_shell_env(shell, timeout)
+        env = {k: v for k, v in (made or {}).items() if os.environ.get(k) != v}
+        # A shell that failed is kept too, as nothing: it isn't run again at
+        # every start, only once what's kept is stale.
+        keep_shell_env(shell, env)
+    return env or None
+
+
+def startup_stamp(env):
+    """When each startup file last changed (None: it isn't there), in the
+    home folder and in zsh's $ZDOTDIR, the helper's own or as the shell set
+    it (`env`, what it changed: ~/.zshenv often sets it)."""
+    folders = [os.path.expanduser("~")]
+    for zdotdir in (os.environ.get("ZDOTDIR"), env.get("ZDOTDIR")):
+        if zdotdir and zdotdir not in folders:
+            folders.append(zdotdir)
+    stamp = {}
+    for folder in folders:
+        for name in STARTUP_FILES:
+            path = os.path.join(folder, name)
+            try:
+                stamp[path] = os.stat(path).st_mtime
+            except OSError:
+                stamp[path] = None
+    return stamp
+
+
+def kept_shell_env(shell):
+    """What an earlier start kept (keep_shell_env), or None when there's none
+    or it's stale: from another shell, over SHELL_ENV_MAX_AGE old, or kept
+    before a startup file changed."""
+    try:
+        with open(os.path.expanduser(SHELL_ENV_FILE)) as f:
+            kept = json.load(f)
+        env = {k: v for k, v in kept["env"].items() if isinstance(v, str)}
+        fresh = (kept["shell"] == shell and 0 <= time.time() - kept["at"] < SHELL_ENV_MAX_AGE
+                 and kept["stamp"] == startup_stamp(env))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return env if fresh else None
+
+
+def keep_shell_env(shell, env):
+    """Keeps `env` for the next start (kept_shell_env), readable by the person only."""
+    path = os.path.expanduser(SHELL_ENV_FILE)
+    tmp = "%s.%d" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            json.dump({"shell": shell, "at": time.time(), "stamp": startup_stamp(env), "env": env}, f)
+        os.replace(tmp, path)
+    except OSError:  # not kept: the next start reads the shell again
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def read_shell_env(shell, timeout):
+    """The environment `shell` makes as an interactive login shell, without
+    its own state (SHELL_ONLY), or None when it fails or takes over `timeout`
+    seconds."""
     mark = "__sheepy_env_%d__" % os.getpid()
     dump = "%s -c %s" % (sh_quote(sys.executable), sh_quote(
         "import json, os; print(%r + json.dumps(dict(os.environ)) + %r)" % (mark, mark)))
