@@ -10,7 +10,9 @@
 # - A v* tag: that tag, as it is.
 #
 # Nothing is released unless the checks pass on the commit it's built from
-# (ci.yml: types, logic, screen and Rust tests, lint, format).
+# (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
+# tries again when GitHub fails, so a release doesn't need running again by
+# hand for GitHub's own errors.
 #
 # Its notes (scripts/release-notes.mjs): what's new, from the "Release
 # notes" section of each pull request merged since the previous release
@@ -118,11 +120,12 @@ jobs:
           TAG: ${{ needs.version.outputs.tag }}
           SHA: ${{ github.sha }}
         run: node scripts/release-notes.mjs > notes.md && cat notes.md
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.version.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          files: |
-            Sheepy-aarch64.zip
-            Sheepy-aarch64.zip.sha256
-          body_path: notes.md
+      # Tries again when GitHub fails (its 500s), and carries on with a
+      # release an earlier try made (scripts/publish-release.sh).
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.version.outputs.tag }}
+          SHA: ${{ github.sha }}
+          NOTES: notes.md
+        run: sh scripts/publish-release.sh Sheepy-aarch64.zip Sheepy-aarch64.zip.sha256
