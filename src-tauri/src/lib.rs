@@ -121,6 +121,10 @@ async fn refresh_now(app: AppHandle) -> Result<(), String> {
 /// the latest event's picture, else the first one a fresh `events` sends.
 #[tauri::command]
 async fn terminals(latest: State<'_, Latest>) -> Result<Value, String> {
+    picture(&latest).await
+}
+
+async fn picture(latest: &Latest) -> Result<Value, String> {
     if let Some(v) = latest.0.lock().unwrap().clone() {
         return Ok(v);
     }
@@ -2147,7 +2151,7 @@ pub fn run() {
 #[cfg(test)]
 pub(crate) mod answers {
     use base64::Engine as _;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// `s` as one word for sh.
     pub fn quote(s: &str) -> String {
@@ -2195,6 +2199,22 @@ pub(crate) mod answers {
         .to_string()
     }
 
+    /// A terminal as `get --json` (and `run --json`, `kill`, `keep`,
+    /// `label`) answers it: the schema's Terminal, with its required fields.
+    pub fn terminal(address: &str, state: &str, cwd: &str, labels: Value, status: Value) -> String {
+        json!({
+            "address": address, "labels": labels, "argv": ["claude"], "cwd": cwd,
+            "state": state, "created_ms": 1765000000000u64, "screen": "", "cols": 120,
+            "rows": 40, "status": status, "keep": true, "title": "",
+            "foreground": if state == "live" {
+                json!({ "pid": 4242, "name": "claude", "argv": ["claude"], "cwd": cwd })
+            } else {
+                Value::Null
+            },
+        })
+        .to_string()
+    }
+
     /// What the stand-in's `.calls()` lists for calls with these arguments.
     pub fn calls(of: &[&[&str]]) -> Vec<String> {
         of.iter()
@@ -2209,8 +2229,9 @@ pub(crate) mod answers {
 
 #[cfg(test)]
 mod tests {
-    use crate::answers;
+    use crate::answers::{self, calls};
     use crate::hc::fake::Herdr;
+    use serde_json::json;
 
     #[tokio::test]
     async fn a_send_refused_while_the_agent_asks_comes_back_as_blocked() {
@@ -2251,6 +2272,365 @@ mod tests {
         assert_eq!(
             send("t9".into(), "hi".into(), None).await,
             Err("no terminal \"t9\"".to_string())
+        );
+    }
+
+    /// A terminal's labels and status, for answers::terminal.
+    fn labels(pairs: &[(&str, &str)]) -> Value {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), json!(v)))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    fn working() -> Value {
+        json!({ "state": "working", "app": "claude", "msg": "", "title": "" })
+    }
+
+    #[tokio::test]
+    async fn a_terminal_is_herdr_cores_facts_about_it() {
+        let facts = answers::terminal(
+            "vps/t3",
+            "live",
+            "/srv/shop",
+            labels(&[("sheepy.group", "Shop")]),
+            working(),
+        );
+        let herdr = Herdr::new(&format!(
+            r#"case "$2" in vps/t3) {} ;; *) {} ;; esac"#,
+            answers::say(&facts),
+            answers::not_found("vps/t9")
+        ));
+        assert_eq!(
+            terminal("vps/t3".into()).await.unwrap(),
+            serde_json::from_str::<Value>(&facts).unwrap()
+        );
+        assert_eq!(
+            terminal("vps/t9".into()).await.unwrap_err(),
+            r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"vps/t9\""}}"#,
+            "the window puts herdr-core's error in words (plainError)"
+        );
+        assert_eq!(herdr.calls(), ["get vps/t3 --json", "get vps/t9 --json"]);
+    }
+
+    #[tokio::test]
+    async fn keys_interrupt_and_screen_go_to_the_terminal() {
+        // Their answers: KeysResult, InterruptResult, and read's text.
+        let herdr = Herdr::new(&format!(
+            r#"case "$1" in keys) {} ;; interrupt) {} ;; read) printf '  1. Yes\n❯ 2. No\n' ;; esac"#,
+            answers::say(r#"{"status":"blocked","turn":4}"#),
+            answers::say(r#"{"key":"esc","outcome":"stopped"}"#),
+        ));
+        assert_eq!(
+            keys("t3".into(), vec!["down".into(), "enter".into()]).await,
+            Ok(())
+        );
+        assert_eq!(
+            interrupt("t3".into()).await.unwrap(),
+            r#"{"key":"esc","outcome":"stopped"}"#
+        );
+        assert_eq!(
+            screen("t3".into(), 30).await.unwrap(),
+            "  1. Yes\n❯ 2. No\n"
+        );
+        assert_eq!(
+            herdr.calls(),
+            ["keys t3 down enter", "interrupt t3", "read t3 --lines 30"]
+        );
+    }
+
+    #[tokio::test]
+    async fn keys_interrupt_and_screen_of_a_terminal_thats_gone_say_so() {
+        let _herdr = Herdr::new(&answers::not_found("t9"));
+        let gone = r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9\""}}"#;
+        assert_eq!(
+            keys("t9".into(), vec!["enter".into()]).await.unwrap_err(),
+            gone
+        );
+        assert_eq!(interrupt("t9".into()).await.unwrap_err(), gone);
+        assert_eq!(screen("t9".into(), 5).await.unwrap_err(), gone);
+    }
+
+    /// `machine ls --json` (MachineListResult of MachineViews).
+    fn machine_list(names: &[&str]) -> String {
+        let machines: Vec<Value> = names
+            .iter()
+            .map(|n| {
+                json!({ "name": n, "target": format!("me@{n}.example.com"), "id": format!("id-{n}"),
+                        "host": format!("{n}.example.com"), "version": "0.1.21", "state": "connected" })
+            })
+            .collect();
+        json!({ "machines": machines }).to_string()
+    }
+
+    #[tokio::test]
+    async fn the_machines_are_herdr_cores_list() {
+        let list = machine_list(&["devdesk", "vps"]);
+        let herdr = Herdr::new(&answers::say(&list));
+        assert_eq!(
+            machines().await.unwrap(),
+            serde_json::from_str::<Value>(&list).unwrap()
+        );
+        assert_eq!(herdr.calls(), ["machine ls --json"]);
+    }
+
+    #[tokio::test]
+    async fn a_machine_is_added_by_how_ssh_reaches_it() {
+        // machine add's answer: the Machine it keeps.
+        let added = json!({ "name": "box", "target": "me@box.example.com:2222", "id": "id-box",
+                            "host": "box.example.com", "version": "0.1.21" });
+        let herdr = Herdr::new(&answers::say(&added.to_string()));
+        assert_eq!(
+            machine_add(" me@box.example.com:2222 ".into(), Some(" box ".into()))
+                .await
+                .unwrap(),
+            added
+        );
+        assert_eq!(
+            machine_add("devdesk".into(), Some("  ".into()))
+                .await
+                .unwrap(),
+            added
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                "machine add me@box.example.com:2222 --json --install --name box",
+                "machine add devdesk --json --install"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machine_isnt_added_from_what_ssh_would_take_for_options() {
+        let herdr = Herdr::new("");
+        let hint =
+            "Type how ssh reaches it: a Host from ~/.ssh/config, user@host or user@host:port";
+        for bad in ["", "  ", "-oProxyCommand=evil", "me@box rm"] {
+            assert_eq!(
+                machine_add(bad.into(), None).await,
+                Err(hint.to_string()),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(herdr.calls(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_machine_that_cant_be_added_says_why() {
+        // The words are herdr-core's (" is unreachable: "), after ssh's.
+        let _herdr = Herdr::new(&format!(
+            "echo 'ssh: connect to host box port 22: Connection refused' >&2; {}",
+            answers::fail(
+                5,
+                "unreachable",
+                "box is unreachable: ssh exited with 255",
+                "check that ssh box works"
+            )
+        ));
+        assert_eq!(
+            machine_add("box".into(), None).await.unwrap_err(),
+            r#"{"error":{"hint":"check that ssh box works","kind":"unreachable","message":"box is unreachable: ssh exited with 255"}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_is_a_label_of_one_short_line() {
+        let herdr = Herdr::new(&answers::say(&answers::terminal(
+            "t3",
+            "live",
+            "/w",
+            labels(&[]),
+            working(),
+        )));
+        assert_eq!(
+            set_group("t3".into(), "  Shop \n  front ".into()).await,
+            Ok(())
+        );
+        assert_eq!(set_group("t3".into(), "x".repeat(70)).await, Ok(()));
+        assert_eq!(set_group("t3".into(), "".into()).await, Ok(()));
+        assert_eq!(
+            herdr.calls(),
+            [
+                "label t3 sheepy.group=Shop front".to_string(),
+                format!("label t3 sheepy.group={}", "x".repeat(60)),
+                "label t3 sheepy.group=".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_on_a_terminal_thats_gone_says_so() {
+        let _herdr = Herdr::new(&answers::not_found("t9"));
+        assert_eq!(
+            set_group("t9".into(), "Shop".into()).await.unwrap_err(),
+            r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9\""}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn a_machines_health_is_the_stats_scripts_answer_there() {
+        let herdr = Herdr::new(&format!(
+            r#"case "$*" in *"--on devdesk "*) {} ;; *) {} ;; esac"#,
+            answers::say(&answers::exec(0, "uptime=360\nncpu=8\n")),
+            answers::say(&answers::exec_with_stderr(127, "", "sh: awk: not found\n")),
+        ));
+        assert_eq!(
+            machine_stats(Some("devdesk".into())).await.unwrap(),
+            "uptime=360\nncpu=8\n"
+        );
+        assert_eq!(
+            machine_stats(Some("tiny".into())).await.unwrap_err(),
+            "sh: awk: not found"
+        );
+        let stats: &[&str] = &[
+            "exec",
+            "--json",
+            "--on",
+            "devdesk",
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            include_str!("stats.sh"),
+            "sh",
+        ];
+        let tiny: &[&str] = &[
+            "exec",
+            "--json",
+            "--on",
+            "tiny",
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            include_str!("stats.sh"),
+            "sh",
+        ];
+        assert_eq!(herdr.calls(), calls(&[stats, tiny]));
+    }
+
+    #[tokio::test]
+    async fn a_machines_holder_is_read_from_its_server_status() {
+        // server status --json there (StatusResult), as `hc server status --json` answers.
+        let status = r#"{"core":{"id":"c1","name":"vps"},"finished":0,"holder":{"current":true,"instance":"9c3cf58a","pid":4689,"terminals":4},"holders":[{"current":true,"instance":"9c3cf58a","pid":4689,"terminals":4}],"installed_by":null,"keeps_running_after_logout":true,"live":4,"logout_linger_user":null,"pid":4609,"uptime_ms":284481300,"version":"0.1.21"}"#;
+        let script =
+            r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" server status --json"#;
+        let herdr = Herdr::new(&format!(
+            r#"case "$*" in *"--on vps "*) {} ;; *) {} ;; esac"#,
+            answers::say(&answers::exec(0, status)),
+            answers::say(&answers::exec_with_stderr(
+                127,
+                "",
+                "sh: 1: exec: /home/me/.local/bin/hc: not found\n"
+            )),
+        ));
+        assert_eq!(
+            herdr_holder(Some("vps".into())).await.unwrap().as_deref(),
+            Some("9c3cf58a")
+        );
+        assert_eq!(
+            herdr_holder(Some("bare".into())).await.unwrap_err(),
+            "sh: 1: exec: /home/me/.local/bin/hc: not found"
+        );
+        let on = |m: &'static str| -> Vec<&str> {
+            vec![
+                "exec",
+                "--json",
+                "--on",
+                m,
+                "--timeout",
+                "20",
+                "--",
+                "sh",
+                "-c",
+                script,
+                "sh",
+            ]
+        };
+        assert_eq!(herdr.calls(), calls(&[&on("vps"), &on("bare")]));
+    }
+
+    /// The first line `events --json` sends: its snapshot (SubscribeResult).
+    fn snapshot() -> String {
+        json!({
+            "seq": 12,
+            "terminals": [serde_json::from_str::<Value>(&answers::terminal(
+                "t3", "live", "/w", labels(&[("sheepy.group", "Shop")]), working()
+            )).unwrap()],
+            "machines": [{ "name": "vps", "state": "connected" }],
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_picture_is_the_first_thing_events_sends() {
+        // It goes on with each change; only the snapshot is read.
+        let herdr = Herdr::new(&format!(
+            r#"{}; echo '{{"seq":13,"event":"status"}}'"#,
+            answers::say(&snapshot())
+        ));
+        assert_eq!(
+            fresh_picture().await.unwrap(),
+            serde_json::from_str::<Value>(&snapshot()).unwrap()
+        );
+        assert_eq!(herdr.calls(), ["events --json"]);
+    }
+
+    #[tokio::test]
+    async fn a_fresh_picture_without_an_answer_says_so() {
+        {
+            let _herdr = Herdr::new("exit 1");
+            assert_eq!(
+                fresh_picture().await.unwrap_err(),
+                "herdr-core ended without an answer"
+            );
+        }
+        {
+            let _herdr = Herdr::new("echo 'not json'");
+            assert_eq!(
+                fresh_picture().await.unwrap_err(),
+                "expected ident at line 1 column 2"
+            );
+        }
+        assert_eq!(
+            fresh_picture().await.unwrap_err(),
+            "can't run herdr-core: No such file or directory (os error 2)",
+            "no herdr-core"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_picture_is_the_latest_one_else_a_fresh_one() {
+        let herdr = Herdr::new(&answers::say(&snapshot()));
+        let latest = Latest::default();
+        assert_eq!(
+            picture(&latest).await.unwrap(),
+            serde_json::from_str::<Value>(&snapshot()).unwrap()
+        );
+        assert_eq!(herdr.calls(), ["events --json"]);
+        let kept = json!({ "seq": 40, "terminals": [] });
+        *latest.0.lock().unwrap() = Some(kept.clone());
+        assert_eq!(picture(&latest).await.unwrap(), kept);
+        assert_eq!(herdr.calls(), ["events --json"], "nothing asked");
+    }
+
+    #[test]
+    fn a_snapshot_that_isnt_a_png_is_refused_before_anything_is_written() {
+        assert_eq!(
+            save_snapshot("data:image/png;base64,not base64!".into()),
+            Err("Invalid symbol 32, offset 3.".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn only_herdr_core_and_encontra_are_installed() {
+        assert_eq!(
+            setup_install("python".into(), Some("vps".into())).await,
+            Err("Sheepy doesn't install python".to_string())
         );
     }
 
