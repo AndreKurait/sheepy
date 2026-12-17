@@ -105,12 +105,10 @@ test("a Codex that got going and quit later isn't called a failed start", async 
   assert.equal(state.session, "t1");
 });
 
-// The race itself, every time: a Codex that's gone (its input closed) by the
-// helper's first request, its words still on its stderr. The helper is run
-// with Popen replaced by such a process.
-test("a Codex already gone at the first request: its own words, every time", () => {
-  const dir = mkdtempSync(join(tmpdir(), "sheepy-race-"));
-  const script = `
+// The race itself, every time: an agent that's gone (its input closed) by
+// the helper's first request, its words still on its stderr. The helper is
+// run with Popen replaced by such a process.
+const GONE = `
 import importlib.util, io, json, os, sys
 spec = importlib.util.spec_from_file_location("agent", sys.argv[1])
 agent = importlib.util.module_from_spec(spec)
@@ -126,20 +124,24 @@ class Quit:
     def __init__(self, *a, **k):
         self.stdin = Gone()
         self.stdout = io.StringIO("")
-        self.stderr = io.StringIO("codex: not signed in; run codex login\\n")
+        self.stderr = io.StringIO(sys.argv[4] + "\\n")
     def poll(self): return 1
     def wait(self, timeout=None): return 1
     def terminate(self): pass
     def kill(self): pass
 
 agent.subprocess.Popen = Quit
-h = agent.Helper(sys.argv[2], "codex")
-agent.run_codex(h, sys.argv[2], "codex", "old-thread", None, None)
+h = agent.Helper(sys.argv[2], sys.argv[3])
+run = agent.run_codex if sys.argv[3] == "codex" else agent.run_claude
+run(h, sys.argv[2], sys.argv[3], "0412402d-2239-43de-b2a4-2e360538da88", None, None)
 print(json.dumps(h.state))
 `;
-  const out = execFileSync("python3", ["-c", script, HELPER, join(dir, "agent")], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const state = JSON.parse(out.trim().split("\n").pop());
-  assert.equal(state.state, "exited");
-  assert.equal(state.error, "codex: not signed in; run codex login");
-});
-
+for (const [agent, said] of [["codex", "codex: not signed in; run codex login"], ["claude", "error: unknown option --input-format"]]) {
+  test(`${agent === "codex" ? "Codex" : "Claude Code"} already gone at the first request: its own words, every time`, () => {
+    const dir = mkdtempSync(join(tmpdir(), "sheepy-race-"));
+    const out = execFileSync("python3", ["-c", GONE, HELPER, join(dir, "agent"), agent, said], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const state = JSON.parse(out.trim().split("\n").pop());
+    assert.equal(state.state, "exited");
+    assert.equal(state.error, said);
+  });
+}

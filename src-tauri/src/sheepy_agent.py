@@ -241,9 +241,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     seq = [0]
 
     def send(obj):
-        with out_lock:
-            p.stdin.write(json.dumps(obj) + "\n")
-            p.stdin.flush()
+        to_agent(h, p, out_lock, obj)
 
     def control(subtype, **fields):
         seq[0] += 1
@@ -412,6 +410,26 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     h.set(state="exited", **ended(h, p, said[0]))
 
 
+def to_agent(h, p, lock, obj):
+    """A line to the agent. When it has quit (its input is gone), nothing
+    more: the helper notices it ended and says why, in its own words when
+    it said any. One that's still running but won't take input is an error,
+    as before."""
+    try:
+        with lock:
+            p.stdin.write(json.dumps(obj) + "\n")
+            p.stdin.flush()
+    except (BrokenPipeError, ValueError):  # ValueError: its input closed here
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            pass
+        if p.poll() is None:
+            raise
+        if h.state.get("state") != "starting":
+            h.emit("error", text="%s quit" % ("Codex" if h.agent == "codex" else "Claude Code"))
+
+
 def ended(h, p, why):
     """Why it ended, when it never got going: Sheepy says so, and starts the
     session in a terminal at once rather than waiting."""
@@ -483,9 +501,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     refused = [None]  # why Codex wouldn't start or resume the thread
 
     def write(obj):
-        with out_lock:
-            p.stdin.write(json.dumps(obj) + "\n")
-            p.stdin.flush()
+        to_agent(h, p, out_lock, obj)
 
     def request(method, params, what=None):
         seq[0] += 1
@@ -603,10 +619,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     threading.Thread(target=read, daemon=True).start()
     heard = threading.Thread(target=errors, daemon=True)
     heard.start()
-    try:
-        request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
-    except (BrokenPipeError, OSError):
-        pass  # Codex is already gone: why is in what it said (below)
+    request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
     h.set(state="starting", session=None if fork else resume, fork=resume if fork else None,
           fork_at=fork_at if fork else None, model=model, effort=effort)
     say("Sheepy runs Codex here%s. Open it in a terminal from Sheepy to use it here." % (" (thread %s)" % resume if resume else ""))
