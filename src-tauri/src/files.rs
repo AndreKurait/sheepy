@@ -269,6 +269,90 @@ pub async fn read(
     }
 }
 
+/// Looks for $1 (a relative path, as an agent wrote it) under each folder
+/// after it, in order, then under the repository the folder is in (git's
+/// top folder): the first folder with files whose path ends with it prints
+/// them, one per line, at most 20. Version control, dependency and build
+/// folders are skipped, and so are the whole disk and the home folder (too
+/// much to go through); each folder is looked through once.
+const FIND_WRITTEN: &str = r#"w=$1; shift
+seen='
+'
+for r in "$@"; do
+  case $r in "~") r=$HOME ;; "~/"*) r="$HOME/${r#"~/"}" ;; esac
+  [ -d "$r" ] || continue
+  top=$(git -C "$r" rev-parse --show-toplevel 2>/dev/null)
+  for d in "$r" "$top"; do
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    if [ "$d" = / ] || [ "$d" = "$HOME" ]; then continue; fi
+    case $seen in *"
+$d
+"*) continue ;; esac
+    seen="$seen$d
+"
+    hits=$(find "$d" -maxdepth 12 \( -name .git -o -name node_modules -o -name target -o -name .venv \) -prune -o -type f -path "*/$w" -print 2>/dev/null | head -n 20)
+    if [ -n "$hits" ]; then printf '%s\n' "$hits"; exit 0; fi
+  done
+done
+exit 0"#;
+
+/// The most folders looked through for one file.
+pub const MOST_PLACES: usize = 32;
+
+/// Whether `written` can be looked for: a relative path (not from "/" or
+/// "~", no ".." in it), with nothing a file name pattern would read as a
+/// wildcard.
+pub fn written_ok(written: &str) -> bool {
+    !written.is_empty()
+        && written.len() <= 1024
+        && !written.starts_with('/')
+        && !written.starts_with('~')
+        && !written.starts_with('-')
+        && !written.contains(['*', '?', '[', ']', '\\', '\n', '\0'])
+        && !written.split('/').any(|p| p == ".." || p.is_empty())
+}
+
+/// Whether `place` is a folder to look in: a full path (from "/" or "~").
+pub fn place_ok(place: &str) -> bool {
+    (place.starts_with('/') || place == "~" || place.starts_with("~/"))
+        && place.len() <= 4096
+        && !place.contains(['\n', '\0'])
+}
+
+/// The full paths of the files whose path ends with `written`, in the first
+/// of `places` (or its repository) that has any, on `on` (None: this
+/// computer). Paths that can't be looked through are left out; none found
+/// is an empty list.
+pub async fn find_written(
+    on: Option<&str>,
+    places: &[String],
+    written: &str,
+) -> Result<Vec<String>, String> {
+    let written = written.strip_prefix("./").unwrap_or(written);
+    if !written_ok(written) {
+        return Err(format!("Sheepy can't look for {written}"));
+    }
+    let mut args = vec![written];
+    args.extend(
+        places
+            .iter()
+            .map(String::as_str)
+            .filter(|p| place_ok(p))
+            .take(MOST_PLACES),
+    );
+    if args.len() == 1 {
+        return Ok(vec![]);
+    }
+    let out = hc::sh(on, FIND_WRITTEN, &args, 30).await?;
+    let mut found: Vec<String> = Vec::new();
+    for line in out.stdout.lines() {
+        if line.starts_with('/') && !found.iter().any(|f| f == line) {
+            found.push(line.to_string());
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,5 +562,128 @@ mod tests {
         assert!(from_read("/a.md\n7 1\nbytes\n!!!\n", on, false).is_err());
         let img = from_read("/a.png\n3 1\nbytes\nAAEC\n", on, true).unwrap();
         assert_eq!(img.data.as_deref(), Some("AAEC"));
+    }
+
+    #[test]
+    fn only_a_relative_path_without_wildcards_is_looked_for() {
+        assert!(written_ok("configuration/mod.rs"));
+        assert!(written_ok("crates/api/src/configuration/mod.rs"));
+        assert!(written_ok("NOTES.md"));
+        for bad in [
+            "",
+            "/etc/passwd",
+            "~/a.md",
+            "-name",
+            "../secret.md",
+            "a/../b.md",
+            "a//b.md",
+            "src/*.rs",
+            "a?.md",
+            "[ab].md",
+            "a\\b.md",
+            "a\nb.md",
+        ] {
+            assert!(!written_ok(bad), "{bad:?}");
+        }
+        assert!(!written_ok(&"a/".repeat(600)));
+        assert!(place_ok("/srv/shop") && place_ok("~") && place_ok("~/code"));
+        assert!(!place_ok("srv/shop") && !place_ok("~me/x") && !place_ok("/a\nb"));
+    }
+
+    /// A file at `rel` under `dir`, with its folders.
+    fn put(dir: &std::path::Path, rel: &str) -> String {
+        let f = dir.join(rel);
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "x").unwrap();
+        f.to_string_lossy().into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_written_path_is_found_in_the_first_folder_that_has_it() {
+        let dir = folder("find-written");
+        let session = dir.join("session");
+        let review = dir.join("review/src/Shop");
+        let older = dir.join("older");
+        std::fs::create_dir_all(&session).unwrap();
+        let want = put(&review, "crates/api/src/configuration/mod.rs");
+        let other = put(&older, "configuration/mod.rs");
+        put(&review, "node_modules/x/configuration/mod.rs");
+        put(&review, "target/debug/configuration/mod.rs");
+        let s = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let places = [s(&dir.join("gone")), s(&session), s(&review), s(&older)];
+        // The first folder that has it wins, past ones that don't (or
+        // aren't there); dependencies and builds aren't looked in.
+        assert_eq!(
+            find_written(None, &places, "configuration/mod.rs")
+                .await
+                .unwrap(),
+            vec![want.clone()]
+        );
+        assert_eq!(
+            find_written(None, &places, "./api/src/configuration/mod.rs")
+                .await
+                .unwrap(),
+            vec![want]
+        );
+        // A name the folders share only at a folder's edge isn't a match.
+        assert!(
+            find_written(None, &places, "tion/mod.rs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        // Several in one folder: all of them, for the person to pick.
+        put(&older, "b/configuration/mod.rs");
+        let mut both = find_written(None, &places[3..], "configuration/mod.rs")
+            .await
+            .unwrap();
+        both.sort();
+        assert_eq!(both.len(), 2);
+        assert!(both.contains(&other));
+        assert!(
+            find_written(None, &places, "nowhere/mod.rs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            find_written(None, &[], "configuration/mod.rs")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(find_written(None, &places, "../mod.rs").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_folder_inside_a_repository_looks_through_the_whole_repository() {
+        let dir = folder("find-written-repo");
+        let repo = dir.join("Shop");
+        let deep = repo.join("crates/workflow/src/handlers");
+        std::fs::create_dir_all(&deep).unwrap();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            eprintln!("git isn't here; skipped");
+            return;
+        }
+        let want = put(&repo, "crates/api/src/configuration/mod.rs");
+        let places = [deep.to_string_lossy().into_owned()];
+        let found = find_written(None, &places, "configuration/mod.rs")
+            .await
+            .unwrap();
+        // git's top folder can be written through a link (macOS's /var is
+        // /private/var): the same file either way.
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            std::fs::canonicalize(&found[0]).unwrap(),
+            std::fs::canonicalize(&want).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

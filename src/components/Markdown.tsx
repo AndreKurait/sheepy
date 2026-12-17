@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
+import { searchOrder } from "../lib/workplaces.js";
 
 /**
  * A file to show in the viewer beside the conversation (null machine: this
@@ -11,7 +12,12 @@ import { linkPaths, linkTarget, resolvePath } from "../lib/artifacts.js";
  * from, which comments on it are sent to. `written`: a relative path as the
  * agent wrote it, read from its session's folder.
  */
-export type FileToOpen = { machine: string | null; path: string; anchor?: string | null; from?: string | null; written?: string | null };
+export type FileToOpen = {
+  machine: string | null; path: string; anchor?: string | null; from?: string | null;
+  // A relative path as the agent wrote it, and where to look for it when it
+  // isn't in the session's folder (lib/workplaces.js searchOrder).
+  written?: string | null; places?: string[] | null;
+};
 /** Opens a file in the viewer (App provides it). */
 export const OpenFile = createContext<((f: FileToOpen) => void) | null>(null);
 /**
@@ -20,7 +26,7 @@ export const OpenFile = createContext<((f: FileToOpen) => void) | null>(null);
  * it. Where it's known, paths in an agent's messages are links that open
  * in the viewer, relative ones from the folder.
  */
-export const FilePlace = createContext<{ machine: string | null; folder: string; address?: string | null } | null>(null);
+export const FilePlace = createContext<{ machine: string | null; folder: string; address?: string | null; places?: () => string[] } | null>(null);
 
 /** Text to the clipboard: the browser's way, else the old one. */
 export async function copyToClipboard(text: string) {
@@ -86,7 +92,11 @@ function linkFor(typed: boolean) {
       // relative one with no folder to start from goes as it is, and the
       // viewer says why it can't be read).
       const from = files?.address ?? null;
-      if (path && files) return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from, written: /^[/~]/.test(path) ? null : path });
+      if (path && files) {
+        const written = /^[/~]/.test(path) ? null : path;
+        const places = written ? searchOrder(files.places?.() ?? [], files.folder) : null;
+        return files.open({ machine: files.machine, path: resolvePath(path, files.folder) ?? path, from, written, places });
+      }
       const to = linkTarget(href, files?.folder ?? null);
       if (to.kind === "web") openUrl(to.url);
       else if (to.kind === "file" && files) files.open({ machine: files.machine, path: to.path, anchor: to.anchor, from });

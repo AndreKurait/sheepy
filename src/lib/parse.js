@@ -2,6 +2,8 @@
 // { kind: "user" | "assistant" | "tools" | "note", key, text, images, items }.
 // Images come out as { data (base64) | path, ext } for the view to cache.
 
+import { addPlaces, placesOf } from "./workplaces.js";
+
 const MAX_RESULT = 6000;
 
 const stripAnsi = (s) => s.replace(/\u001b\[[0-9;?]*[ -\/]*[@-~]/g, "");
@@ -78,6 +80,9 @@ export class Transcript {
     // Tokens the session used, per model, from its replies (each counted once).
     this.tokens = {};
     this.counted = new Set();
+    // The folders its agent worked in, oldest first (lib/workplaces.js):
+    // where a relative path it writes may be from.
+    this.places = [];
     // Where the conversation can be forked from (forkPoint). Claude Code: its
     // latest reply that's text alone (a cut there leaves no tool call
     // unanswered). Codex: whole turns, by id, once they're over.
@@ -226,6 +231,7 @@ export class Transcript {
     // about it shows it from here, exactly (lib/asks.js).
     const command = commandOf(input);
     if (command) item.command = command;
+    this.places = addPlaces(this.places, placesOf(input));
     group.items.push(item);
     if (id) this.tools.set(id, item);
   }
