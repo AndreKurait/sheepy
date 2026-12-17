@@ -14,7 +14,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Runtime, State};
 
 pub struct Pty {
     writer: Box<dyn Write + Send>,
@@ -46,8 +46,8 @@ fn size(cols: u16, rows: u16) -> PtySize {
 
 /// Opens a view of `address`'s screen, `cols` by `rows`, as `id`.
 #[tauri::command]
-pub fn terminal_open(
-    app: AppHandle,
+pub fn terminal_open<R: Runtime>(
+    app: AppHandle<R>,
     ptys: State<'_, Ptys>,
     id: String,
     address: String,
@@ -76,8 +76,8 @@ fn attach_command(address: &str) -> Result<CommandBuilder, String> {
 /// for it (the window names the machine, never the target), then `cd` to
 /// `cwd` there.
 #[tauri::command]
-pub async fn shell_open(
-    app: AppHandle,
+pub async fn shell_open<R: Runtime>(
+    app: AppHandle<R>,
     ptys: State<'_, Ptys>,
     id: String,
     machine: Option<String>,
@@ -141,7 +141,7 @@ fn login_shell(
 }
 
 /// Sends a view's events to the window, as "pty".
-fn to_window(app: AppHandle) -> impl Fn(serde_json::Value) + Send + 'static {
+fn to_window<R: Runtime>(app: AppHandle<R>) -> impl Fn(serde_json::Value) + Send + 'static {
     move |event| {
         let _ = app.emit("pty", event);
     }
@@ -509,6 +509,94 @@ mod tests {
         new.ended("v1");
         assert_eq!(ptys.0.lock().unwrap().len(), 1, "one view under the id");
         close(&ptys, "v1");
+    }
+
+    /// Tauri's mock app with the views kept, and what it sends the window
+    /// as "pty" events.
+    fn app_with_views() -> (tauri::App<tauri::test::MockRuntime>, Events) {
+        use tauri::{Listener, Manager};
+        let app = tauri::test::mock_app();
+        app.manage(Ptys::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.listen_any("pty", move |event| {
+            let _ = tx.send(serde_json::from_str(event.payload()).unwrap());
+        });
+        (app, Events(rx))
+    }
+
+    #[test]
+    fn the_window_opens_a_view_types_into_it_resizes_and_closes_it() {
+        use tauri::Manager;
+        let herdr = hc::fake::Herdr::new(
+            r#"echo "attached to $2"; read line; echo "typed $line"; read wait"#,
+        );
+        let (app, events) = app_with_views();
+        let ptys = || app.state::<Ptys>();
+        terminal_open(
+            app.handle().clone(),
+            ptys(),
+            "v1".into(),
+            "vps/t2".into(),
+            100,
+            30,
+        )
+        .unwrap();
+        assert_eq!(
+            events.shown_until("v1", "attached to vps/t2\r\n"),
+            "attached to vps/t2\r\n"
+        );
+        terminal_input(ptys(), "v1".into(), "hi\r".into()).unwrap();
+        assert_eq!(
+            events.shown_until("v1", "typed hi\r\n"),
+            "hi\r\ntyped hi\r\n"
+        );
+        assert_eq!(size_of(&ptys(), "v1"), (100, 30));
+        terminal_resize(ptys(), "v1".into(), 132, 50).unwrap();
+        assert_eq!(size_of(&ptys(), "v1"), (132, 50));
+        terminal_close(ptys(), "v1".into());
+        events.ended("v1");
+        assert_eq!(
+            terminal_input(ptys(), "v1".into(), "x".into()),
+            Err(CLOSED.to_string())
+        );
+        assert_eq!(herdr.calls(), ["attach vps/t2"]);
+        assert_eq!(
+            terminal_open(
+                app.handle().clone(),
+                ptys(),
+                "v2".into(),
+                "-rf".into(),
+                80,
+                24
+            ),
+            Err("not a terminal: -rf".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn the_window_gets_no_shell_on_a_machine_without_an_ssh_target() {
+        use tauri::Manager;
+        // (Opening one would run ssh here: not in a test.)
+        let herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+        let (app, _events) = app_with_views();
+        assert_eq!(
+            shell_open(
+                app.handle().clone(),
+                app.state::<Ptys>(),
+                "s2".into(),
+                Some("elsewhere".into()),
+                None,
+                80,
+                24
+            )
+            .await,
+            Err("no ssh target for elsewhere".to_string())
+        );
+        assert!(
+            app.state::<Ptys>().0.lock().unwrap().is_empty(),
+            "no view kept"
+        );
+        assert_eq!(herdr.calls(), ["machine ls --json"]);
     }
 
     #[test]
