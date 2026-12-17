@@ -19,7 +19,7 @@
 - A pause that isn't the end. Claude Code says "idle" when it ends a turn while background work is still running, and then starts a new turn when that work finishes. Measured: a turn that started a 10-second background command reported a result and idle at 6.7 s ("started") and the real end at 17.5 s ("all done"). Only the second one counts. Sub-agents hold Done back until they finish; a background command (a dev server, a watcher) holds it for at most 1 minute, so a process that never ends can't block Done forever.
 - A turn the person stopped themselves, or one with a follow-up already queued (`queued_turn_count`, Codex's queue).
 - Retried errors (Codex `error` with `willRetry: true`, Claude Code `api_retry`).
-- Questions that don't block (`non_blocking` on Claude Code, `isBlocking: false` on Codex).
+- Questions that don't block (`isBlocking: false` on Codex). Claude Code 2.1.351 has no such flag: every `can_use_tool` blocks.
 - Quick exchanges under 30 seconds: a reply that fast is seen anyway. Whether the person is looking does the real filtering: Done never fires for the session that's open while the window has focus.
 - Anything about the session that's open while the window has focus.
 - Anything already shown: no replay when Sheepy starts, and nothing more from a session that is already unread.
@@ -76,7 +76,7 @@ Sessions not run by the helper (a plain `claude` in a terminal) get Needs you fr
    - set `CLAUDE_CODE_SDK_READS_SESSION_STATE=1`, and take state from `session_state_changed`;
    - track background tasks;
    - mark each ask as blocking or not;
-   - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from `thread/status`.
+   - on Codex, handle `serverRequest/resolved`, ignore retried errors, and take idle from the main thread's `turn/completed` (other threads' turns are its sub-agents).
 
    Older helpers keep working; their sessions get Needs you only, until they're moved to the new helper.
 2. **Window**:

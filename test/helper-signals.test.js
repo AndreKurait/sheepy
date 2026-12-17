@@ -292,6 +292,14 @@ test("Claude Code is asked for its session state, as its Agent SDK asks", async 
   assert.equal(readFileSync(program + ".env", "utf8"), "1");
 });
 
+test("before any message, a helper says the person hasn't sent one: null, not 0", async () => {
+  for (const agent of ["claude", "codex"]) {
+    const { dir } = await run(agent, [], [], { settle: 100 });
+    const s = JSON.parse(readFileSync(join(dir, "agent", "state"), "utf8"));
+    assert.equal(s.input_at, null, agent);
+    assert.ok(s.state_at > 0, `${agent}: its state changed when it was ready`);
+  }
+});
 
 test("Claude Code: a turn ending while a sub-agent runs isn't idle; idle is when it says so", async () => {
   // As recorded: a result while its sub-agent runs, the sub-agent's own

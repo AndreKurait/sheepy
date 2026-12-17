@@ -51,7 +51,7 @@ class Helper:
         self.lock = threading.RLock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
-                      "state_at": 0, "asks": [], "background": [], "queued": 0, "input_at": 0, "stopped": False}
+                      "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
