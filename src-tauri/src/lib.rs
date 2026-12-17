@@ -422,8 +422,10 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// the file it runs. Failing that, asks the login shell for the real file
 /// (`whence -p` in zsh, `type -P` in bash, `command -v` in a shell with
 /// neither, like dash: a name that isn't a path is then refused), since its
-/// PATH is the one the user has. Prints the answer after SHEEPY-PATH:, or nothing.
-const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$("${SHELL:-/bin/sh}" -lic 'whence -p "$1" 2>/dev/null || type -P "$1" 2>/dev/null || command -v "$1" 2>/dev/null' sh "$1" 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+/// PATH is the one the user has. The name goes to it in SHEEPY_PROGRAM, not
+/// as $1: startup files can reset a shell's arguments (`set --`).
+/// Prints the answer after SHEEPY-PATH:, or nothing.
+const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "${SHELL:-/bin/sh}" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
@@ -2570,6 +2572,45 @@ mod tests {
             started(&o, Some("vps"), Some("/srv/shop")).unwrap_err(),
             "There's no folder /srv/shop on vps (or Claude Code isn't installed there)."
         );
+    }
+
+    #[test]
+    fn a_login_shell_whose_startup_files_reset_its_arguments_still_finds_the_program() {
+        let dir = std::env::temp_dir().join(format!("sheepy-look-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("claude");
+        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        let shell = dir.join("resets");
+        // A login shell whose startup files run `set --`, and whose PATH has claude.
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                bin.display()
+            ),
+        )
+        .unwrap();
+        for f in [&exe, &shell] {
+            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(PROGRAM_LOOK)
+            .arg("sh")
+            .arg("claude")
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", &shell)
+            .output()
+            .unwrap();
+        let found = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(
+            program_path(&found, "claude").as_deref(),
+            Some(exe.to_str().unwrap())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
