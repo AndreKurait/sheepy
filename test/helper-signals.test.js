@@ -237,7 +237,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
     argv = [join(dir, "hold.py"), HELPER, JSON.stringify(hold), ...argv.slice(1)];
   }
   const err = openSync(join(dir, "helper.err"), "w");
-  const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1" } });
+  const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", SHEEPY_SHELL_ENV: "0" } });
   closeSync(err);
   const states = [];
   let last = "";
