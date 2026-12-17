@@ -8,15 +8,105 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::process::Command;
 
-/// Where herdr-core is: on PATH, else where its installer puts it.
+/// Where herdr-core is: on PATH, else where its installer puts it. In tests,
+/// the stand-in the test made (`fake::Herdr`), never the real one.
 pub fn bin() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/herdr-core");
-        if local.exists() {
-            return local;
+    #[cfg(test)]
+    return fake::bin();
+    #[cfg(not(test))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let local = PathBuf::from(home).join(".local/bin/herdr-core");
+            if local.exists() {
+                return local;
+            }
+        }
+        PathBuf::from("herdr-core")
+    }
+}
+
+/// A stand-in for herdr-core in tests, so they can drive what runs it
+/// without the real one, which could end a developer's own terminals.
+#[cfg(test)]
+pub mod fake {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    thread_local! {
+        /// Per test thread, so tests running at once don't share one. A
+        /// `#[tokio::test]` runs its tasks on its own thread; work moved to
+        /// another thread finds no stand-in and fails to start herdr-core.
+        static HERDR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Where no herdr-core is: what a test without a stand-in runs.
+    const NONE: &str = "/nonexistent/herdr-core";
+
+    pub(super) fn bin() -> PathBuf {
+        HERDR
+            .with(|h| h.borrow().clone())
+            .unwrap_or_else(|| PathBuf::from(NONE))
+    }
+
+    /// herdr-core for this test's thread, until dropped: `script`, sh with
+    /// the call's arguments as `$@`, run after the call is noted for `calls`.
+    pub struct Herdr {
+        dir: PathBuf,
+    }
+
+    impl Herdr {
+        pub fn new(script: &str) -> Herdr {
+            static MADE: AtomicUsize = AtomicUsize::new(0);
+            let n = MADE.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("sheepy-herdr-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let text = dir.join("herdr-core.sh");
+            std::fs::write(
+                &text,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.calls\"\n{script}\n"),
+            )
+            .unwrap();
+            // Copied by another process, so this one never has the program
+            // open for writing: a child another test forked meanwhile would
+            // keep it open, and running it would fail ("Text file busy").
+            let path = dir.join("herdr-core");
+            let copied = std::process::Command::new("cp")
+                .arg(&text)
+                .arg(&path)
+                .status();
+            assert!(
+                copied.unwrap().success(),
+                "couldn't make {}",
+                path.display()
+            );
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            HERDR.with(|h| *h.borrow_mut() = Some(path));
+            Herdr { dir }
+        }
+
+        /// Its folder, where a script can leave files (`"$0.<name>"`).
+        pub fn dir(&self) -> &std::path::Path {
+            &self.dir
+        }
+
+        /// The calls it got, oldest first: each one's arguments, space-separated.
+        pub fn calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.join("herdr-core.calls"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
         }
     }
-    PathBuf::from("herdr-core")
+
+    impl Drop for Herdr {
+        fn drop(&mut self) {
+            HERDR.with(|h| *h.borrow_mut() = None);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
 }
 
 /// The machine an address is on (`vps/t1f`), or None for this computer.
@@ -157,6 +247,72 @@ pub async fn sh(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn herdr_core_is_the_tests_stand_in_and_never_the_real_one() {
+        let none = run(&["ls"]).await.unwrap_err();
+        assert!(none.contains("can't run herdr-core"), "{none}");
+        let herdr = fake::Herdr::new("echo listed");
+        let out = run(&["ls", "--json"]).await.unwrap();
+        assert_eq!(out.stdout, "listed\n");
+        assert_eq!(herdr.calls(), ["ls --json"]);
+        drop(herdr);
+        assert!(run(&["ls"]).await.is_err(), "gone with the stand-in");
+    }
+
+    #[tokio::test]
+    async fn exec_on_a_machine_goes_through_herdr_core_and_decodes_its_answer() {
+        // "hi\n" and "e", base64.
+        let herdr = fake::Herdr::new(r#"echo '{"code": 3, "stdout": "aGkK", "stderr": "ZQ=="}'"#);
+        let out = exec(Some("vps"), &["echo".into(), "hi".into()], 7)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (3, "hi\n", "e")
+        );
+        assert_eq!(
+            herdr.calls(),
+            ["exec --json --on vps --timeout 7 -- echo hi"]
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_on_a_machine_says_why_it_failed() {
+        let argv = ["true".to_string()];
+        {
+            let _herdr = fake::Herdr::new(r#"echo '{"timed_out": true, "code": -1}'"#);
+            let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
+            assert_eq!(err, "took longer than 2s on vps");
+        }
+        {
+            let _herdr = fake::Herdr::new("echo 'vps is unreachable' >&2; exit 1");
+            assert_eq!(
+                exec(Some("vps"), &argv, 2).await.unwrap_err(),
+                "vps is unreachable"
+            );
+        }
+        {
+            let _herdr = fake::Herdr::new("echo not json");
+            let err = exec(Some("vps"), &argv, 2).await.unwrap_err();
+            assert!(
+                err.starts_with("herdr-core exec answered something unexpected"),
+                "{err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn exec_with_input_feeds_it_and_gives_the_exit_code() {
+        let herdr = fake::Herdr::new(r#"cat > "$0.input"; exit 5"#);
+        let code = exec_with_input("vps", &["tee", "f"], b"some input", 3)
+            .await
+            .unwrap();
+        assert_eq!(code, 5);
+        assert_eq!(herdr.calls(), ["exec -i --on vps --timeout 3 -- tee f"]);
+        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
+        assert_eq!(fed, "some input");
+    }
 
     #[test]
     fn machine_of_reads_the_address() {
