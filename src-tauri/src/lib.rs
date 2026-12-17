@@ -861,6 +861,19 @@ async fn read_file(
     files::read(machine.as_deref(), &path, known, binary.unwrap_or(false)).await
 }
 
+/// A file an agent named by a relative path that isn't in its session's
+/// folder, looked for in the folders it worked in (`places`, the most
+/// recent first) on `machine` (None: this computer): the files found there
+/// (files::find_written).
+#[tauri::command]
+async fn find_written(
+    machine: Option<String>,
+    places: Vec<String>,
+    written: String,
+) -> Result<Vec<String>, String> {
+    files::find_written(machine.as_deref(), &places, &written).await
+}
+
 /// Adds the person's comments on a document to its comments file on
 /// `machine` (None: this computer), ~/.sheepy/comments/`name`: `records`
 /// as JSON lines, appended. Only a hashed name in that folder is written
@@ -2094,6 +2107,7 @@ pub fn run() {
             agent_settings_read,
             agent_settings_write,
             read_file,
+            find_written,
             comments_append,
             user_name,
             models,

@@ -1,0 +1,70 @@
+# Builds Sheepy.app on a Mac runner and publishes it as the release's
+# files and notes. release.yml calls it: on one Mac image, then on another
+# when that build doesn't succeed (GitHub's Mac runners are sometimes not
+# to be had: a build waits, then is cancelled). Publishing carries on with
+# a release a first try made (scripts/publish-release.sh), so running it
+# twice can't make two releases.
+name: App
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: The Mac runner image to build on
+        type: string
+        required: true
+      tag:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      previous:
+        type: string
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: npm ci
+      - name: Stamp the version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          jq --arg v "$VERSION" '.version = $v' src-tauri/tauri.conf.json > t.json && mv t.json src-tauri/tauri.conf.json
+          jq --arg v "$VERSION" '.version = $v' package.json > p.json && mv p.json package.json
+      - run: npx tauri build --bundles app
+      - name: Package
+        run: |
+          cd src-tauri/target/release/bundle/macos
+          ditto -c -k --keepParent Sheepy.app "$GITHUB_WORKSPACE/Sheepy-aarch64.zip"
+          cd "$GITHUB_WORKSPACE"
+          shasum -a 256 Sheepy-aarch64.zip > Sheepy-aarch64.zip.sha256
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PREV: ${{ inputs.previous }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: node scripts/release-notes.mjs > notes.md && cat notes.md
+      # Tries again when GitHub fails (its 500s), and carries on with a
+      # release an earlier try made (scripts/publish-release.sh).
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+          NOTES: notes.md
+        run: sh scripts/publish-release.sh Sheepy-aarch64.zip Sheepy-aarch64.zip.sha256

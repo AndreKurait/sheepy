@@ -758,7 +758,11 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   // Its address too, so comments on a file opened from here are sent here
   // (not for a session running elsewhere: Sheepy can't message it).
   const placeAddress = ext ? null : target.address;
-  const place = useMemo(() => ({ machine, folder: placeFolder, address: placeAddress }), [machine, placeFolder, placeAddress]);
+  // And the folders its agent worked in (cd'd to, read files in), where a
+  // relative path it writes may be from when it isn't in the session's.
+  const placesNow = useRef<string[]>([]);
+  placesNow.current = transcript?.places ?? [];
+  const place = useMemo(() => ({ machine, folder: placeFolder, address: placeAddress, places: () => placesNow.current }), [machine, placeFolder, placeAddress]);
   const moveToTerminal = async () => {
     const session = helper?.session ?? helped.session;
     if (!helper || !session) return;
