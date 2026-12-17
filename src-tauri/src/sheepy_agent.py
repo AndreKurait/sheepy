@@ -945,6 +945,8 @@ NOT_FROM_SHELL = {"ANTHROPIC_API_KEY", "CLAUDE_CONFIG_DIR"}
 SHELL_ENV_NAME = "sheepy-shell-env.json"
 SHELL_ENV_MAX_AGE = 3600
 SHELL_ENV_FOLDERS = 32
+# How long a shell that printed its environment gets to exit before it's killed.
+SHELL_EXIT_SECONDS = 2
 # What a login shell reads: in the home folder (and zsh's in $ZDOTDIR), fish's
 # under ~/.config/fish, and the system's (macOS's path_helper reads /etc/paths
 # and /etc/paths.d, where installers add to PATH). A folder counts as changed
@@ -970,7 +972,8 @@ def shell_env(cwd, timeout=10):
     shell = os.environ.get("SHELL") or ""
     if not shell or not os.path.exists(shell):
         return None
-    folder = cwd if os.path.isdir(cwd) else os.path.expanduser("~")
+    # Sheepy passes "." and starts the helper in the folder: key by where that is.
+    folder = os.path.abspath(cwd) if os.path.isdir(cwd) else os.path.expanduser("~")
     env = kept_shell_env(shell, folder)
     if env is None:
         # Before the shell runs, so a file saved while it runs counts as changed.
@@ -1101,6 +1104,7 @@ def read_shell_env(shell, cwd, timeout):
         return None
     out = b""
     until = time.monotonic() + timeout
+    read = False
     try:
         while out.count(mark) < 2:
             left = until - time.monotonic()
@@ -1110,18 +1114,32 @@ def read_shell_env(shell, cwd, timeout):
             if not more:
                 return None
             out += more
+        read = True
     finally:
         p.stdout.close()
-        try:
-            os.killpg(p.pid, 9)
-        except OSError:
-            pass
-        p.wait()
+        end_shell(p, read)
     try:
         env = json.loads(out.split(mark)[1].decode("utf-8"))
     except ValueError:
         return None
     return {k: v for k, v in env_entries(env).items() if k not in SHELL_ONLY and k not in NOT_FROM_SHELL}
+
+
+def end_shell(p, read):
+    """A shell that gave its environment ends by itself: wait for it, and leave
+    the jobs its startup files started running, as a terminal does. One that
+    failed or hung is killed with everything it started."""
+    if read:
+        try:
+            p.wait(SHELL_EXIT_SECONDS)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+    try:
+        os.killpg(p.pid, 9)
+    except OSError:
+        pass
+    p.wait()
 
 
 def sh_quote(s):

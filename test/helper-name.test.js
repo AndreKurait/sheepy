@@ -38,7 +38,8 @@ async function run(extra, env = undefined, inbox = [], cwd = undefined) {
   writeFileSync(program, FAKE);
   chmodSync(program, 0o755);
   const folder = join(dir, "agent");
-  const p = spawn("python3", [HELPER, folder, "claude", cwd ?? dir, program, ...extra], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
+  // As Sheepy starts it (agentd.rs): in the session's folder, which it's told is ".".
+  const p = spawn("python3", [HELPER, folder, "claude", ".", program, ...extra], { cwd: cwd ?? dir, stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0", ...env } });
   const deadline = Date.now() + 5000;
   while (!existsSync(program + ".args") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   await new Promise((r) => setTimeout(r, 300));
@@ -250,6 +251,8 @@ test("each folder gets its shell's own environment: a version manager may set an
   assert.equal((await run([], reading(dir, shell), [], b)).agentEnv.FROM_SHELL, "in project-b");
   assert.equal((await run([], reading(dir, shell), [], a)).agentEnv.FROM_SHELL, "in project-a");
   assert.equal(runsOf(shell), 2, "once in each");
+  const { folders } = JSON.parse(readFileSync(keptIn(dir), "utf8"));
+  assert.deepEqual(Object.keys(folders).sort(), [a, b], "kept by where each is, not by the \".\" Sheepy passes");
 });
 
 test("the shell runs again for a changed startup file, another shell or PATH, or once what's kept is an hour old", async () => {
@@ -327,13 +330,30 @@ test("a startup file that prints bytes that aren't UTF-8: the agent still gets t
   assert.equal(agentEnv.FROM_SHELL, "yes");
 });
 
+// The job a stand-in shell left running, by the pid it wrote: alive or not, and ended.
+function endJob(shell) {
+  const pid = Number(readFileSync(shell + ".job", "utf8"));
+  let alive = true;
+  try { process.kill(pid, "SIGKILL"); } catch { alive = false; }
+  return alive;
+}
+
 test("a startup file that leaves a job running: the shell's environment at once, not after its 10 s", async () => {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
-  const shell = standIn(dir, '#!/bin/sh\nsleep 30 &\nexport FROM_SHELL=yes\neval "$4"\n');
+  const shell = standIn(dir, '#!/bin/sh\nsleep 30 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
   const started = Date.now();
   const { agentEnv } = await run([], reading(dir, shell));
   assert.equal(agentEnv.FROM_SHELL, "yes");
   assert.ok(Date.now() - started < 5000, `started in ${Date.now() - started} ms`);
+  endJob(shell);
+});
+
+test("a job a startup file starts in the background keeps running, as it does in a terminal", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-shell-"));
+  const shell = standIn(dir, '#!/bin/sh\nsleep 30 >/dev/null 2>&1 &\necho $! > "$0.job"\nexport FROM_SHELL=yes\neval "$4"\n');
+  const { agentEnv } = await run([], reading(dir, shell));
+  assert.equal(agentEnv.FROM_SHELL, "yes");
+  assert.equal(endJob(shell), true, "still running after the shell was read");
 });
 
 test("the shell's API key and Claude Code folder aren't taken: chat mode would bill the key without asking, and log where Sheepy doesn't look", async () => {
