@@ -248,7 +248,8 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 }
 
 /// Where in a test machine's home the harness keeps its own programs,
-/// first on its PATH: `ps` and `ssh` that see only the test's own.
+/// first on its PATH: `ps` and `ssh` that see only the test's own, and
+/// links to the [`SYSTEM_TOOLS`].
 const HARNESS_BIN: &str = ".harness/bin";
 
 /// A test machine's login shell (its `SHELL`): reads the home's `.profile`
@@ -281,6 +282,8 @@ exec /bin/sh -c "$p$c" "$@"
 /// `ps` on a test machine: the system's, for the test process's
 /// descendants only; any other process is as if it weren't there, so no
 /// script a test runs can list or signal (`kill $(ps …)`) the developer's.
+/// The root is the whole test binary, not the one test: a test can still
+/// see the programs other tests running beside it started.
 const PS: &str = r#"#!/bin/sh
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '

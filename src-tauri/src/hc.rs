@@ -302,7 +302,9 @@ impl CoreError {
 
     /// Whether herdr-core, exiting with `code`, printed it: the code is
     /// the one it gives for the error's kind. A program that `exec` ran
-    /// may print the same shape, with its own code.
+    /// may print the same shape, with its own code. Kinds herdr-core
+    /// exits 1 for stay ambiguous: a program that printed one and exited 1
+    /// is taken for herdr-core.
     pub fn is_herdr_cores(&self, code: i32) -> bool {
         CoreError::exit_code_of(&self.kind) == code
     }
