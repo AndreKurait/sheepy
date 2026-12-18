@@ -96,8 +96,12 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// started: { sessions: [{ agent, pid, ancestors, cwd, session, log, title,
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
-    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    sessions_found(hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?)
+}
+
+/// What agents.py discover printed, or why it couldn't look.
+fn sessions_found(out: hc::Out) -> Result<Value, String> {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
@@ -115,7 +119,7 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
@@ -145,9 +149,11 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
-/// run in); nothing without it.
+/// run in); without it, exit 127 as a shell's for a program it can't find,
+/// told from agents.py failing (1).
 const AGENTS_PY: &str = include_str!("agents.py");
-const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
+const PYTHON_MISSING: i32 = 127;
+const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
 py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
@@ -1005,5 +1011,36 @@ con.commit()
             (out.code, out.stdout.as_str(), out.stderr.as_str()),
             (1, "", "")
         );
+    }
+
+    /// Without python3 the script says so as a shell does for a program it
+    /// can't find (127), so agents.py failing (1, why on stderr) isn't taken
+    /// for python3 missing: the window keeps the sessions it last found.
+    #[test]
+    fn python3_missing_is_told_from_agents_py_failing() {
+        let nothing = crate::hc::fake::Folder::new();
+        std::fs::create_dir_all(nothing.path()).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", PYTHON, "sh", "print('ran')"])
+            .env_clear()
+            .env("PATH", nothing.path())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(127));
+        let missing = hc::Out {
+            code: 127,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            sessions_found(missing),
+            Ok(json!({ "sessions": [], "note": "python3 isn't installed there" }))
+        );
+        let failed = hc::Out {
+            code: 1,
+            stdout: String::new(),
+            stderr: "Traceback (most recent call last):\nFileNotFoundError: x".into(),
+        };
+        assert_eq!(sessions_found(failed), Err("FileNotFoundError: x".into()));
     }
 }
