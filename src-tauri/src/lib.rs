@@ -7250,6 +7250,42 @@ mod tests {
         }
     }
 
+    /// RESUMERS lists each process with `app-server` in its command line,
+    /// and reads which of them has this conversation loaded (its writer
+    /// lock), on Linux and macOS: Codex's shared background server, which
+    /// runs it for a terminal `codex` that holds nothing itself
+    /// (pr-79-round9.md, defect 1). Of the others it has loaded, nothing.
+    #[test]
+    fn a_look_reads_whether_codexs_shared_server_has_it() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let locks = "/h/.codex/thread-writer-locks";
+        let open = [format!("{locks}/SID.lock"), format!("{locks}/Q.lock")];
+        let open: Vec<&str> = open.iter().map(String::as_str).collect();
+        let mut server = fake::Process::new(me, 95, 1, "codex app-server --listen unix://");
+        server.open = &open;
+        fake::processes(
+            home.path(),
+            &[fake::Process::new(me, 94, 1, "codex resume SID"), server],
+        );
+        for (os, argv) in [
+            ("Linux", "codex\x1fapp-server\x1f--listen\x1funix://\x1f"),
+            ("Darwin", "codex\x1f\x1fapp-server\x1f--listen\x1funix://"),
+        ] {
+            fake::runs_on(home.path(), os);
+            let (out, code) = look_named("94");
+            assert_eq!(code, Some(0), "{os}");
+            assert!(out.contains(&format!("A 95 {me} {argv}\n")), "{os}: {out}");
+            let files: Vec<&str> = out
+                .lines()
+                .filter(|l| l.starts_with("F ") || l.starts_with("L "))
+                .collect();
+            assert_eq!(files, [format!("F 95 {locks}/SID.lock")], "{os}");
+            let copies = copies_in(&out, "SID", &[94]);
+            assert_eq!((copies.served, copies.held), (true, vec![]), "{os}");
+        }
+    }
+
     /// Ending a Codex whose conversation Codex's shared background server
     /// runs (pr-79-round9.md, defect 1), or that runs other conversations
     /// too (defect 2), ends nothing, and says why and what works.
@@ -7291,9 +7327,24 @@ mod tests {
                     .to_string()
             )
         );
+        // A Claude Code the window names isn't Codex's to run.
+        let as_claude = end_outside(
+            Some("eo".into()),
+            106,
+            "claude".into(),
+            CLAUDE_SESSION.into(),
+        );
+        assert_eq!(
+            as_claude.await,
+            Err(
+                "Sheepy can't confirm that process 106 on eo still runs it, so it was left \
+                 running: quit it where it runs."
+                    .to_string()
+            )
+        );
         assert_eq!(
             herdr.calls(),
-            [106, 107].map(|pid| looking_for_processes("eo", CLAUDE_SESSION, &[pid])),
+            [106, 107, 106].map(|pid| looking_for_processes("eo", CLAUDE_SESSION, &[pid])),
             "only looked"
         );
     }
