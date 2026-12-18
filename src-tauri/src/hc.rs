@@ -46,15 +46,18 @@ pub fn program_allowed(path: &str) -> bool {
     }
 }
 
-/// A program to run on this computer, with the environment Sheepy has. In
+/// A program to run on this computer, with the environment Sheepy has,
+/// ended if Sheepy stops waiting for it (a timeout, a dropped call). In
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
 /// runs reaches the real home, shell or PATH.
 #[allow(clippy::disallowed_methods)] // The one place programs are made.
 pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(test)]
-    return Command::from(fake::command(program));
+    let mut cmd = Command::from(fake::command(program));
     #[cfg(not(test))]
-    Command::new(program)
+    let mut cmd = Command::new(program);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 /// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
@@ -171,11 +174,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = local_command(prog)
-                .args(rest)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output();
+            let child = local_command(prog).args(rest).stdin(Stdio::null()).output();
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -519,14 +518,16 @@ mod tests {
         false
     }
 
-    /// Reads the pid a script left in `file`, once it's there.
+    /// Reads the pid a script left in `file`, once it's there (within 10 s,
+    /// else the test fails rather than waiting forever).
     async fn pid_in(file: &std::path::Path) -> String {
-        loop {
+        for _ in 0..500 {
             if let Ok(pid) = std::fs::read_to_string(file) {
                 return pid.trim().to_string();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        panic!("no pid in {} after 10 s", file.display())
     }
 
     /// A call Sheepy stops waiting for ends its process, here or through
@@ -546,6 +547,22 @@ mod tests {
         assert!(
             ends(&pid_in(&home.join("pid")).await).await,
             "the local one"
+        );
+        // Any other program run here (an installer, `ssh -G`) as well.
+        let given_up = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            local_command("sh")
+                .args([
+                    "-c",
+                    r#"echo $$ > "$HOME/other.part"; mv "$HOME/other.part" "$HOME/other"; exec sleep 30"#,
+                ])
+                .output(),
+        )
+        .await;
+        assert!(given_up.is_err(), "{given_up:?}");
+        assert!(
+            ends(&pid_in(&home.join("other")).await).await,
+            "another program here"
         );
 
         let herdr = fake::Herdr::new(
