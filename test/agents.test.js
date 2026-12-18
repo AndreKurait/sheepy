@@ -44,11 +44,19 @@ const READS_CODEX_DATABASE = spawnSync("python3", ["-I", "-c", "import sqlite3, 
 // that isn't there prints nothing and fails, as ps does. A process's start
 // (lstart) is its age (etime) before the time in `clock` beside it, which is
 // when the machine was made: however long a run takes, its start stays put.
-// Its age grows from then, as a real one does.
+// Its age grows from then, as a real one does. In a German locale (machine()
+// runs agents.py in one), the start's day and month are German words, as
+// macOS's ps writes them there.
 const PS = `#!/usr/bin/env python3
 import json, os, sys, time
 here = os.path.dirname(sys.argv[0])
 clock = float(open(os.path.join(here, "clock")).read())
+locale = os.environ.get("LC_ALL") or os.environ.get("LC_TIME") or os.environ.get("LANG") or "C"
+GERMAN = {"Mon": "Mo", "Tue": "Di", "Wed": "Mi", "Thu": "Do", "Fri": "Fr", "Sat": "Sa", "Sun": "So",
+          "May": "Mai", "Oct": "Okt", "Dec": "Dez"}
+
+def words(text):
+    return " ".join(GERMAN.get(w, w) for w in text.split(" ")) if locale.startswith("de") else text
 
 def age(etime):
     e = etime.strip()
@@ -59,7 +67,7 @@ def age(etime):
     return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 def start(etime):
-    return time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(clock - age(etime))) if etime.strip() else ""
+    return words(time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(clock - age(etime)))) if etime.strip() else ""
 
 def elapsed(etime):
     if not etime.strip():
@@ -120,7 +128,8 @@ function machine(t, procs = []) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-agents-")));
   const home = join(root, "home");
   const bin = join(root, "bin");
-  const env = { SHEEPY_PROC: join(root, "proc") };
+  // A German locale, as Sheepy may take from the login shell: ps is to be asked in C's words.
+  const env = { SHEEPY_PROC: join(root, "proc"), LC_TIME: "de_DE.UTF-8" };
   mkdirSync(home);
   mkdirSync(bin);
   mkdirSync(env.SHEEPY_PROC);
@@ -674,18 +683,27 @@ const sheepyChat = (cwd, server = "/opt/homebrew/bin/codex app-server") => [
  * `others(project)`, with `logs`: [key, seconds after it began, source, thread source]. `seen`:
  * what Codex processes have open can be read ("proc", or "lsof" on a machine without /proc), and
  * `holds` { pid: [keys] } is what they have; else it can't be. `locks`: Codex keeps writer locks
- * (0.157 and later), for the sessions with these keys; `lock:<key>` in `holds` is one open.
- * `at`: the folder the Codex runs in, and `logFolder` the one its logs name, each "shop", "home"
- * (the machine's root) or "link" (a link to ~/shop, as macOS's /tmp is to /private/tmp). */
+ * (every session from 0.147), for the sessions with these keys; `lock:<key>` in `holds` is one
+ * open. `args` (or `args(project)`) is its options, or a list of its words, which /proc's
+ * stand-in also gives as its cmdline, apart. `at`: the folder the Codex runs in, and `logFolder`
+ * the one its logs name, each "shop", "home" (the machine's root), "link" (a link to ~/shop, as
+ * macOS's /tmp is to /private/tmp) or "spaced" (~/my shop). */
 function newCodex(t, { args = "", logs = [], others = () => [], seen = null, holds = {}, locks = null, at = "shop", logFolder = "shop" } = {}) {
   const began = Date.now() - 300 * SECOND;
   const m = machine(t);
   const project = join(m.root, "shop");
   mkdirSync(project);
+  mkdirSync(join(m.root, "my shop"));
   symlinkSync(project, join(m.root, "link"));
-  const folders = { shop: project, home: m.root, link: join(m.root, "link") };
-  const procs = [...codexUnder(5000001, 5000003, typeof args === "function" ? args(project) : args, { etime: "05:00", cwd: folders[at] }),
+  const folders = { shop: project, home: m.root, link: join(m.root, "link"), spaced: join(m.root, "my shop") };
+  const options = typeof args === "function" ? args(project) : args;
+  const procs = [...codexUnder(5000001, 5000003, [].concat(options).join(" "), { etime: "05:00", cwd: folders[at] }),
     ...others(project)];
+  if (Array.isArray(options)) {
+    const codex = procs.find((p) => p.pid === 5000003);
+    mkdirSync(join(m.root, "proc", "5000003"), { recursive: true });
+    writeFileSync(join(m.root, "proc", "5000003", "cmdline"), [codex.args.split(" ")[0], ...options].join("\0") + "\0");
+  }
   const paths = {};
   for (const [key, after, source = "cli", threadSource] of logs) {
     paths[key] = m.write(`.codex/sessions/2026/12/18/rollout-2026-12-18T10-00-00-${ID[key]}.jsonl`,
@@ -716,6 +734,11 @@ test("locate: where Codex keeps writer locks, an open log is a Codex's own only 
       "the picker reading a sibling's log begun in its folder 60 s after it; the sibling has quit"],
     [{ logs: [["y", 60]], locks: ["y"], others: sibling, holds: { 5000003: ["y"], 5000013: ["y", "lock:y"] } }, null,
       "the same, the sibling still running it"],
+    [{ logs: [["y", 10]], locks: ["y", "a"], holds: { 5000003: ["y", "lock:a"] } }, null,
+      "the picker reading a quit sibling's log begun 10 s after it, holding its own session's lock, whose log isn't written yet"],
+    [{ logs: [["y", 10]], locks: ["y", "a"], holds: { 5000003: ["lock:a"] } }, null, "the same, not reading it"],
+    [{ logs: [["a", 3]], locks: ["v"], holds: { 5000003: ["a"] } }, "a",
+      "a Codex that keeps no locks (older than 0.147, beside a newer one that made the folder): its log begun as it started"],
     [{ logs: [["a", 3]], locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log and lock"],
     [{ logs: [["y", 400]], locks: ["y"], holds: { 5000003: ["y", "lock:y"] } }, "y", "after a /new: that session's log and lock"],
   ];
@@ -734,11 +757,15 @@ test("locate: a Codex started with -C (--cd) gives its sessions that folder; wit
   const cases = [
     [(shop) => `-C ${shop}`, {}, "a", "run from another folder, its log run by the shared server"],
     [(shop) => `--cd=${shop}`, {}, "a", "--cd="],
+    [(shop) => `-C${shop}`, {}, "a", "-C joined to its folder"],
+    [(shop) => `-C=${shop}`, {}, "a", "-C="],
     [() => "-C shop", {}, "a", "a folder relative to the one it runs in"],
+    [(shop) => ["-C", join(dirname(shop), "my shop")], { logFolder: "spaced" }, "a", "a folder with a space in it, its words apart in /proc"],
     [(shop) => `--no-daemon -C ${shop}`, { seen: "proc", locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log open in it"],
     [(shop) => `--no-daemon -C ${shop}`, { logs: [["y", 400]], seen: "proc", locks: ["y"], holds: { 5000003: ["y", "lock:y"] } }, "y",
       "after a /new, its log and lock open"],
     [() => "--worktree", { at: "shop" }, null, "run in ~/shop, but its sessions are a new checkout's, which its command line doesn't name"],
+    [() => "-m o3 --worktree", { at: "shop" }, null, "--worktree after other options"],
     [() => "", {}, null, "without -C, the log of a folder it doesn't run in isn't its own"],
     [() => "", { at: "shop", logs: [["a", 0.5]], others: (shop) => codexUnder(5000011, 5000013, `-C ${shop}`, { tty: "ttys004", etime: "04:59", cwd: dirname(shop) }) },
       null, "run in ~/shop, beside a Codex begun a second later elsewhere with -C ~/shop: either one's"],
@@ -755,6 +782,7 @@ test("locate: a folder reached through a link is the folder", (t) => {
   const cases = [
     [{ logFolder: "link" }, "the log names the link, the process runs in the folder"],
     [{ at: "link" }, "lsof names the link, the log the folder"],
+    [{ at: "home", args: (shop) => `-C ${join(dirname(shop), "link")}` }, "-C names the link, the log the folder"],
   ];
   for (const [options, note] of cases) {
     const { m, paths } = newCodex(t, { logs: [["a", 3]], ...options });

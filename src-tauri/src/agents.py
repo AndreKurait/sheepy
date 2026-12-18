@@ -39,11 +39,13 @@ once_per_run = functools.lru_cache(maxsize=None)
 # environment can as well put their own ps and lsof first on PATH, and a log
 # still has to be a rollout file under ~/.codex/sessions (is_log).
 PROC = os.environ.get("SHEEPY_PROC", "/proc")
-# Where Codex 0.157 and later keep a lock for each session being written:
-# <id>.lock, taken in the process that runs the session as it's created or
-# resumed, before its first write, and held while it runs
-# (codex-rs/rollout/src/writer_lock.rs:20, 46-97; thread-store/src/local/
-# live_writer.rs:74-75, 98, 169-172). A process that only reads a log never takes it.
+# Where Codex keeps a lock for each session being written (every session from
+# 0.147; in 0.146 only paginated ones): <id>.lock, taken in the process that
+# runs the session as it's created or resumed, before its first write, and
+# held while it runs (codex-rs/rollout/src/writer_lock.rs:20, 46-97, there
+# since 0.156; thread-store/src/local/live_writer.rs:74-75, 98, 169-172).
+# Listing or reading a log never takes it. Any Codex on the machine makes the
+# folder, so its being there doesn't say that a given Codex keeps locks.
 LOCKS = os.path.expanduser("~/.codex/thread-writer-locks")
 # How long lsof may take for every Codex process at once. When it takes longer,
 # what they have open can't be read (not "nothing"). Sheepy waits 30 s for all of
@@ -450,22 +452,42 @@ def session_folder(pid):
     can't be told: the one -C (--cd) names, against the folder it runs in,
     since Codex doesn't move there (codex-rs/utils/cli/src/shared_options.rs:70-72),
     else that folder. With --worktree it's a new checkout, which its command
-    line doesn't name (shared_options.rs:75-76)."""
-    words = all_processes().get(pid, (0, []))[1]
+    line doesn't name (shared_options.rs:75-76). -C takes its folder as the
+    next word or joined to it (-C<dir>, -C=<dir>), as --cd does (--cd=<dir>)."""
+    words = command_words(pid)
     cwd = cwd_of(pid)
     if cwd is None or "--worktree" in words:
         return None
     for word, after in zip(words, words[1:] + [None]):
-        if word in ("-C", "--cd") or word.startswith("--cd="):
-            named = after if word in ("-C", "--cd") else word[len("--cd="):]
-            return os.path.realpath(os.path.join(cwd, named)) if named else None
+        if word in ("-C", "--cd"):
+            named = after
+        elif word.startswith("--cd="):
+            named = word[len("--cd="):]
+        elif word.startswith("-C"):
+            named = word[len("-C"):]
+            named = named[1:] if named.startswith("=") else named
+        else:
+            continue
+        return os.path.realpath(os.path.join(cwd, named)) if named else None
     return cwd
+
+
+def command_words(pid):
+    """Process `pid`'s command line words: from /proc/<pid>/cmdline on Linux,
+    which keeps them apart, a folder with a space in it whole; else ps's, which
+    are cut at every space."""
+    try:
+        with open(os.path.join(PROC, str(pid), "cmdline"), "rb") as f:
+            text = os.fsdecode(f.read())
+    except OSError:
+        text = ""
+    return text.rstrip("\0").split("\0") if text else all_processes().get(pid, (0, []))[1]
 
 
 def locks_held(pid):
     """The ids of the sessions whose writer lock (LOCKS) process `pid` has open;
-    None when this Codex keeps no locks (before 0.157) or what `pid` has open
-    can't be read."""
+    None when no Codex here keeps locks (all older than 0.146: no LOCKS) or
+    what `pid` has open can't be read."""
     paths = open_files(pid)
     if paths is None or not os.path.isdir(LOCKS):
         return None
@@ -494,11 +516,14 @@ def begun_with(pid):
     that began as close to it could be its own: then None. When what Codex
     processes have open can be read, one no Codex has open has ended, and one
     another Codex has open (not the shared background server, which holds every
-    terminal's) is that one's: neither is this one's."""
+    terminal's) is that one's: neither is this one's. This Codex holding a log
+    doesn't keep it from having ended when this Codex holds other sessions'
+    locks but not its: it's only reading it (its /resume picker)."""
     start, folder = started_at(pid), session_folder(pid)
     if start is None:
         return None
     seen = open_files(pid) is not None
+    locks = locks_held(pid)
     best = None
     for path in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
         try:
@@ -511,6 +536,8 @@ def begun_with(pid):
         if not begun_here(meta, start, folder) or t > start + NEW_SESSION_START:
             continue
         holders = log_holders().get(os.path.realpath(path), set())
+        if locks and session_id(meta.get("id")) not in locks:
+            holders = holders - {pid}
         if seen and (not holders or any(not shared_server(all_processes()[h][1]) for h in holders - {pid})):
             continue
         gap = abs(t - start)
