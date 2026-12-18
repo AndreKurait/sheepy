@@ -51,3 +51,23 @@ test("the popular themes are offered, in their light and dark variants", () => {
   // A theme someone picked that later goes away falls back to System.
   assert.equal(parseView(JSON.stringify({ theme: "no-such-theme" })).theme, "system");
 });
+
+test("the gallery's pictures get each theme's colours, and Sheepy's own light and dark", async () => {
+  const { themesFor } = await import("../src/lib/view.js");
+  const css = themeCss();
+  for (const p of PALETTES) assert.match(css, new RegExp(`\\[data-theme-preview="${p.id}"\\] \\{ --bg: ${p.c.bg};`), p.id);
+  // A picture is never the window: the window's rules stay on :root.
+  assert.doesNotMatch(css, /:root\[data-theme-preview/);
+  const styles = (await import("node:fs")).readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.match(styles, /:root, \[data-theme-preview="light"\], \[data-theme-preview="dark"\] \{\n  --bg: #ffffff;/);
+  assert.match(styles, /:root\[data-theme="dark"\], \[data-theme-preview="dark"\] \{\n    --bg: #1c1c1e;/);
+  assert.match(styles, /\[data-theme-preview="dark"\] \{ --hl-kw: #ff7b72;/);
+  // Light or dark: System in both, every other theme in one.
+  const ids = (tone) => themesFor(tone).map((t) => t.id);
+  assert.deepEqual(ids("all"), THEMES.map((t) => t.id));
+  for (const t of THEMES) {
+    if (t.id === "system") { assert.ok(ids("light").includes(t.id) && ids("dark").includes(t.id)); continue; }
+    assert.notEqual(ids("light").includes(t.id), ids("dark").includes(t.id), t.id);
+  }
+  assert.ok(ids("dark").includes("dark") && !ids("dark").includes("light") && ids("light").includes("gruvbox-light"));
+});
