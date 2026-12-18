@@ -957,19 +957,23 @@ test("Codex: a message sent before Codex has answered a queued message's turn/st
   assert.deepEqual(settled(states.at(-1)), idle(3));
 });
 
-// HOLD stops the commands thread just before it queues the person's message,
-// as the turn ends: the turn's end then waits for it, and starts it.
+// HOLD stops the commands thread as the turn ends: just before it queues the
+// person's message, or just before it writes how many are queued. The turn's
+// end then waits for it, and starts the message.
 test("Codex: a message sent just as a turn ends is never left queued", async () => {
-  const { states, events, requests, stderr, held } = await run("codex", [
+  const racing = (line) => run("codex", [
     [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("end"), turn("main", "T1", "completed")],
     [turn("main", "T2"), turn("main", "T2", "completed")],
   ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }],
-  { hold: { hold: { at: "line:queue.append((text, images))", thread: "main", open: "end", until: "status:idle" } } });
-  assert.equal(stderr, "");
-  assert.equal(held, "waited", "the message is queued, then the turn ends");
-  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
-  assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]]);
-  assert.deepEqual(settled(states.at(-1)), idle(2));
+  { hold: { hold: { at: `line:${line}`, thread: "main", open: "end", until: "status:idle" } } });
+  const [queueing, counting] = await Promise.all([racing("queue.append((text, images))"), racing("h.set(queued=len(queue))")]);
+  for (const [how, { states, events, requests, stderr, held }] of [["queueing", queueing], ["counting", counting]]) {
+    assert.equal(stderr, "", how);
+    assert.equal(held, "waited", `${how}: the message is queued and counted, then the turn ends`);
+    assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"], how);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
 });
 
 test("Codex: answering a sub-agent's question while Codex has yet to answer the person's turn/start is working, not idle", async () => {
