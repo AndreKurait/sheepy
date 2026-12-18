@@ -44,19 +44,22 @@ const READS_CODEX_DATABASE = spawnSync("python3", ["-I", "-c", "import sqlite3, 
 // that isn't there prints nothing and fails, as ps does. A process's start
 // (lstart) is its age (etime) before the time in `clock` beside it, which is
 // when the machine was made: however long a run takes, its start stays put.
-// Its age grows from then, as a real one does. In a German locale (machine()
-// runs agents.py in one), the start's day and month are German words, as
-// macOS's ps writes them there.
+// Its age grows from then, as a real one does. It's written as macOS's ps
+// writes it ("Fri Dec  4 10:00:00 2026", the day padded). In a French locale
+// (machine() runs agents.py in one), its weekday and month are French words,
+// none of them English ones (without accents here). A process's `weekday`
+// takes the place of its start's weekday, in any locale.
 const PS = `#!/usr/bin/env python3
 import json, os, sys, time
 here = os.path.dirname(sys.argv[0])
 clock = float(open(os.path.join(here, "clock")).read())
 locale = os.environ.get("LC_ALL") or os.environ.get("LC_TIME") or os.environ.get("LANG") or "C"
-GERMAN = {"Mon": "Mo", "Tue": "Di", "Wed": "Mi", "Thu": "Do", "Fri": "Fr", "Sat": "Sa", "Sun": "So",
-          "May": "Mai", "Oct": "Okt", "Dec": "Dez"}
+DAYS, MONTHS = "Mon Tue Wed Thu Fri Sat Sun".split(), "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+if locale.startswith("fr"):
+    DAYS, MONTHS = "lun. mar. mer. jeu. ven. sam. dim.".split(), "janv. fevr. mars avr. mai juin juil. aout sept. oct. nov. dec.".split()
 
-def words(text):
-    return " ".join(GERMAN.get(w, w) for w in text.split(" ")) if locale.startswith("de") else text
+def lstart(t, weekday):
+    return "%s %s %2d %02d:%02d:%02d %d" % (weekday or DAYS[t.tm_wday], MONTHS[t.tm_mon - 1], t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, t.tm_year)
 
 def age(etime):
     e = etime.strip()
@@ -66,8 +69,8 @@ def age(etime):
         parts.insert(0, 0)
     return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
 
-def start(etime):
-    return words(time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(clock - age(etime)))) if etime.strip() else ""
+def start(etime, weekday=None):
+    return lstart(time.localtime(clock - age(etime)), weekday) if etime.strip() else ""
 
 def elapsed(etime):
     if not etime.strip():
@@ -90,7 +93,7 @@ for i, a in enumerate(args):
 picked = [p for p in procs if only is None or p["pid"] == only]
 for p in picked:
     cells = {"pid": "%7d" % p["pid"], "ppid": "%7d" % p["ppid"], "tty": "%-8s" % p.get("tty", "?"),
-             "comm": p["comm"], "args": p.get("args") or p["comm"], "lstart": start(p.get("etime", "00:01")), "etime": "%11s" % elapsed(p.get("etime", "00:01"))}
+             "comm": p["comm"], "args": p.get("args") or p["comm"], "lstart": start(p.get("etime", "00:01"), p.get("weekday")), "etime": "%11s" % elapsed(p.get("etime", "00:01"))}
     print(" ".join(cells[c] for c in cols))
 sys.exit(0 if picked else 1)
 `;
@@ -128,8 +131,8 @@ function machine(t, procs = []) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-agents-")));
   const home = join(root, "home");
   const bin = join(root, "bin");
-  // A German locale, as Sheepy may take from the login shell: ps is to be asked in C's words.
-  const env = { SHEEPY_PROC: join(root, "proc"), LC_TIME: "de_DE.UTF-8" };
+  // A French locale, as Sheepy may take from the login shell: ps is to be asked in C's words.
+  const env = { SHEEPY_PROC: join(root, "proc"), LC_TIME: "fr_FR.UTF-8" };
   mkdirSync(home);
   mkdirSync(bin);
   mkdirSync(env.SHEEPY_PROC);
@@ -712,6 +715,8 @@ function newCodex(t, { args = "", logs = [], others = () => [], seen = null, hol
   if (locks) {
     mkdirSync(join(m.home, ".codex/thread-writer-locks"), { recursive: true });
     for (const key of locks) paths[`lock:${key}`] = m.write(`.codex/thread-writer-locks/${ID[key]}.lock`, "");
+    // The lock Codex holds a moment while it takes or lets go of one (rollout/src/writer_lock.rs:21, 121-129).
+    paths["lock:coordination"] = m.write(".codex/thread-writer-locks/.coordination.lock", "");
   }
   if (seen === "lsof") m.noProc();
   const held = { 5000003: [], ...holds };
@@ -739,6 +744,8 @@ test("locate: where Codex keeps writer locks, an open log is a Codex's own only 
     [{ logs: [["y", 10]], locks: ["y", "a"], holds: { 5000003: ["lock:a"] } }, null, "the same, not reading it"],
     [{ logs: [["y", 10, "vscode", "user"]], locks: ["y", "a"], others: () => [daemon()], holds: { 5000003: ["y", "lock:a"], [DAEMON]: ["y", "lock:y"] } }, null,
       "a sibling begun 10 s after it in the shared server, quit, its log still held there"],
+    [{ logs: [["a", 3]], locks: [], holds: { 5000003: ["a", "lock:coordination"] } }, "a",
+      "a Codex holding only Codex's coordination lock, which is no session's: its log begun as it started"],
     [{ logs: [["a", 3]], locks: ["v"], holds: { 5000003: ["a"] } }, "a",
       "a Codex that keeps no locks (older than 0.147, beside a newer one that made the folder): its log begun as it started"],
     [{ logs: [["a", 3]], locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log and lock"],
@@ -768,6 +775,8 @@ test("locate: a Codex started with -C (--cd) gives its sessions that folder; wit
       "after a /new, its log and lock open"],
     [() => "--worktree", { at: "shop" }, null, "run in ~/shop, but its sessions are a new checkout's, which its command line doesn't name"],
     [() => "-m o3 --worktree", { at: "shop" }, null, "--worktree after other options"],
+    [() => "fix -CamelCase names", { at: "shop" }, "a", "a prompt with a word that begins with -C, in ps's words: no -C"],
+    [() => "why does --worktree fail", { at: "shop" }, "a", "a prompt with --worktree in it: no --worktree"],
     [() => "", {}, null, "without -C, the log of a folder it doesn't run in isn't its own"],
     [() => "", { at: "shop", logs: [["a", 0.5]], others: (shop) => codexUnder(5000011, 5000013, `-C ${shop}`, { tty: "ttys004", etime: "04:59", cwd: dirname(shop) }) },
       null, "run in ~/shop, beside a Codex begun a second later elsewhere with -C ~/shop: either one's"],
@@ -793,11 +802,18 @@ test("locate: a folder reached through a link is the folder", (t) => {
 });
 
 test("locate: a Codex's start is read in ps's C words whatever the locale agents.py runs in", (t) => {
-  // Without LANG, LC_ALL or LC_CTYPE, Python starts in the C locale, which it changes from the
-  // environment: then LC_TIME (German here) names its months.
+  // Without LANG, LC_ALL or LC_CTYPE, Python 3.12 starts in the C locale, which it changes from
+  // the environment: then LC_TIME (French here, where the machine has it) names its months.
   const { m, paths } = newCodex(t, { logs: [["a", 3]] });
   Object.assign(m.env, { LANG: undefined, LC_ALL: undefined, LC_CTYPE: undefined });
-  assert.deepEqual(m.run("locate", "5000001"), found(paths.a));
+  assert.deepEqual(m.run("locate", "5000001"), found(paths.a), "Python's locale from LC_TIME");
+  // Only its month, day, time and year are read: not its weekday, which strptime would want in
+  // this Python's words. A weekday no locale has keeps that so on any machine.
+  const weekdayless = newCodex(t, { logs: [["a", 3]] });
+  const procs = JSON.parse(readFileSync(join(weekdayless.m.bin, "procs.json"), "utf8"));
+  procs.find((p) => p.pid === 5000003).weekday = "xyz";
+  writeFileSync(join(weekdayless.m.bin, "procs.json"), JSON.stringify(procs));
+  assert.deepEqual(weekdayless.m.run("locate", "5000001"), found(weekdayless.paths.a), "a weekday in no locale's words");
 });
 
 test("discover: a folder lsof can't read isn't a folder", (t) => {

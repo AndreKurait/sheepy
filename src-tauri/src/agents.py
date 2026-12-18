@@ -314,10 +314,16 @@ def resume_at(words):
     None when that word isn't "resume": anywhere else it's a prompt's. An
     option not in VALUED_OPTIONS is taken to have no value; were it to have
     one, its value would be that word, and the answer none."""
-    at = 2 if words[1:2] == ["exec"] else 1
+    at = after_options(words, 2 if words[1:2] == ["exec"] else 1)
+    return at if words[at:at + 1] == ["resume"] else None
+
+
+def after_options(words, at):
+    """Where the options that begin at `at` on a command line end: the first
+    word that isn't an option or an option's value (VALUED_OPTIONS)."""
     while at < len(words) and words[at].startswith("-"):
         at += 2 if words[at] in VALUED_OPTIONS else 1
-    return at if words[at:at + 1] == ["resume"] else None
+    return at
 
 
 def session_logs(session):
@@ -459,12 +465,15 @@ def session_folder(pid):
     since Codex doesn't move there (codex-rs/utils/cli/src/shared_options.rs:70-72),
     else that folder. With --worktree it's a new checkout, which its command
     line doesn't name (shared_options.rs:75-76). -C takes its folder as the
-    next word or joined to it (-C<dir>, -C=<dir>), as --cd does (--cd=<dir>)."""
+    next word or joined to it (-C<dir>, -C=<dir>), as --cd does (--cd=<dir>).
+    Only the options before its prompt or command count: with ps's words, a
+    prompt's are among them (one could begin with -C)."""
     words = command_words(pid)
+    options = words[1:after_options(words, 1)]
     cwd = cwd_of(pid)
-    if cwd is None or "--worktree" in words:
+    if cwd is None or "--worktree" in options:
         return None
-    for word, after in zip(words, words[1:] + [None]):
+    for word, after in zip(options, options[1:] + [None]):
         if word in ("-C", "--cd"):
             named = after
         elif word.startswith("--cd="):
