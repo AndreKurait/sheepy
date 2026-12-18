@@ -737,6 +737,8 @@ test("locate: where Codex keeps writer locks, an open log is a Codex's own only 
     [{ logs: [["y", 10]], locks: ["y", "a"], holds: { 5000003: ["y", "lock:a"] } }, null,
       "the picker reading a quit sibling's log begun 10 s after it, holding its own session's lock, whose log isn't written yet"],
     [{ logs: [["y", 10]], locks: ["y", "a"], holds: { 5000003: ["lock:a"] } }, null, "the same, not reading it"],
+    [{ logs: [["y", 10, "vscode", "user"]], locks: ["y", "a"], others: () => [daemon()], holds: { 5000003: ["y", "lock:a"], [DAEMON]: ["y", "lock:y"] } }, null,
+      "a sibling begun 10 s after it in the shared server, quit, its log still held there"],
     [{ logs: [["a", 3]], locks: ["v"], holds: { 5000003: ["a"] } }, "a",
       "a Codex that keeps no locks (older than 0.147, beside a newer one that made the folder): its log begun as it started"],
     [{ logs: [["a", 3]], locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log and lock"],

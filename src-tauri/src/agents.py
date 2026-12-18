@@ -522,9 +522,10 @@ def begun_with(pid):
     that began as close to it could be its own: then None. When what Codex
     processes have open can be read, one no Codex has open has ended, and one
     another Codex has open (not the shared background server, which holds every
-    terminal's) is that one's: neither is this one's. This Codex holding a log
-    doesn't keep it from having ended when this Codex holds other sessions'
-    locks but not its: it's only reading it (its /resume picker)."""
+    terminal's) is that one's: neither is this one's. A Codex that holds writer
+    locks runs its sessions itself and holds each one's lock from its start: a
+    log whose lock it doesn't hold isn't its own, though it has it open (its
+    /resume picker reading it) or the shared server does."""
     start, folder = started_at(pid), session_folder(pid)
     if start is None:
         return None
@@ -541,9 +542,9 @@ def begun_with(pid):
         t = when(meta.get("timestamp"))
         if not begun_here(meta, start, folder) or t > start + NEW_SESSION_START:
             continue
-        holders = log_holders().get(os.path.realpath(path), set())
         if locks and session_id(meta.get("id")) not in locks:
-            holders = holders - {pid}
+            continue  # this Codex writes its sessions itself, and not this one
+        holders = log_holders().get(os.path.realpath(path), set())
         if seen and (not holders or any(not shared_server(all_processes()[h][1]) for h in holders - {pid})):
             continue
         gap = abs(t - start)
