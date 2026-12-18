@@ -189,7 +189,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .crash-title { font-weight: 600; color: var(--blocked); }
 
 /* View options: font, width, zoom (set as variables on .chat) */
-.chat { --col: 820px; --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
+.chat { --col: min(627px, 85%); --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
 /* Zoom: the conversation as a whole, so the list that draws only what's in
    view measures what it draws (zoomed rows inside an unzoomed list put the
    last one over the message box); the message box and activity line too. */
@@ -669,7 +669,7 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .question-keys button { border: 1px solid var(--border); background: transparent; }
 .question-keys button:hover { background: var(--hover); }
 .question-keys button.primary { border-color: transparent; }
-.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: 780px; width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
+.chat > .banner, .chat .banner.ended-bar, .chat .banner.info { max-width: calc(var(--col) - 40px); width: calc(100% - 40px); margin: 8px auto 0; padding: 8px 12px; border-radius: 10px; }
 .banner.info { background: var(--hover); color: var(--fg); }
 .chat-head { gap: 12px; }
 .chat-sub { font-size: 12px; }
