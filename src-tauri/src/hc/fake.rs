@@ -816,6 +816,12 @@ fi
         std::fs::write(self.dir().join("slow-list"), "").unwrap();
     }
 
+    /// From now on, terminal `address`'s record (`get`) answers a second
+    /// late: after the others asked at once.
+    pub fn slow_get(&self, address: &str) {
+        std::fs::write(self.dir().join("slow-get"), address).unwrap();
+    }
+
     /// From now on, terminal `address`'s record (`with_terminals`) has
     /// process `pid`, started as `argv`, in front, as herdr-core reads a
     /// terminal's foreground process group leader (foreground.rs:11-20): a
@@ -833,14 +839,24 @@ fi
     }
 
     fn put_in_front(&self, address: &str, pid: u32, name: Option<&str>, argv: &[&str]) {
+        let front = serde_json::json!([argv, pid, name]).to_string();
+        std::fs::write(self.terminal_dir(address).join("front"), front).unwrap();
+    }
+
+    /// What `in_front` put in front of terminal `address` is gone (the
+    /// person quit it): its own program is in front again.
+    pub fn out_of_front(&self, address: &str) {
+        std::fs::remove_file(self.terminal_dir(address).join("front")).unwrap();
+    }
+
+    /// The folder of terminal `address`, one the stand-in started.
+    fn terminal_dir(&self, address: &str) -> PathBuf {
         let terminals = std::fs::read_dir(self.dir().join("terminals")).unwrap();
-        let t = terminals
+        terminals
             .flatten()
             .map(|e| e.path())
             .find(|t| std::fs::read_to_string(t.join("address")).is_ok_and(|a| a == address))
-            .expect("a terminal the stand-in started");
-        let front = serde_json::json!([argv, pid, name]).to_string();
-        std::fs::write(t.join("front"), front).unwrap();
+            .expect("a terminal the stand-in started")
     }
 
     /// From now on, herdr-core doesn't look at what's in front of a program
@@ -1010,6 +1026,9 @@ SHELL_ARGV = ["sh"]
 # How long after a program starts the stand-in first looks at what's in
 # front (`look_later`): shorter than herdr-core's 500 ms, so tests are quick.
 LOOK_SECS = 0.1
+# How long a slow terminal's record takes (`slow_get`): the others', asked
+# at once, come first.
+SLOW_GET_SECS = 1.0
 
 def compact(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -1361,7 +1380,13 @@ def hold():
                 threading.Thread(target=keep_running, args=(t,), daemon=True).start()
         time.sleep(0.005)
 
-{"run": run, "ls": ls, "get": lambda: print(compact(record(find(args[0])))), "kill": kill, "rm": rm, "keep": keep,
+def get():
+    # A terminal's record; one the test made slow (`slow_get`) answers last.
+    if read(os.path.join(d, "slow-get")) == args[0]:
+        time.sleep(SLOW_GET_SECS)
+    print(compact(record(find(args[0]))))
+
+{"run": run, "ls": ls, "get": get, "kill": kill, "rm": rm, "keep": keep,
  "label": label, "events": events, "hold": hold}[cmd]()
 "#;
 
@@ -1423,7 +1448,8 @@ pub mod answer {
 
     /// herdr-core's error kinds, with the exit code each gives
     /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; unreachable,
-    /// spawn_failed, internal, live and denied are among "anything else": 1).
+    /// spawn_failed, internal, live, denied and needs_update are among
+    /// "anything else": 1).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kind {
         Usage,
@@ -1446,6 +1472,9 @@ pub mod answer {
         /// `label` can answer it (api.rs:130-140), as a lost stream does
         /// (exec.rs:314).
         Denied,
+        /// A machine whose herdr-core speaks another generation of its
+        /// protocol (remote/route.rs:430-434).
+        NeedsUpdate,
     }
 
     impl Kind {
@@ -1467,6 +1496,7 @@ pub mod answer {
                 Kind::Internal => "internal",
                 Kind::Live => "live",
                 Kind::Denied => "denied",
+                Kind::NeedsUpdate => "needs_update",
             }
         }
 
@@ -2695,6 +2725,7 @@ mod tests {
             Kind::Internal,
             Kind::Live,
             Kind::Denied,
+            Kind::NeedsUpdate,
         ]
         .iter()
         .map(|k| (k.name(), k.exit_code()))
@@ -2717,7 +2748,8 @@ mod tests {
                 ("spawn_failed", 1),
                 ("internal", 1),
                 ("live", 1),
-                ("denied", 1)
+                ("denied", 1),
+                ("needs_update", 1)
             ]
         );
         assert_eq!(
