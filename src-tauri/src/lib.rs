@@ -11,6 +11,9 @@ mod settings;
 mod setup;
 mod stay;
 mod store;
+/// Bringing sessions into Sheepy, end to end: discover, take over, resume.
+#[cfg(test)]
+mod tests_bring_in;
 mod timing;
 
 use serde_json::Value;
@@ -1044,6 +1047,22 @@ async fn take_over(
     cwd: String,
     title: Option<String>,
 ) -> Result<String, String> {
+    let mut clock = timing::Clock::new();
+    let on = machine.clone();
+    let r = take_over_timed(&mut clock, machine, pid, agent, session, cwd, title).await;
+    timing::timed(&app, "resume", on.as_deref(), &r, &clock);
+    r
+}
+
+async fn take_over_timed(
+    clock: &mut timing::Clock,
+    machine: Option<String>,
+    pid: u64,
+    agent: String,
+    session: String,
+    cwd: String,
+    title: Option<String>,
+) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
     if pid < 2 {
         return Err("not a process".into());
@@ -1056,8 +1075,9 @@ async fn take_over(
         4 => return Err("it didn't stop: quit it where it runs, then try again".into()),
         _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
     }
+    clock.step("stop");
     log::info!("took over {} {pid} ({session})", kind.program());
-    resume(app, machine, cwd, session, title, Some(agent)).await
+    resume_timed(clock, machine, cwd, session, title, Some(agent)).await
 }
 
 /// Where Sheepy writes its log./// Where Sheepy writes its log.
