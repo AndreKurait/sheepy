@@ -10,21 +10,25 @@
 //! - `hc::home()` is it: Rust code that reads the home folder (comments,
 //!   pasted images, a new session's folder, files from `~/…`, ssh's config)
 //!   reads it.
-//! - Every program Sheepy runs on this computer (`hc::exec(None, ..)`,
-//!   `hc::sh(None, ..)`, anything made with `hc::local_command`, so
-//!   `find_program`'s login shell, `setup::status`, agentd's inbox), and
-//!   every one a test starts itself with `fake::command`, runs with exactly
-//!   `HOME=<home>`, `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
-//!   `PATH=<home>/.harness/bin:<home>/bin:/usr/bin:/bin:/usr/sbin:/sbin` (no
-//!   `~/.local/bin`) and `SHEEPY_TEST_PROCESS=<the test's pid>`, and nothing
-//!   else of the test's environment. Scripts' `"$HOME"/.sheepy/…` land in
-//!   the fake home; a program put in `<home>/bin` is found first.
-//! - That `SHELL` is a login shell that reads `<home>/.profile` and never
-//!   the system's `/etc/profile`; `.harness/bin` holds a `ps` that lists
-//!   only the test's own processes (so nothing can find, or `kill`, any
-//!   other) and an `ssh` that reads only `<home>/.ssh/config`. A program
-//!   Sheepy finds outside a test's folder (`find_program`) counts as not
-//!   found, so no test runs a real `claude` or `codex`.
+//! - Every program Sheepy runs on this computer through `hc` (`hc::exec(None,
+//!   ..)`, `hc::sh(None, ..)`, anything made with `hc::local_command` or
+//!   `hc::installer_command`, so `find_program`'s login shell,
+//!   `setup::status`, agentd's inbox), and every one a test starts itself
+//!   with `fake::command`, runs with exactly `HOME=<home>`,
+//!   `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
+//!   `PATH=<home>/.harness/bin:<home>/bin` and `SHEEPY_TEST_PROCESS=<the
+//!   test's pid>`, and nothing else of the test's environment. Scripts'
+//!   `"$HOME"/.sheepy/…` land in the fake home; a program put in
+//!   `<home>/bin` is found. (The pty's terminals and the opener need a
+//!   running app, which tests can't make.)
+//! - `.harness/bin` holds links to the computer's ordinary tools
+//!   (`SYSTEM_TOOLS`: `sh`, `cat`, `tar`, `curl`, `python3`…) and nothing
+//!   else of `/usr/bin` or `/bin`, so a real `codex` or `claude` there can't
+//!   be run by name; a `ps` that lists only the test's own processes (so
+//!   nothing can find, or `kill`, any other); and an `ssh` that reads only
+//!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
+//!   system's `/etc/profile`. A program `find_program` finds on this
+//!   computer outside a test's folder counts as not found.
 //! - Downloads come from `file://<home>/downloads/<name>`, never the
 //!   internet: `herdr-core-install.sh` (herdr-core's installer, run with
 //!   `sh`), `encontra/` (a release: `encontra-<target>.tar.gz` and its
@@ -111,8 +115,100 @@ pub const NO_HOME: &str = "/dev/null/no-fake-home-on-this-thread";
 /// herdr-core for a thread whose test made no stand-in: can't exist either.
 pub const NO_HERDR: &str = "/dev/null/no-herdr-core-stand-in-on-this-thread";
 
-/// A test machine's PATH after its home's `bin`: the system's own folders.
+/// Where the system tools a test machine has (`SYSTEM_TOOLS`) are looked
+/// for. Never on its PATH itself.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The computer's programs a test machine has, by name: linked into the
+/// harness's bin from `SYSTEM_PATH` (those this computer has), so these
+/// and nothing else of the computer's are on its PATH. No agent (`codex`,
+/// `claude`) can be among them. A program that runs others by name
+/// (`env`, `xargs`, `python3`) looks on that same PATH.
+const SYSTEM_TOOLS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "env",
+    "true",
+    "false",
+    "test",
+    "[",
+    "echo",
+    "printf",
+    "cat",
+    "ls",
+    "mkdir",
+    "rmdir",
+    "mv",
+    "rm",
+    "cp",
+    "ln",
+    "chmod",
+    "touch",
+    "head",
+    "tail",
+    "wc",
+    "tr",
+    "sort",
+    "uniq",
+    "cut",
+    "sed",
+    "grep",
+    "egrep",
+    "awk",
+    "mawk",
+    "gawk",
+    "find",
+    "xargs",
+    "stat",
+    "readlink",
+    "realpath",
+    "dirname",
+    "basename",
+    "mktemp",
+    "sleep",
+    "date",
+    "id",
+    "uname",
+    "whoami",
+    "hostname",
+    "kill",
+    "tee",
+    "od",
+    "dd",
+    "cmp",
+    "diff",
+    "du",
+    "df",
+    "seq",
+    "expr",
+    "base64",
+    "sha256sum",
+    "shasum",
+    "md5sum",
+    "gzip",
+    "gunzip",
+    "tar",
+    "curl",
+    "git",
+    "python3",
+    "perl",
+    "sqlite3",
+    "script",
+    "timeout",
+    "nohup",
+    "setsid",
+    "tty",
+    "stty",
+    "which",
+    "file",
+    "nproc",
+    "getconf",
+    "locale",
+    "iconv",
+    "lsof",
+];
 
 /// The most `exec -i` reads from stdin: `MAX_STDIN` in herdr-core's
 /// crates/herdr-core/src/exec.rs (v0.1.21 to v0.1.23).
@@ -129,16 +225,12 @@ pub(super) fn bin() -> PathBuf {
 }
 
 /// The whole environment of a program run on a test machine whose home is
-/// `home`. A home that isn't there (`NO_HOME`) has no harness `ps` to put
-/// first, so its PATH has no system folders either: nothing is found on it.
+/// `home`. Its PATH is the harness's bin and the home's `bin`, nothing
+/// else; for a home that isn't there (`NO_HOME`), nothing is found on it.
 pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
     let mut path = home.join(HARNESS_BIN).into_os_string();
     path.push(":");
     path.push(home.join("bin"));
-    if home.join(HARNESS_BIN).is_dir() {
-        path.push(":");
-        path.push(SYSTEM_PATH);
-    }
     [
         ("HOME", home.into()),
         ("SHELL", home.join(LOGIN_SHELL).into()),
@@ -384,10 +476,19 @@ fn make_home(home: &Path) {
         dir.create(home).unwrap();
     }
     dir.create(home.join(".tmp")).unwrap();
-    dir.recursive(true).create(home.join(HARNESS_BIN)).unwrap();
+    let bin = home.join(HARNESS_BIN);
+    dir.recursive(true).create(&bin).unwrap();
     write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
-    write_program(&home.join(HARNESS_BIN).join("ps"), PS);
-    write_program(&home.join(HARNESS_BIN).join("ssh"), SSH);
+    write_program(&bin.join("ps"), PS);
+    write_program(&bin.join("ssh"), SSH);
+    for name in SYSTEM_TOOLS {
+        let real = std::env::split_paths(SYSTEM_PATH)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file());
+        if let Some(real) = real {
+            std::os::unix::fs::symlink(real, bin.join(name)).unwrap();
+        }
+    }
 }
 
 /// A fake home for this test's thread, until dropped (see the module's
@@ -937,6 +1038,43 @@ mod tests {
         assert_eq!((out.code, out.stdout.as_str()), (127, ""), "{}", out.stderr);
     }
 
+    /// Only a test's own folders are on a test program's PATH, here and on
+    /// a stand-in machine: a real `codex` or `claude` in `/usr/bin` or
+    /// `/bin` can't be run by name. The system tools tests need are links
+    /// in the harness's bin.
+    #[tokio::test]
+    async fn only_the_tests_own_folders_are_on_path() {
+        let home = Home::new();
+        let herdr = Herdr::machine("");
+        for h in [home.path().to_path_buf(), herdr.home()] {
+            let [.., (_, path), _] = machine_env(&h);
+            for dir in std::env::split_paths(&path) {
+                assert!(
+                    is_test_path(dir.to_str().unwrap()),
+                    "{} on PATH",
+                    dir.display()
+                );
+            }
+        }
+        let found = crate::hc::sh(None, "command -v sh; command -v ls", &[], 5)
+            .await
+            .unwrap();
+        let bin = home.join(HARNESS_BIN);
+        assert_eq!(
+            found.stdout,
+            format!("{}/sh\n{}/ls\n", bin.display(), bin.display())
+        );
+        // Not on the list: not there, wherever the computer has it.
+        let argv = [
+            "sh",
+            "-c",
+            "command -v codex || command -v claude || echo none",
+        ]
+        .map(String::from);
+        let there = crate::hc::exec(Some("vps"), &argv, 5).await.unwrap();
+        assert_eq!(there.stdout, "none\n");
+    }
+
     #[tokio::test]
     async fn programs_run_here_see_the_fake_home_and_nothing_else() {
         let home = Home::new();
@@ -947,7 +1085,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out.stdout),
             format!(
-                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
+                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
                 std::process::id()
             )
         );
@@ -965,10 +1103,7 @@ mod tests {
         assert_eq!(
             (out.stdout.as_str(), out.stderr.as_str()),
             (
-                format!(
-                    "profile read\n{h}|{h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin|x\n"
-                )
-                .as_str(),
+                format!("profile read\n{h}|{h}/.harness/bin:{h}/bin|x\n").as_str(),
                 ""
             )
         );
@@ -1118,7 +1253,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out),
             format!(
-                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
+                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
                 std::process::id()
             )
         );

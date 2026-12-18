@@ -2415,10 +2415,21 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
     async fn programs_are_found_only_in_the_fake_home() {
         let home = hc::fake::Home::new();
         assert_eq!(
-            find_program(None, "sh").await,
+            find_program(None, "nice").await,
             None,
-            "the system's: not found"
+            "the system's: not on PATH"
         );
+        // Found outside the test's folders anyway (its .profile adds the
+        // system's): taken for not found.
+        if ["/usr/bin/nice", "/bin/nice"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+        {
+            home.write(".profile", "PATH=/usr/bin:/bin:$PATH");
+            assert_eq!(find_program(None, "nice").await, None, "found outside");
+        } else {
+            eprintln!("no nice in /usr/bin or /bin: the found-outside check skipped");
+        }
         let on_path = home.join("bin/claude");
         std::fs::create_dir_all(on_path.parent().unwrap()).unwrap();
         hc::fake::write_program(&on_path, "#!/bin/sh\n");
@@ -2703,6 +2714,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn a_login_shell_whose_startup_files_reset_its_arguments_still_finds_the_program() {
+        let _home = hc::fake::Home::new();
         let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -2713,7 +2725,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         hc::fake::write_program(
             &shell,
             &format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
         );
@@ -2722,7 +2734,6 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("claude")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();
@@ -2735,6 +2746,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn a_login_shell_without_whence_or_type_p_still_finds_the_program() {
+        let _home = hc::fake::Home::new();
         let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -2745,7 +2757,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         hc::fake::write_program(
             &shell,
             &format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
         );
@@ -2754,7 +2766,6 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("codex")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();
