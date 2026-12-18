@@ -1015,6 +1015,22 @@ test("Codex: a Stop before Codex has answered the turn/start stops that turn onc
   assert.deepEqual(settled(refused.states.at(-1)), idle(1));
 });
 
+// HOLD stops the commands thread inside the Stop, once it has seen no turn
+// named and before it keeps the Stop, while Codex names the turn and then
+// says an error (the sign the reader has gone on). The naming waits for the
+// Stop, so the Stop still stops that turn.
+test("Codex: a Stop as Codex names the turn still stops it", async () => {
+  const { states, events, requests, stderr, held } = await run("codex", [
+    [gate("naming"), "reply", note("error", { error: { message: "named" }, willRetry: false }), turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")],
+  ], [send(), { c: "interrupt", when: (s) => s.state === "working" }],
+  { hold: { hold: { at: "line:stop_asked[0] = running is None and starting[0]", thread: "main", open: "naming", until: "error" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "waited", "Codex naming the turn waits for the Stop");
+  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "error named", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }));
+});
+
 // The person also presses Stop before the compaction's turn has a name: it
 // stops that turn, and only that one.
 test("Codex: a message sent as /compact starts waits for the compaction's turn, as it would for any turn, even one that never says it started", async () => {
