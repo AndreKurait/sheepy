@@ -184,6 +184,18 @@ fn core_error(out: &hc::Out) -> String {
         .to_string()
 }
 
+/// The last line an ended agent left on its screen (its error, say).
+fn left_reason(screen: &str) -> Option<String> {
+    screen.lines().map(str::trim).rev().find(|l| !l.is_empty()).map(String::from)
+}
+
+/// True the first time a send to `address` fails: a chat that ended answers
+/// every later send the same way, and the log needs that once.
+fn first_failure(address: &str) -> bool {
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default).lock().unwrap().insert(address.to_string())
+}
+
 /// Types `text` into the agent's terminal and presses Enter. herdr-core
 /// refuses while the agent shows a question (typing would answer it);
 /// `force`: the window chose the answer to type into on purpose. A refusal
@@ -200,8 +212,18 @@ async fn send(address: String, text: String, force: Option<bool>) -> Result<(), 
     }
     // herdr-core's error is on stderr (its cli.rs, `fail`).
     let blocked = hc::CoreError::parse(&out.stderr).is_some_and(|e| e.kind == "blocked");
-    let e = core_error(&out);
-    log::warn!("sending to {address} failed: {e}");
+    let mut e = core_error(&out);
+    if e.ends_with("has finished") {
+        // The agent already ended: say why, from what it left on its screen.
+        if let Ok(left) = hc::run(&["read", address.as_str()]).await {
+            if let Some(why) = left_reason(&left.stdout) {
+                e = format!("{e}: {why}");
+            }
+        }
+    }
+    if first_failure(&address) {
+        log::warn!("sending to {address} failed: {e}");
+    }
     Err(if blocked { format!("blocked: {e}") } else { e })
 }
 
@@ -2290,6 +2312,23 @@ mod tests {
     use crate::hc::fake::Herdr;
     use crate::hc::fake::answer::{Answer, Exec, Kind};
     use serde_json::json;
+
+    #[test]
+    fn an_ended_agents_last_screen_line_is_the_reason() {
+        let screen = "claude: error: AWS profile 'x' is not valid\n\n  \n";
+        assert_eq!(
+            super::left_reason(screen).as_deref(),
+            Some("claude: error: AWS profile 'x' is not valid")
+        );
+        assert_eq!(super::left_reason(" \n\n"), None);
+    }
+
+    #[test]
+    fn a_failing_send_is_logged_once_per_chat() {
+        assert!(super::first_failure("t-once-1"));
+        assert!(!super::first_failure("t-once-1"));
+        assert!(super::first_failure("t-once-2"));
+    }
 
     #[tokio::test]
     async fn a_send_refused_while_the_agent_asks_comes_back_as_blocked() {
