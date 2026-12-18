@@ -947,6 +947,40 @@ con.commit()
         );
     }
 
+    /// On a machine, its sessions come from its own records (the stand-in
+    /// machine runs here, so this test's process runs there too); a machine
+    /// that can't be reached says why, which the window takes as nothing new.
+    #[tokio::test]
+    async fn sessions_on_a_machine_are_its_own_and_one_out_of_reach_says_why() {
+        let _home = crate::hc::fake::Home::new();
+        let herdr = crate::hc::fake::Herdr::machine("");
+        let me = std::process::id();
+        let sid = "0412402d-2239-43de-b2a4-2e360538da04";
+        let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
+        std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+        std::fs::write(
+            &record,
+            format!(r#"{{"pid":{me},"sessionId":"{sid}","cwd":"/w"}}"#),
+        )
+        .unwrap();
+
+        let found = discover(Some("vps")).await.unwrap();
+        let sessions = found["sessions"].as_array().unwrap();
+        let claude: Vec<_> = sessions.iter().filter(|s| s["agent"] == "claude").collect();
+        assert_eq!(claude.len(), 1, "{found}");
+        assert_eq!(
+            (&claude[0]["session"], &claude[0]["pid"], &claude[0]["log"]),
+            (&json!(sid), &json!(me), &Value::Null)
+        );
+
+        herdr.drop_at(herdr.calls().len());
+        let away = discover(Some("vps")).await.unwrap_err();
+        assert!(
+            away.starts_with("cannot reach vps: ssh: connect to host vps port 22"),
+            "{away}"
+        );
+    }
+
     /// A Codex running here as `codex …` with `args` after it (a stand-in:
     /// python3 named codex, sleeping), ended when dropped.
     struct Codex(std::process::Child);
