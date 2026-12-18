@@ -260,10 +260,28 @@ test("Claude Code: without a title from the quick model, the first message cut s
   assert.equal(s.state().title, "Fix the checkout timeout when the cart has more…");
 });
 
-test("Claude Code: a resumed session's name is the person's own from its log, else Claude Code's title", async (t) => {
+test("Claude Code: the quick model's first line as the title, at most 60 characters; asked about at most 2000 of the first message", async (t) => {
+  // A first message with a pasted stack trace, longer than the title ask takes.
+  const long = FIRST + "\n\n" + "    at Cart.total (src/cart.js:42:7)\n".repeat(80);
+  const { home } = homeWith(t, [{ type: "user", uuid: "u1", message: { role: "user", content: long } }]);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title", "Fix the checkout timeout for carts with more than fifty items in them\nIt fails in Cart.total.\n");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: long });
+  await until("the title", () => s.state()?.title === "Fix the checkout timeout for carts with more than fifty item");
+  assert.equal(await s.stop(), 0);
+  assert.equal(long.length > 2000, true);
+  assert.deepEqual(JSON.parse(readFileSync(s.program + ".title-args", "utf8")),
+    ["-p", "--no-session-persistence", "--model", "haiku", "--output-format", "text", TITLE_ASK + long.slice(0, 2000)]);
+});
+
+test("Claude Code: a resumed session's name is the person's latest own from its log, else Claude Code's latest title", async (t) => {
   for (const [titles, want] of [
-    [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }, { type: "custom-title", customTitle: "Cart limits" }, { type: "ai-title", aiTitle: "Later title" }], "Cart limits"],
-    [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }], "Checkout timeout fix"],
+    // Renamed twice: the latest name, over any title Claude Code gave it before or after.
+    [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }, { type: "custom-title", customTitle: "Cart limits" },
+      { type: "ai-title", aiTitle: "Later title" }, { type: "custom-title", customTitle: "Cart size limits" }], "Cart size limits"],
+    // Titled twice by Claude Code: its latest.
+    [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }, { type: "ai-title", aiTitle: "Checkout and cart limits" }], "Checkout and cart limits"],
   ]) {
     const { home, log } = homeWith(t, [...firstMessages, ...titles]);
     const s = chat(t, "claude", { answers: READY }, { home, args: ["--resume", SESSION] });
@@ -283,7 +301,8 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   await s.command({ c: "model", model: "claude-sonnet-4-5" });
   await s.command({ c: "mode", mode: "plan" });
   await s.command({ c: "send", text: "/rename Checkout fix" });
-  await s.command({ c: "send", text: "what's this?", images: [{ ext: "png", data: "aGk=" }] });
+  // Images as the window sends them (src/lib/images.js): a PNG, and a JPEG as "jpeg".
+  await s.command({ c: "send", text: "what's this?", images: [{ ext: "png", data: "aGk=" }, { ext: "jpeg", data: "/9j/" }] });
   await s.command({ c: "interrupt" });
   await s.command({ c: "mcp_reconnect", name: "github" });
   await s.event("the refused reconnect", (e) => e.t === "mcp" && e.error);
@@ -302,7 +321,8 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
     control(4, "set_model", { model: "claude-sonnet-4-5" }),
     control(5, "set_permission_mode", { mode: "plan" }),
     { type: "user", message: { role: "user", content: "/rename Checkout fix" } },
-    { type: "user", message: { role: "user", content: [{ type: "text", text: "what's this?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "what's this?" }, { type: "image", source: { type: "base64", media_type: "image/png", data: "aGk=" } },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "/9j/" } }] } },
     control(6, "interrupt"),
     control(7, "mcp_reconnect", { serverName: "github" }),
   ]);
@@ -320,9 +340,12 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");
 });
 
-test("Claude Code: its questions answered as Sheepy says, allowed with what changed or denied with the person's words", async (t) => {
+test("Claude Code: its questions answered as the window answers them: allowed with its answers and rules, or denied", async (t) => {
   const bash = { command: "npm publish", description: "Publish the package" };
   const write = { file_path: "/srv/shop/CHANGELOG.md", content: "## 2.0" };
+  // AskUserQuestion's input as its tool takes it (the Agent SDK's sdk-tools.d.ts).
+  const question = { questions: [{ question: "Which registry should it publish to?", header: "Registry", multiSelect: false,
+    options: [{ label: "npm", description: "The public registry" }, { label: "GitHub Packages", description: "The org's registry" }] }] };
   const { home } = homeWith(t, firstMessages);
   const rule = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm publish" }], behavior: "allow", destination: "localSettings" }];
   const s = chat(t, "claude", { answers: READY, reactions: [
@@ -334,36 +357,45 @@ test("Claude Code: its questions answered as Sheepy says, allowed with what chan
         requested_schema: { type: "object", properties: { team: { type: "string" } } } } },
       askOf("r1", "Bash", bash, { permission_suggestions: rule }),
       askOf("r2", "Write", write, { decision_reason: "Writes outside the plan" }),
+      askOf("r3", "AskUserQuestion", question),
     ] },
     { on: { "response.request_id": "r2" }, say: [result({ is_error: true, result: "API Error: 529 Overloaded" })] },
   ] }, { home });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
-  await until("both questions in the state", () => s.state()?.asks.length === 2);
-  assert.deepEqual(s.state().asks, [{ id: "r1", text: "Wants to run npm publish" }, { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }]);
+  await until("the questions in the state", () => s.state()?.asks.length === 3);
+  const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }, r3: { id: "r3", text: "Which registry should it publish to?" } };
+  assert.deepEqual(s.state().asks, [{ id: "r1", text: "Wants to run npm publish" }, open.r2, open.r3]);
   // Not "waiting" yet: the send that led to the questions sets "working"
   // after sending the message (sheepy_agent.py:540), and that can come after
   // the questions (a known race). A later command is a barrier: the helper
   // takes commands one at a time, so by its request that's done.
   const sent = await afterSend(s, "mcp_status");
+  // The window's answers (src/lib/helper.js answerFor): "always" adds the rules Claude Code
+  // suggested; an AskUserQuestion's choices go in its input; a deny is just that.
   await s.command({ c: "answer", id: "r1", behavior: "allow", updatedPermissions: rule });
   await until("the answer's state", () => s.state()?.input_at > sent);
-  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }] },
-    "one answered, the other still open: waiting");
-  await s.command({ c: "answer", id: "r2", behavior: "deny", message: "Not the changelog", interrupt: true });
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [open.r2, open.r3] },
+    "one answered, the others still open: waiting");
+  const chosen = { ...question, answers: { "Which registry should it publish to?": "npm" } };
+  await s.command({ c: "answer", id: "r3", behavior: "allow", updatedInput: chosen });
+  await s.command({ c: "answer", id: "r2", behavior: "deny" });
   await s.event("the failed turn", (e) => e.t === "error");
   assert.equal(await s.stop(), 0);
   const answers = s.requests().filter((r) => r.type === "control_response");
   assert.deepEqual(answers, [
     { type: "control_response", response: { subtype: "error", request_id: "elicit-1", error: "not supported by Sheepy" } },
     { type: "control_response", response: { subtype: "success", request_id: "r1", response: { behavior: "allow", updatedInput: bash, updatedPermissions: rule } } },
-    { type: "control_response", response: { subtype: "success", request_id: "r2", response: { behavior: "deny", message: "Not the changelog", interrupt: true } } },
-  ], "the question's own input when Sheepy changed none");
+    { type: "control_response", response: { subtype: "success", request_id: "r3", response: { behavior: "allow", updatedInput: chosen } } },
+    { type: "control_response", response: { subtype: "success", request_id: "r2", response: { behavior: "deny", message: "The person said no." } } },
+  ], "the question's own input when Sheepy changed none, the window's answers when it did, and the helper's words for a deny");
   // Apart: the questions and answers, and the failed turn (said by another of the helper's threads).
   assert.deepEqual(s.events("ask", "asked"), [
     { t: "ask", id: "r1", tool: "Bash", input: bash, suggestions: rule, reason: null, blocking: true },
     { t: "ask", id: "r2", tool: "Write", input: write, suggestions: [], reason: "Writes outside the plan", blocking: true },
+    { t: "ask", id: "r3", tool: "AskUserQuestion", input: question, suggestions: [], reason: null, blocking: true },
     { t: "asked", id: "r1", behavior: "allow" },
+    { t: "asked", id: "r3", behavior: "allow" },
     { t: "asked", id: "r2", behavior: "deny" },
   ]);
   assert.deepEqual(s.events("error"), [{ t: "error", text: "API Error: 529 Overloaded" }]);
@@ -456,7 +488,7 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
     // A dynamic tool's call: Sheepy registers no tools, so it refuses.
     ask(94, "item/tool/call", { threadId: "thread-1", turnId: "T1", callId: "c3", tool: "lookup", arguments: {} }),
     ask(90, "item/fileChange/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-3", startedAtMs: 1 }),
-    ask(91, "item/commandExecution/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-5", startedAtMs: 2, command: "make deploy", cwd: "/srv/shop", reason: null }),
+    ask(91, "item/commandExecution/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-5", startedAtMs: 2, command: "make deploy", cwd: "/srv/shop", reason: "Deploys to production" }),
     ask(92, "mcpServer/elicitation/request", { threadId: "thread-1", turnId: "T1", serverName: "linear", mode: "form", message: "Which team should own it?", requestedSchema: form }),
     ask(93, "item/tool/requestUserInput", { threadId: "thread-1", turnId: "T1", itemId: "item-4", isBlocking: true,
       questions: [{ id: "size", header: "Size", question: "Which size?", isOther: false, isSecret: false, options: [{ label: "S", description: "small" }] }] }),
@@ -502,7 +534,7 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   ], "an approval takes Sheepy's decision, a question or an MCP server's form the answer Sheepy made");
   assert.deepEqual(s.events("ask", "asked"), [
     { t: "ask", id: 90, tool: "Edit", kind: "item/fileChange/requestApproval", input: { ...asks[1].params, files: ["/srv/shop/src/cart.js", "/srv/shop/README.md"] }, reason: null, blocking: true },
-    { t: "ask", id: 91, tool: "Bash", kind: "item/commandExecution/requestApproval", input: asks[2].params, reason: null, blocking: true },
+    { t: "ask", id: 91, tool: "Bash", kind: "item/commandExecution/requestApproval", input: asks[2].params, reason: "Deploys to production", blocking: true },
     { t: "ask", id: 92, tool: "Question", kind: "mcpServer/elicitation/request", input: asks[3].params, reason: null, blocking: true },
     { t: "ask", id: 93, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: asks[4].params, reason: null, blocking: true },
     { t: "asked", id: 90, behavior: "allow" },
@@ -514,7 +546,8 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
     { t: "error", text: "stream disconnected before completion" },
     { t: "error", text: "that question was already answered" },
   ], "the failed turn's reason, then the answer to a question already answered");
-  assert.deepEqual(pick(s.state(), ["state", "asks", "turns"]), { state: "exited", asks: [], turns: 1 });
+  assert.deepEqual(pick(s.state(), ["state", "asks", "turns", "title"]), { state: "exited", asks: [], turns: 1, title: "Ship it" },
+    "a thread Codex hasn't named has its first message as its title");
 });
 
 test("Codex: /mcp's list in the window's words, a refused one said, and a reconnect lists them again", async (t) => {
@@ -557,12 +590,13 @@ test("Codex: /mcp's list in the window's words, a refused one said, and a reconn
   ]);
 });
 
-test("Codex: /compact is its own request, other slash commands are said to be unavailable, and a refused turn is said", async (t) => {
+test("Codex: /compact is its own request, other slash commands are said to be unavailable, a refused turn is said, and no turn isn't interrupted", async (t) => {
   const s = chat(t, "codex", {
     answers: { "turn/start": [{ error: { code: -32600, message: "thread thread-1 has a turn in progress" } }] },
     reactions: [{ on: { method: "thread/compact/start" }, say: [note("thread/name/updated", { threadId: "thread-1", threadName: "Checkout fixes" })] }],
   });
   await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "interrupt" }); // no turn to interrupt: nothing to send
   await s.command({ c: "send", text: "/compact" });
   await until("Codex's name for it", () => s.state()?.title === "Checkout fixes");
   await s.command({ c: "send", text: "/review the diff" });
@@ -580,6 +614,32 @@ test("Codex: /compact is its own request, other slash commands are said to be un
     { t: "error", text: "thread thread-1 has a turn in progress" },
   ]);
   assert.deepEqual(pick(s.state(), ["state", "title", "turns"]), { state: "exited", title: "Checkout fixes", turns: 0 });
+});
+
+test("both agents: an MCP server still starting is asked about again, on its own, until it's up", async (t) => {
+  // Claude Code's McpServerStatus (the Agent SDK's sdk.d.ts) and Codex's (its schema).
+  const claude = chat(t, "claude", { answers: { ...READY, mcp_status: [
+    { response: { mcpServers: [{ name: "github", status: "pending", scope: "user" }] } },
+    { response: { mcpServers: [{ name: "github", status: "connected", scope: "user", tools: [{ name: "search" }] }] } },
+  ] } });
+  const server = (runtimeStatus, tools) => ({ name: "github", tools, resources: [], resourceTemplates: [], authStatus: "oAuth", runtimeStatus });
+  const codex = chat(t, "codex", { answers: { "mcpServerStatus/list": [
+    { result: { data: [server("starting", {})], nextCursor: null } },
+    { result: { data: [server("connected", { search: {} })], nextCursor: null } },
+  ] } });
+  for (const s of [claude, codex]) await until("its second list", () => s.events("mcp").length === 2);
+  assert.equal(await claude.stop(), 0);
+  assert.equal(await codex.stop(), 0);
+  assert.deepEqual(claude.requests().map((r) => r.request.subtype), ["initialize", "mcp_status", "mcp_status"]);
+  assert.deepEqual(codex.requests().map((r) => r.method), ["initialize", "initialized", "thread/start", "mcpServerStatus/list", "mcpServerStatus/list"]);
+  assert.deepEqual(claude.events("mcp"), [
+    { t: "mcp", servers: [{ name: "github", status: "starting", scope: "user", tools: 0, error: null }] },
+    { t: "mcp", servers: [{ name: "github", status: "connected", scope: "user", tools: 1, error: null }] },
+  ]);
+  assert.deepEqual(codex.events("mcp"), [
+    { t: "mcp", servers: [{ name: "github", status: "starting", scope: null, tools: 0, error: null }] },
+    { t: "mcp", servers: [{ name: "github", status: "connected", scope: null, tools: 1, error: null }] },
+  ]);
 });
 
 // ---------------------------------------------------------------- Starting
