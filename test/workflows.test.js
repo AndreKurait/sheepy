@@ -38,7 +38,9 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   assert.match(rust, /components: .*llvm-tools-preview/);
   assert.match(rust, /tool: cargo-llvm-cov/);
   // The tests run once, measured, and the floor is checked on the lcov they write (production lines only).
-  const [, lcov] = rust.match(/- working-directory: src-tauri\n {8}run: cargo llvm-cov --locked --lcov --output-path (\S+)\n/) ?? [];
+  // --disable-default-ignore-filename-regex: llvm-cov would otherwise drop files in tests/, examples/ or
+  // benches/ folders and files named tests.rs or *_tests.rs; rust-coverage.mjs keeps src-tauri/src/ only.
+  const [, lcov] = rust.match(/- working-directory: src-tauri\n {8}run: cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path (\S+)\n/) ?? [];
   assert.ok(lcov, "the Rust tests, measured");
   assert.ok(rust.includes(`run: node scripts/rust-coverage.mjs src-tauri/${lcov}`), "the Rust floor, on that lcov");
   assert.ok(rust.indexOf("rust-coverage.mjs") > rust.indexOf("cargo llvm-cov"));

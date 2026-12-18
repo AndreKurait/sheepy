@@ -7,6 +7,11 @@
 // llvm-cov's own total (and --fail-under-lines) counts the tests' lines too,
 // and nearly all of those run, which raises the share.
 //
+// It also fails, naming file:line, on code the measurement can't see or
+// would misplace (rustProblems): production code under a cfg CI's build
+// doesn't compile, coverage(off), and module declarations whose file this
+// script can't find by name.
+//
 // Usage: node scripts/rust-coverage.mjs <lcov file>
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
@@ -18,6 +23,25 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const RUST_SRC = "src-tauri/src/";
 /** Files whose modules live in their own folder, not in one named after them. */
 const ROOT_MODULE_FILES = new Set(["lib.rs", "main.rs", "mod.rs"]);
+
+/**
+ * The cfg predicates (whitespace removed) whose code CI's measured build
+ * compiles. That build is a Linux debug build (ci.yml's rust job), and
+ * cargo llvm-cov builds the library both with and without cfg(test), so
+ * `not(test)` code is measured too. Any other predicate, such as
+ * target_os = "macos", windows or not(debug_assertions), may leave code out.
+ */
+const MEASURED_CFGS = new Set(["test", "not(test)", "debug_assertions"]);
+/** A cfg(...) attribute's predicate opening, also inside cfg_attr; not cfg!(...), whose branches all compile. */
+const CFG = /(?<![\w.:])cfg\s*\(/g;
+const COVERAGE_OFF = /coverage\s*\(\s*off\s*\)/g;
+const PATH_ATTRIBUTE = /#!?\[\s*path\b/g;
+/** `#[cfg(test)]`, any other attributes after it, then a module's head: its name and `;` or `{`. */
+const TEST_MODULE = /#\[cfg\(test\)\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])/g;
+const NOT_COMPILED = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
+const HIDDEN = "coverage(off) leaves this code out of the measurement";
+const PATH_REFUSED = "#[path] isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
+const NESTED_TEST_FILE = "a #[cfg(test)] module in a file of its own must be declared at the top level of its parent file: this script finds the file by the module's name";
 
 /** A raw string's start (`r"`, `r#"`, `br##"`...), with its #s; not the end of a name. */
 const RAW_STRING = /(?<![A-Za-z0-9_])[bc]?r(#*)"/y;
@@ -86,15 +110,21 @@ export function maskCode(source) {
   return out.join("");
 }
 
-/** The index just past the `{ ... }` block whose `{` is at `open`, in masked code. */
-function blockEnd(masked, open) {
+const CLOSING = { "{": "}", "(": ")" };
+
+/** The index just past the `{ ... }` or `( ... )` whose opening bracket is at `open`, in masked code. */
+function bracketEnd(masked, open) {
+  const [opening, closing] = [masked[open], CLOSING[masked[open]]];
   let depth = 0;
   for (let k = open; k < masked.length; k++) {
-    if (masked[k] === "{") depth++;
-    else if (masked[k] === "}" && --depth === 0) return k + 1;
+    if (masked[k] === opening) depth++;
+    else if (masked[k] === closing && --depth === 0) return k + 1;
   }
   return masked.length;
 }
+
+/** The 1-based line of `index` in `text`. */
+const lineAt = (text, index) => text.slice(0, index).split("\n").length;
 
 /**
  * A Rust file's `#[cfg(test)]` modules: `lines`, the 1-based lines of those
@@ -104,15 +134,12 @@ function blockEnd(masked, open) {
  */
 export function testModules(source) {
   const masked = maskCode(source);
-  const lineAt = (index) => masked.slice(0, index).split("\n").length;
-  // The attribute, any others after it, then the module's head.
-  const head = /#\[cfg\(test\)\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])/g;
   const lines = new Set();
   const files = [];
-  for (const match of masked.matchAll(head)) {
+  for (const match of masked.matchAll(TEST_MODULE)) {
     const [whole, name, opener] = match;
-    const end = opener === "{" ? blockEnd(masked, match.index + whole.length - 1) : match.index + whole.length;
-    for (let line = lineAt(match.index); line <= lineAt(end - 1); line++) lines.add(line);
+    const end = opener === "{" ? bracketEnd(masked, match.index + whole.length - 1) : match.index + whole.length;
+    for (let line = lineAt(masked, match.index); line <= lineAt(masked, end - 1); line++) lines.add(line);
     if (opener === ";") files.push(name);
   }
   return { lines, files };
@@ -147,32 +174,85 @@ function moduleFolder(file) {
 }
 
 /**
- * Each of the crate's files as { file, tested, total } production lines:
- * the lcov's lines less those in `#[cfg(test)]` modules, and no files that
- * are such a module (or inside one). `readSource(file)` reads a file under
- * src-tauri/src.
+ * The crate's files in the lcov that aren't a `#[cfg(test)]` module (or
+ * inside one), each as { file, hits, source, testLines }: testLines are the
+ * lines of its inline `#[cfg(test)]` modules. `readSource(file)` reads a
+ * file under src-tauri/src.
  */
-export function rustFiles(lcov, readSource) {
+function productionFiles(lcov, readSource) {
   const hits = parseLcov(lcov);
-  const modules = new Map([...hits.keys()].map((file) => [file, testModules(readSource(file))]));
+  const sources = new Map([...hits.keys()].map((file) => [file, readSource(file)]));
+  const modules = new Map([...sources].map(([file, source]) => [file, testModules(source)]));
   const testOnly = [...modules].flatMap(([file, { files }]) => files.map((name) => posix.join(moduleFolder(file), name)));
   const isTestOnly = (file) => testOnly.some((module) => file === `${module}.rs` || file.startsWith(`${module}/`));
   return [...hits]
     .filter(([file]) => !isTestOnly(file))
-    .map(([file, lines]) => {
-      const counted = [...lines].filter(([line]) => !modules.get(file).lines.has(line));
-      return { file, tested: counted.filter(([, count]) => count > 0).length, total: counted.length };
-    });
+    .map(([file, lines]) => ({ file, hits: lines, source: sources.get(file), testLines: modules.get(file).lines }));
 }
 
-function main() {
-  const [lcovPath] = process.argv.slice(2);
+/** Each of the crate's production files as { file, tested, total } lines: the lcov's, less its test modules'. */
+export function rustFiles(lcov, readSource) {
+  return productionFiles(lcov, readSource).map(({ file, hits, testLines }) => {
+    const counted = [...hits].filter(([line]) => !testLines.has(line));
+    return { file, tested: counted.filter(([, count]) => count > 0).length, total: counted.length };
+  });
+}
+
+/** The cfg(...) predicates in production lines that CI's measured build may not compile: [{ index, predicate }]. */
+function unmeasuredCfgs(source, masked, isProduction) {
+  return [...masked.matchAll(CFG)]
+    .map((match) => {
+      const open = match.index + match[0].length - 1;
+      // From the source, not the masked code, which blanks a predicate's strings.
+      return { index: match.index, predicate: source.slice(open + 1, bracketEnd(masked, open) - 1) };
+    })
+    .filter(({ index, predicate }) => isProduction(index) && !MEASURED_CFGS.has(predicate.replace(/\s/g, "")));
+}
+
+/** The `#[cfg(test)] mod name;` declarations inside braces (an inline module, a function): their indexes. */
+function nestedTestFiles(masked) {
+  const depthAt = (index) => [...masked.slice(0, index)].reduce((depth, c) => depth + (c === "{") - (c === "}"), 0);
+  return [...masked.matchAll(TEST_MODULE)].filter((match) => match[2] === ";" && depthAt(match.index) > 0).map((match) => match.index);
+}
+
+/** One production file's problems, as [{ line, why }]. */
+function problemsIn({ source, testLines }) {
+  const masked = maskCode(source);
+  const isProduction = (index) => !testLines.has(lineAt(masked, index));
+  const indexes = (pattern) => [...masked.matchAll(pattern)].map((match) => match.index);
+  return [
+    ...unmeasuredCfgs(source, masked, isProduction).map(({ index, predicate }) => ({ index, why: `#[cfg(${predicate.replace(/\s+/g, " ")})]: ${NOT_COMPILED}` })),
+    ...indexes(COVERAGE_OFF).filter(isProduction).map((index) => ({ index, why: HIDDEN })),
+    // In test code too: there a moved file could still take a production file's name.
+    ...indexes(PATH_ATTRIBUTE).map((index) => ({ index, why: PATH_REFUSED })),
+    ...nestedTestFiles(masked).map((index) => ({ index, why: NESTED_TEST_FILE })),
+  ].map(({ index, why }) => ({ line: lineAt(masked, index), why }));
+}
+
+/**
+ * Production code the measurement can't see or would misplace, as
+ * "src-tauri/src/<file>:<line>: <why>", in file and line order.
+ */
+export function rustProblems(lcov, readSource) {
+  return productionFiles(lcov, readSource).flatMap((production) =>
+    problemsIn(production)
+      .sort((a, b) => a.line - b.line)
+      .map(({ line, why }) => `${RUST_SRC}${production.file}:${line}: ${why}`),
+  );
+}
+
+/** Prints the crate's lines against the floor, then its problems: 0 when both pass, else 1. `src` holds the crate's sources. */
+export function main(lcovPath, src = join(ROOT, RUST_SRC)) {
   if (!lcovPath) throw new Error("usage: node scripts/rust-coverage.mjs <lcov file>");
-  const src = join(ROOT, RUST_SRC);
-  const files = rustFiles(readFileSync(lcovPath, "utf8"), (file) => readFileSync(join(src, file), "utf8"));
+  const lcov = readFileSync(lcovPath, "utf8");
+  const readSource = (file) => readFileSync(join(src, file), "utf8");
+  const files = rustFiles(lcov, readSource);
   // An lcov of nothing here would pass as 100%.
   if (files.length === 0) throw new Error(`${lcovPath} has no files under ${RUST_SRC}`);
-  if (!print("rust", summary(files.map((f) => ({ ...f, file: join(src, f.file) }))))) process.exitCode = 1;
+  const passes = print("rust", summary(files.map((f) => ({ ...f, file: join(src, f.file) }))));
+  const problems = rustProblems(lcov, readSource);
+  for (const problem of problems) console.error(problem);
+  return passes && problems.length === 0 ? 0 : 1;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) main();
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = main(process.argv[2]);

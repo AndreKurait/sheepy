@@ -63,6 +63,9 @@ jobs:
         run: cargo clippy --all-targets --locked -- -D warnings
       # The tests, run once and measured. llvm-cov's own total counts the
       # tests' lines too, so the floor is checked on production lines only.
+      # By default llvm-cov drops files in tests/, examples/ and benches/
+      # folders and files named tests.rs or *_tests.rs; the flag keeps them,
+      # and the next step counts only files under src-tauri/src/.
       - working-directory: src-tauri
-        run: cargo llvm-cov --locked --lcov --output-path target/rust.lcov
+        run: cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path target/rust.lcov
       - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
