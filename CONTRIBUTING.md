@@ -47,13 +47,14 @@ CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.
 
 CI also holds each part to at least 90% of its lines run by the tests, and
-fails below it: the window (`src/`), the helper's Python
-(`src-tauri/src/*.py`) and the Rust side (`src-tauri/src/`). Check a
-change's tests with:
+fails below it: the window (`src/`), the helper's Python (every `.py`
+file under `src-tauri/src`) and the Rust side (`src-tauri/src/`). Every
+file counts, so a file no test loads counts as 0%. Check a change's tests
+with:
 
 ```sh
 npm run coverage   # the screen and logic tests, then the share of lines of src/ and of the helper's Python they run
-cd src-tauri && cargo llvm-cov --locked --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
+cd src-tauri && cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
 ```
 
 The floors are in `scripts/coverage.mjs`. The helper's Python is measured
@@ -61,6 +62,20 @@ when `python3 -m coverage` is there (`pip install coverage`). The Rust side
 needs cargo-llvm-cov (`cargo install cargo-llvm-cov`), and counts only
 production lines: those in `#[cfg(test)]` modules are left out
 (`scripts/rust-coverage.mjs`). Test what changed, so the share doesn't drop.
+
+Code that hides from the measurement fails the check, naming its file and
+line:
+
+- a coverage-ignore comment (`v8 ignore`, `c8 ignore`, `istanbul ignore`,
+  `# pragma: no cover`) or `coverage(off)`;
+- production Rust under a `#[cfg(...)]` that CI's Linux debug build doesn't
+  compile, such as `target_os = "macos"`, `windows` or
+  `not(debug_assertions)` (`test`, `not(test)` and `debug_assertions` are
+  fine; a `cfg!(...)` expression is too, since both branches compile). Such
+  code needs a coverage job that compiles it;
+- `#[path]` on a Rust module, and a `#[cfg(test)] mod name;` inside an
+  inline module or a function: the script finds a test-only module's file
+  by its name.
 
 ## Pull requests
 
