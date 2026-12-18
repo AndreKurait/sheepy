@@ -34,14 +34,16 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// Whether Sheepy may use a program it found at `path`: always. In tests,
-/// only one inside a test's own folder, so no test runs a real agent.
-pub fn program_allowed(path: &str) -> bool {
+/// Whether Sheepy may use a program it found at `path` on `on` (None: this
+/// computer): always. In tests, one on this computer only inside a test's
+/// own folder, so no test runs a real agent; another machine's paths are
+/// its own, as in production.
+pub fn program_allowed(on: Option<&str>, path: &str) -> bool {
     #[cfg(test)]
-    return fake::is_test_path(path);
+    return on.is_some() || fake::is_test_path(path);
     #[cfg(not(test))]
     {
-        let _ = path;
+        let _ = (on, path);
         true
     }
 }

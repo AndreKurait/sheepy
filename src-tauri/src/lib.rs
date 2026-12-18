@@ -415,7 +415,7 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
-        .filter(|p| hc::program_allowed(p))
+        .filter(|p| hc::program_allowed(machine, p))
 }
 
 /// Finds an executable file on PATH, skipping shell functions and aliases:
@@ -2449,6 +2449,21 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             from_profile.to_str(),
             "through the login shell"
         );
+    }
+
+    /// Another machine's programs are its own: a path there is taken as
+    /// production takes it, tests or not.
+    #[tokio::test]
+    async fn a_program_on_another_machine_is_found_where_it_is() {
+        use hc::fake::answer::Exec;
+        let herdr = hc::fake::Herdr::answering(
+            &Exec::exited(0, "SHEEPY-PATH:/home/me/.local/bin/claude\n", "").answer(),
+        );
+        assert_eq!(
+            find_program(Some("vps"), "claude").await.as_deref(),
+            Some("/home/me/.local/bin/claude")
+        );
+        assert_eq!(herdr.calls().len(), 1);
     }
 
     #[test]
