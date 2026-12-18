@@ -1415,7 +1415,12 @@ enum Holds {
 /// after a loss (terminals.rs:375): then only `argv` says.
 fn holds(t: &Value, session: &str) -> Holds {
     let front = &t["foreground"];
-    let resumes_it = |argv: &Value| argv.as_array().is_some_and(|a| resumes(a, session));
+    let resumes_it = |argv: &Value| {
+        argv.as_array().is_some_and(|a| {
+            let words: Vec<&str> = a.iter().filter_map(Value::as_str).collect();
+            resumes(&words, session)
+        })
+    };
     let sheepys = t["labels"][SESSION_LABEL] == session;
     if resumes_it(&t["argv"]) || resumes_it(&front["argv"]) || (sheepys && agent_in_front(front)) {
         return Holds::Open;
@@ -1659,28 +1664,27 @@ const NEEDS_UPDATE: &str = "needs_update";
 /// each session it runs, ~/.claude/sessions/<pid>.json), whatever has the
 /// terminal: a job of a shell, stopped or in the background, or another
 /// app's. herdr-core knows only what's in front of each of its terminals
-/// (foreground.rs:1-20). Lines: `P <pid> <ppid>` for every process (whose
-/// is whose); `A <pid> <ppid> <args>` for each whose command line has the
-/// id, but one with another home or ended since ps listed it, where the
-/// system tells (Linux's /proc: an agent finds a conversation in its home's
-/// logs; one whose environment can't be read, another account's, counts);
-/// `R <file>` for each record of it. ps fails: exit 3.
-const RESUMERS: &str = r#"all=$(ps -ww -A -o pid= -o ppid= -o args=) || exit 3
-printf '%s\n' "$all" | while read -r pid ppid args; do
-  printf 'P %s %s\n' "$pid" "$ppid"
-  case $args in *"$1"*) ;; *) continue ;; esac
-  e=/proc/$pid/environ
-  if [ -d /proc/self ]; then
-    if env=$(tr '\0' '\n' 2>/dev/null < "$e"); then
-      printf '%s\n' "$env" | grep -Fqx "HOME=$HOME" || continue
-    elif [ ! -e "$e" ]; then
-      continue
-    fi
-  fi
-  printf 'A %s %s %s\n' "$pid" "$ppid" "$args"
-done
+/// (foreground.rs:1-20). Only this account's processes, by uid, from one
+/// listing (no process is read on its own, so none can end mid-check):
+/// another account's can't write this one's logs. Lines: `P <pid> <ppid>`
+/// for each (whose is whose); `R <pid>` for each record of it; `A <pid>
+/// <ppid> <args>` for each whose command line has the id or that has a
+/// record (`resumer_in` tells which are an agent's that runs it). `id` or
+/// ps fails: exit 3.
+const RESUMERS: &str = r#"me=$(id -u) || exit 3
+all=$(ps -ww -A -o uid= -o pid= -o ppid= -o args=) || exit 3
+recs=" "
 for f in "$HOME"/.claude/sessions/*.json; do
-  [ -f "$f" ] && grep -q "\"sessionId\": *\"$1\"" "$f" && echo "R ${f##*/}"
+  [ -f "$f" ] && grep -q "\"sessionId\": *\"$1\"" "$f" || continue
+  p=${f##*/}; p=${p%.json}; recs="$recs$p "; printf 'R %s\n' "$p"
+done
+printf '%s\n' "$all" | while read -r uid pid ppid args; do
+  [ "$uid" = "$me" ] || continue
+  printf 'P %s %s\n' "$pid" "$ppid"
+  case "$args" in
+    *"$1"*) printf 'A %s %s %s\n' "$pid" "$ppid" "$args" ;;
+    *) case "$recs" in *" $pid "*) printf 'A %s %s %s\n' "$pid" "$ppid" "$args" ;; esac ;;
+  esac
 done
 exit 0"#;
 
@@ -1704,18 +1708,19 @@ async fn runs_elsewhere(
     Ok(resumer_in(&out.stdout, session, except))
 }
 
-/// The lowest pid in `RESUMERS`' `listing` that runs `session`: a command
-/// line that resumes it (`resumes`), or a record of it whose process runs;
-/// `except` and those above and below it left out.
+/// The lowest pid in `RESUMERS`' `listing` that runs `session`: an agent's
+/// command line (`an_agents`) that resumes it (`resumes`), not any other
+/// program with the id in its arguments (`grep -r`, `tail` of its log); or
+/// a record of it whose process runs and is an agent's, not another
+/// program that came by its pid after the agent crashed. `except` and
+/// those above and below it left out.
 fn resumer_in(listing: &str, session: &str, except: Option<u64>) -> Option<u64> {
     let mut parent = std::collections::HashMap::new();
-    let (mut runs, mut records) = (vec![], vec![]);
+    let (mut runs, mut agents, mut records) = (vec![], vec![], vec![]);
     for line in listing.lines() {
         let mut words = line.split_whitespace();
         let kind = words.next();
-        let pid = words
-            .next()
-            .and_then(|w| w.trim_end_matches(".json").parse::<u64>().ok());
+        let pid = words.next().and_then(|w| w.parse::<u64>().ok());
         let Some(pid) = pid else { continue };
         match kind {
             Some("P") => {
@@ -1724,17 +1729,21 @@ fn resumer_in(listing: &str, session: &str, except: Option<u64>) -> Option<u64> 
                 }
             }
             Some("A") => {
-                let args: Vec<Value> = words.skip(1).map(Value::from).collect();
-                if resumes(&args, session) {
-                    runs.push(pid);
+                let args: Vec<&str> = words.skip(1).collect();
+                if an_agents(&args) {
+                    agents.push(pid);
+                    if resumes(&args, session) {
+                        runs.push(pid);
+                    }
                 }
             }
             Some("R") => records.push(pid),
             _ => {}
         }
     }
-    // A record outlives a process that crashed: it counts while that runs.
-    runs.extend(records.into_iter().filter(|p| parent.contains_key(p)));
+    // A record outlives a process that crashed: it counts while an agent
+    // of this account's runs as its pid.
+    runs.extend(records.into_iter().filter(|p| agents.contains(p)));
     // Whether `p` is `of` or below it, at most 64 levels.
     let under = |mut p: u64, of: u64| {
         for _ in 0..64 {
@@ -1752,6 +1761,34 @@ fn resumer_in(listing: &str, session: &str, except: Option<u64>) -> Option<u64> 
         .filter(|&p| except.is_none_or(|e| !under(p, e) && !under(e, p)))
         .min()
 }
+
+/// Whether command line `args` (ps's, split at spaces) is an agent's:
+/// Claude Code's or Codex's program, or a script of that name an
+/// interpreter runs (`node …/claude`, Claude Code from npm).
+fn an_agents(args: &[&str]) -> bool {
+    let name = |w: &str| {
+        let base = w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+        match [".js", ".mjs", ".cjs", ".exe"]
+            .iter()
+            .find_map(|x| base.strip_suffix(x))
+        {
+            Some(stem) => stem.to_string(),
+            None => base,
+        }
+    };
+    let agent = |w: &str| matches!(name(w).as_str(), "claude" | "claude-code" | "codex");
+    match args.first() {
+        Some(first) if agent(first) => true,
+        Some(first) if INTERPRETERS.contains(&name(first).as_str()) => args[1..]
+            .iter()
+            .find(|w| !w.starts_with('-'))
+            .is_some_and(|w| agent(w)),
+        _ => false,
+    }
+}
+
+/// The programs that run an agent's script by its name.
+const INTERPRETERS: [&str; 5] = ["node", "nodejs", "bun", "python", "python3"];
 
 /// That no process on `machine` runs conversation `session` before a move
 /// starts it again (`runs_elsewhere`); else why not, as `then` says.
@@ -1863,14 +1900,19 @@ fn shell_word(s: &str) -> String {
     }
 }
 
-/// Whether a program's arguments go on with conversation `session`
-/// (`--resume <id>`; Codex's `resume <id>`), not as a fork of it.
-fn resumes(argv: &[Value], session: &str) -> bool {
-    let words: Vec<&str> = argv.iter().filter_map(Value::as_str).collect();
+/// Whether a program's arguments `words` go on with conversation `session`
+/// (`--resume <id>`, `--resume=<id>`, `-r <id>`; Codex's `resume <id>`),
+/// the id a whole argument, not as a fork of it. Whatever the program: a
+/// terminal's is Sheepy's chat's helper (`agentd::helper_argv`) as well
+/// as an agent, and one that says so wrongly is there to see.
+fn resumes(words: &[&str], session: &str) -> bool {
     !words.iter().any(|w| w.starts_with("--fork"))
-        && words
-            .windows(2)
-            .any(|w| matches!(w[0], "--resume" | "resume") && w[1] == session)
+        && (words
+            .iter()
+            .any(|w| w.strip_prefix("--resume=") == Some(session))
+            || words
+                .windows(2)
+                .any(|w| matches!(w[0], "--resume" | "-r" | "resume") && w[1] == session))
 }
 
 /// A conversation being moved into Sheepy, by machine and id, for as long
@@ -3329,8 +3371,8 @@ pub(crate) mod answers {
 #[cfg(test)]
 mod tests {
     use crate::answers::{self, calls};
-    use crate::hc::fake::Herdr;
     use crate::hc::fake::answer::{Answer, Exec, Kind};
+    use crate::hc::fake::{self, Herdr};
     use serde_json::json;
 
     #[tokio::test]
@@ -5338,50 +5380,180 @@ mod tests {
         assert_eq!(shell_word("/it's/hc"), r"'/it'\''s/hc'");
     }
 
-    /// Which processes run a conversation, from `RESUMERS`' lines: a
-    /// command line that resumes it, a record of it whose process runs;
-    /// not a fork of it, nor the process taken over and those above and
-    /// below it; the lowest pid.
+    /// Which processes run a conversation, from `RESUMERS`' lines: an
+    /// agent's command line that resumes it, a record of it whose process
+    /// is an agent's; not another program with the id, nor a fork of it,
+    /// nor the process taken over and those above and below it; the
+    /// lowest pid.
     #[test]
     fn the_processes_that_run_a_conversation_are_told_from_their_lines() {
         let listing = "P 1 0\nP 10 1\nP 11 10\nP 12 11\nP 20 1\nP 30 1\nP 40 1\n\
                        A 11 10 sh -c claude --resume SID\nA 12 11 node /bin/claude --resume SID\n\
                        A 20 1 claude --resume SID --fork-session\nA 30 1 codex resume OTHER\n\
-                       A 40 1 claude -p --resume SIDE\nR 99.json\n";
-        assert_eq!(resumer_in(listing, "SID", None), Some(11));
+                       A 40 1 claude -p --resume SIDE\n";
         assert_eq!(
-            resumer_in(listing, "SID", Some(12)),
-            None,
-            "it and its wrapper"
+            resumer_in(listing, "SID", None),
+            Some(12),
+            "the agent, not the shell that started it"
         );
-        assert_eq!(
-            resumer_in(listing, "SID", Some(11)),
-            None,
-            "it and its child"
-        );
+        assert_eq!(resumer_in(listing, "SID", Some(12)), None, "it");
+        assert_eq!(resumer_in(listing, "SID", Some(11)), None, "its wrapper");
         assert_eq!(
             resumer_in(listing, "SID", Some(10)),
             None,
-            "its own below it"
+            "its own above it"
         );
+        assert_eq!(resumer_in(listing, "SID", Some(30)), Some(12));
         assert_eq!(
             resumer_in(listing, "OTHER", None),
             Some(30),
             "Codex's resume"
         );
         assert_eq!(resumer_in(listing, "SIDE", Some(5)), Some(40));
-        // A record counts while its process runs: 99's doesn't.
-        assert_eq!(resumer_in(listing, "X", None), None);
+        assert_eq!(resumer_in(listing, "SI", None), None, "a part of an id");
+        for args in [
+            "claude -r SID",
+            "claude --resume=SID",
+            "/opt/bin/codex resume SID",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js resume SID",
+            "python3 -I /x/claude --resume SID",
+        ] {
+            let one = format!("P 5 1\nA 5 1 {args}\n");
+            assert_eq!(resumer_in(&one, "SID", None), Some(5), "{args}");
+        }
+        for args in [
+            "grep -r SID",
+            "vim --resume SID",
+            "tail -f /home/me/.claude/projects/x/SID.jsonl",
+            "claude --resume=SIDE",
+            "claude --resume SID --fork-session",
+            "node --resume SID",
+            "claudette --resume SID",
+        ] {
+            let one = format!("P 5 1\nA 5 1 {args}\n");
+            assert_eq!(resumer_in(&one, "SID", None), None, "{args}");
+        }
+        // A record counts while an agent runs as its pid: not when nothing
+        // does (it crashed), nor another program that came by the pid.
+        assert_eq!(resumer_in("P 7 1\nR 7\nA 7 1 claude\n", "X", None), Some(7));
+        assert_eq!(resumer_in("R 7\n", "X", None), None);
+        assert_eq!(resumer_in("P 7 1\nR 7\n", "X", None), None);
+        assert_eq!(resumer_in("P 7 1\nR 7\nA 7 1 sleep 60\n", "X", None), None);
         assert_eq!(
-            resumer_in(&format!("{listing}P 99 1\n"), "X", None),
-            Some(99)
-        );
-        assert_eq!(resumer_in("P 7 1\nR 7.json\n", "X", None), Some(7));
-        assert_eq!(
-            resumer_in("P 7 1\nR 7.json\nP 3 1\nR 3.json\n", "X", Some(9)),
+            resumer_in(
+                "R 7\nR 3\nP 7 1\nA 7 1 claude\nP 3 1\nA 3 1 claude\n",
+                "X",
+                Some(9)
+            ),
             Some(3)
         );
         assert_eq!(resumer_in("garbage\nA x y\nR\n", "X", None), None);
+    }
+
+    /// Whose command lines are an agent's: Claude Code's or Codex's
+    /// program, by any path, or its script an interpreter runs; nothing
+    /// else, though it names one.
+    #[test]
+    fn an_agents_command_line_is_told_by_its_program() {
+        for args in [
+            "claude",
+            "/home/me/.local/bin/claude --resume X",
+            "CLAUDE.EXE",
+            "claude-code",
+            "codex resume X",
+            "node /usr/lib/node_modules/@openai/codex/bin/codex.js",
+            "nodejs --max-old-space-size=4096 /x/claude.mjs",
+            "bun /x/claude.cjs",
+            "python /x/claude",
+            "python3 -I /x/codex",
+        ] {
+            let words: Vec<&str> = args.split(' ').collect();
+            assert!(an_agents(&words), "{args}");
+        }
+        for args in [
+            "",
+            "sh -c claude --resume X",
+            "grep claude",
+            "node",
+            "node /x/server.js claude",
+            "vim /x/claude",
+            "claudex",
+            "codex-helper",
+        ] {
+            let words: Vec<&str> = args.split_whitespace().collect();
+            assert!(!an_agents(&words), "{args}");
+        }
+    }
+
+    /// RESUMERS itself, on a machine whose processes the test states
+    /// (`fake::processes`): it lists this account's processes only, each
+    /// with its parent; the command lines of those that have the id or a
+    /// record of it; and the records. Its lines are what `resumer_in`
+    /// reads.
+    #[test]
+    fn the_look_for_copies_lists_this_accounts_processes() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let process = |uid, pid, ppid, args| fake::Process {
+            uid,
+            pid,
+            ppid,
+            args,
+        };
+        fake::processes(
+            home.path(),
+            &[
+                process(me, 1, 0, "init"),
+                process(me, 20, 1, "  claude --resume SID   "),
+                process(me + 1, 30, 1, "claude --resume SID"),
+                process(me, 40, 1, "claude"),
+                process(me, 50, 1, "zsh"),
+                process(me, 60, 1, r"sh -c echo\ SID\n"),
+            ],
+        );
+        let sessions = home.path().join(".claude/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("40.json"),
+            r#"{"pid": 40, "sessionId": "SID"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sessions.join("50.json"),
+            r#"{"pid": 50, "sessionId": "OTHER"}"#,
+        )
+        .unwrap();
+        let out = fake::command("sh")
+            .args(["-c", RESUMERS, "sh", "SID"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            concat!(
+                "R 40\nP 1 0\nP 20 1\nA 20 1 claude --resume SID\nP 40 1\nA 40 1 claude\n",
+                "P 50 1\nP 60 1\n",
+                // As it is: a backslash is no escape.
+                r"A 60 1 sh -c echo\ SID\n",
+                "\n"
+            )
+        );
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(
+            resumer_in(&String::from_utf8_lossy(&out.stdout), "SID", None),
+            Some(20)
+        );
+        assert_eq!(
+            resumer_in(&String::from_utf8_lossy(&out.stdout), "SID", Some(20)),
+            Some(40)
+        );
+        // With none listed, it lists none.
+        fake::processes(home.path(), &[]);
+        let out = fake::command("sh")
+            .args(["-c", RESUMERS, "sh", "SID"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "R 40\n");
+        assert!(RESUMERS.contains(&format!("ps {}", fake::PROCESS_LIST)));
     }
 
     /// A process that runs the conversation though nothing of Sheepy's

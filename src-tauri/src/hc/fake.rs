@@ -25,7 +25,9 @@
 //!   (`SYSTEM_TOOLS`: `sh`, `cat`, `tar`, `curl`, `python3`…) and nothing
 //!   else of `/usr/bin` or `/bin`, so a real `codex` or `claude` there can't
 //!   be run by name; a `ps` that lists only the test's own processes (so
-//!   nothing can find, or `kill`, any other); and an `ssh` that reads only
+//!   nothing can find, or `kill`, any other), and for the look for another
+//!   copy of a conversation just those the test states (`processes`); and
+//!   an `ssh` that reads only
 //!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
 //!   system's `/etc/profile`. A program `find_program` finds on this
 //!   computer outside a test's folder counts as not found, and so does one
@@ -297,8 +299,15 @@ exec /bin/sh -c "$p$c" "$@"
 /// descendants only; any other process is as if it weren't there, so no
 /// script a test runs can list or signal (`kill $(ps …)`) the developer's.
 /// The root is the whole test binary, not the one test: a test can still
-/// see the programs other tests running beside it started.
+/// see the programs other tests running beside it started. But the listing
+/// Sheepy's look for another copy of a conversation reads (`PROCESS_LIST`,
+/// lib.rs `RESUMERS`) is the test's own: the machine's `processes` file,
+/// none without it, so no test's answer depends on what else runs.
 const PS: &str = r#"#!/bin/sh
+if [ "$*" = "-ww -A -o uid= -o pid= -o ppid= -o args=" ]; then
+  cat "$HOME/.harness/processes" 2>/dev/null
+  exit 0
+fi
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
   { up[$1] = $2; pid[NR] = $1 }
@@ -318,6 +327,39 @@ for a in "$@"; do
 done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
+
+/// The `ps` arguments of the listing `PS` answers from a test's own list
+/// (`processes`).
+pub const PROCESS_LIST: &str = "-ww -A -o uid= -o pid= -o ppid= -o args=";
+
+/// A process in a test machine's own list (`processes`).
+pub struct Process<'a> {
+    /// Its account's uid: `my_uid()` for this one's.
+    pub uid: u32,
+    pub pid: u64,
+    pub ppid: u64,
+    /// Its command line, as ps shows it.
+    pub args: &'a str,
+}
+
+/// The uid tests run as, which `id -u` on a test machine prints.
+pub fn my_uid() -> u32 {
+    // SAFETY: getuid has no preconditions and can't fail (getuid(2)).
+    unsafe { libc::getuid() }
+}
+
+/// From now on, `home`'s machine runs exactly `list`, as the listing for
+/// another copy of a conversation sees it (`PROCESS_LIST`).
+pub fn processes(home: &Path, list: &[Process]) {
+    let lines: String = list
+        .iter()
+        .map(|p| format!("{} {} {} {}\n", p.uid, p.pid, p.ppid, p.args))
+        .collect();
+    std::fs::write(home.join(PROCESSES), lines).unwrap();
+}
+
+/// Where in a test machine's home its own process list is (`processes`).
+const PROCESSES: &str = ".harness/processes";
 
 /// `ssh` on a test machine: the home's `~/.ssh/config` only, or none when
 /// it has none (ssh finds the account's own through the password database,

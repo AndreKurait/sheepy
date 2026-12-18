@@ -2460,8 +2460,9 @@ async fn an_agent_under_a_program_of_the_persons_is_left_running() {
 /// terminal's front can't tell: stopped (suspended, ^Z) under the shell
 /// Sheepy left, which is at its prompt, or running anywhere else on the
 /// machine. A resume of it starts nothing, and leaves the shell tied, as
-/// it is; once that copy is quit, it goes on. A copy in another home is
-/// another account's, which can't reach this one's logs.
+/// it is; once that copy is quit, it goes on. Another account's copy
+/// doesn't count: it can't write this one's logs. The machine runs just
+/// the processes listed (`fake::processes`).
 #[tokio::test]
 async fn a_copy_nothing_shows_stops_a_resume() {
     let home = Home::new();
@@ -2469,45 +2470,59 @@ async fn a_copy_nothing_shows_stops_a_resume() {
     let herdr = Herdr::with_terminals("");
     let w = home.join("w");
     let (t, shell) = a_shell_left(&herdr, None, &w).await;
-    // Not this thread's home (`Home`): another account's.
-    let other = fake::Folder::new();
-    agents_in(&other);
-    let theirs = Outside::start(&other, &other.join("bin/claude"), &["--resume", SID]);
-    let mut stopped = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
-    let signal = |how: &str, pid: u64| {
-        let sent = fake::command("kill")
-            .args([how, &pid.to_string()])
-            .status()
-            .unwrap();
-        assert!(sent.success());
-    };
-    signal("-STOP", stopped.pid());
+    let me = fake::my_uid();
+    let theirs = copy(&home, me + 1, 4100, 1);
+    let stopped = copy(&home, me, 4200, shell["pid"].as_u64().unwrap());
+    fake::processes(&home, &[stopped.as_process(), theirs.as_process()]);
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!(
-            "Another copy of it runs on this computer already, as process {}, so nothing was started: quit that copy, then resume it again.",
-            stopped.pid()
-        ))
+        Err("Another copy of it runs on this computer already, as process 4200, so nothing was started: quit that copy, then resume it again.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
     left_running(&t, &shell, shell["labels"].clone()).await;
-    signal("-CONT", stopped.pid());
-    signal("-TERM", stopped.pid());
-    let until = Instant::now() + WAIT;
-    while stopped.running() && Instant::now() < until {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(!stopped.running(), "quit");
+    // That copy quit.
+    fake::processes(&home, &[theirs.as_process()]);
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
     left_running(&t, &shell, untied(&shell["labels"])).await;
-    drop(theirs);
+}
+
+/// A process in a test machine's list (`fake::processes`): Claude Code in
+/// `home`'s bin, resuming SID.
+struct Copy {
+    uid: u32,
+    pid: u64,
+    ppid: u64,
+    args: String,
+}
+
+impl Copy {
+    fn as_process(&self) -> fake::Process<'_> {
+        fake::Process {
+            uid: self.uid,
+            pid: self.pid,
+            ppid: self.ppid,
+            args: &self.args,
+        }
+    }
+}
+
+/// A copy of SID on `home`'s machine, run by account `uid` as `pid`, a
+/// child of `ppid`.
+fn copy(home: &Path, uid: u32, pid: u64, ppid: u64) -> Copy {
+    let args = format!("{} --resume {SID}", home.join("bin/claude").display());
+    Copy {
+        uid,
+        pid,
+        ppid,
+        args,
+    }
 }
 
 /// Claude Code's record of a session it runs (~/.claude/sessions/<pid>.json,
-/// as discovery reads it, agents.py) counts while its process runs, though
-/// its command line doesn't say which conversation (`claude -c`). One left
-/// by a process that ended doesn't.
+/// as discovery reads it, agents.py) counts while Claude Code runs as its
+/// pid, though its command line doesn't say which conversation (`claude
+/// -c`). One left by a process that ended doesn't.
 #[tokio::test]
 async fn a_record_of_a_running_session_stops_a_resume() {
     let home = Home::new();
@@ -2515,25 +2530,26 @@ async fn a_record_of_a_running_session_stops_a_resume() {
     let _herdr = Herdr::with_terminals("");
     let sessions = home.join(".claude/sessions");
     std::fs::create_dir_all(&sessions).unwrap();
-    let mut running = fake::command("sleep").arg("30").spawn().unwrap();
-    let pid = running.id();
-    let record = |pid: u32| {
-        std::fs::write(
-            sessions.join(format!("{pid}.json")),
-            format!(r#"{{"pid":{pid},"sessionId":"{SID}","cwd":"/w"}}"#),
-        )
-        .unwrap();
+    std::fs::write(
+        sessions.join("4300.json"),
+        format!(r#"{{"pid":4300,"sessionId":"{SID}","cwd":"/w"}}"#),
+    )
+    .unwrap();
+    let args = format!("{} -c", home.join("bin/claude").display());
+    let running = fake::Process {
+        uid: fake::my_uid(),
+        pid: 4300,
+        ppid: 1,
+        args: &args,
     };
-    record(pid);
+    fake::processes(&home, &[running]);
     let w = home.join("w");
     assert_eq!(
         resume_sid(None, &w).await,
-        Err(format!(
-            "Another copy of it runs on this computer already, as process {pid}, so nothing was started: quit that copy, then resume it again."
-        ))
+        Err("Another copy of it runs on this computer already, as process 4300, so nothing was started: quit that copy, then resume it again.".into())
     );
-    let _ = running.kill();
-    let _ = running.wait();
+    // It ended, its record left.
+    fake::processes(&home, &[]);
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t1"));
 }
 
@@ -2547,6 +2563,12 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     let herdr = Herdr::with_terminals("");
     let mut first = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let mut second = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let me = fake::my_uid();
+    let (one, other) = (
+        copy(&home, me, first.pid(), 1),
+        copy(&home, me, second.pid(), 1),
+    );
+    fake::processes(&home, &[one.as_process(), other.as_process()]);
     let r = take_over_of(None, &first, "claude", SID, &home.join("w")).await;
     assert_eq!(
         r,
@@ -2558,6 +2580,7 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     assert!(first.running() && second.running(), "both left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
     drop(second);
+    fake::processes(&home, &[one.as_process()]);
     assert_eq!(
         take_over_of(None, &first, "claude", SID, &home.join("w"))
             .await
