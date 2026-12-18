@@ -22,7 +22,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import astV8ToIstanbul from "ast-v8-to-istanbul";
 import { parseAstAsync } from "vitest/node";
@@ -75,6 +75,7 @@ const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't coun
 const SHIPPED_UNLISTED = "the window's build ships this code, but git doesn't list the file (it is ignored, or in a submodule), so no report counts it: commit it, or generate it where git sees it";
 const PUBLIC_SCRIPT = "a script in public/, which the window's build ships as is and no part counts: add it as an npm dependency, or move it into src/ and test it";
 const BUNDLED = "Tauri bundles this into the app, and no part counts it: embed it with include_str! where a part counts it (the helper's Python in src-tauri/src, the window's JS or TS in its folders)";
+const SIDECAR_UNLISTED = "Tauri bundles a sidecar program (<path>-<target triple>) git doesn't list, such as one the build makes, so this check can't see whether it is code no part counts: commit the program, or ship the code where a part counts it";
 const UNREAD_CONFIG = "a Tauri config this check can't read, so code it bundles could ship unseen: write it as src-tauri/tauri*.conf.json";
 const SHIPPED_UNSEEN = "the window's build ships this virtual module (code a plugin makes, not a file), which neither suite's coverage can count: put the code in a JS or TS file the window imports";
 /**
@@ -91,20 +92,23 @@ const BUNDLER_MODULES = [
   "\0rolldown_dynamic_import_helper.js",
 ];
 /**
- * The ?query keys with which an imported script runs as code, in a worker
- * (vite's worker plugin). ?raw and ?inline give it as a string; a ?url or
- * new URL(..., import.meta.url) file ships as an asset, read from what the
- * build emits.
+ * The ?query keys with which an imported script ships as code the build
+ * reads from the module, not from an emitted asset: run in a worker (vite's
+ * worker plugin), or inlined (?inline, ?url&inline, a data: URL). ?raw
+ * gives it as a string; a ?url or new URL(..., import.meta.url) file ships
+ * as an asset, read from what the build emits.
  */
-const WORKER_QUERIES = ["worker", "sharedworker", "worker_file"];
+const CODE_QUERIES = ["worker", "sharedworker", "worker_file", "inline"];
 /** The folder whose files vite copies into the app as they are (vite's publicDir). */
 const PUBLIC_FOLDER = "public";
 /** Where Tauri's config lists files it bundles into the app: resources, and sidecar programs. */
 const BUNDLE_KEYS = ["resources", "externalBin"];
 /** The Tauri configs this check reads, in src-tauri: tauri.conf.json, and the platform ones Tauri merges in (tauri.macos.conf.json...). */
 const TAURI_CONFIG = /^src-tauri\/tauri(?:\.[\w-]+)?\.conf\.json$/;
-/** Tauri configs in formats this check doesn't read. */
-const OTHER_TAURI_CONFIG = /^src-tauri\/(?:Tauri\.toml|tauri(?:\.[\w-]+)?\.conf\.json5)$/;
+/** Tauri configs in formats this check doesn't read: TOML (Tauri.toml, Tauri.macos.toml...) and JSON5. */
+const OTHER_TAURI_CONFIG = /^src-tauri\/[Tt]auri[^/]*\.(?:toml|json5)$/;
+/** What Tauri appends to a sidecar's path to find the program it bundles: "-<target triple>", and ".exe" on Windows (tauri-utils resources.rs). */
+const SIDECAR_SUFFIX = /^-[A-Za-z0-9_]+(?:-[A-Za-z0-9_]+){2,3}(?:\.exe)?$/;
 /** The files a link to which could hide code from a part's tools: the window's scripts, the helper's Python, Rust. */
 const CODE_EXTENSIONS = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs"];
 
@@ -335,8 +339,8 @@ export async function buildModules(root = ROOT, configFile = join(root, "vite.co
   return [...ids];
 }
 
-/** Whether a ?query import runs its file as code: a worker (?worker, ?worker&url, ?sharedworker...), not a URL, a string or inlined CSS. */
-const isCodeQuery = (query) => [...new URLSearchParams(query).keys()].some((key) => WORKER_QUERIES.includes(key));
+/** Whether a ?query import ships its script as code: a worker (?worker, ?worker&url, ?sharedworker...) or inlined (?inline, ?url&inline), not a string. */
+const isCodeQuery = (query) => [...new URLSearchParams(query).keys()].some((key) => CODE_QUERIES.includes(key));
 
 /**
  * Why no coverage report counts a module the window's build ships as the
@@ -424,21 +428,42 @@ function bundleEntries(config, key) {
 }
 
 /**
- * Whether a bundle entry at `path` (absolute) ships code: a code file, a
- * folder with code in it, a glob whose fixed folder has code in it (globs
- * aren't expanded: it fails closed), or, for a sidecar (which Tauri finds
- * as <path>-<target triple>), such a file that is code.
+ * Whether a resource entry at `path` (absolute) ships code: a code file, a
+ * folder with code in it, or a glob whose fixed folder has code in it
+ * (globs aren't expanded: it fails closed).
  */
-function shipsCode(path, key) {
+function resourceShipsCode(path) {
   const glob = path.search(/[*?[{]/);
   if (glob >= 0) {
     const fixed = path.slice(0, glob);
     return isCodeFile(path) || holdsCode(fixed.endsWith("/") ? fixed : dirname(fixed));
   }
   if (isCodeFile(path)) return true;
-  if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) return holdsCode(path);
-  if (key !== "externalBin" || !existsSync(dirname(path))) return false;
-  return readdirSync(dirname(path)).some((name) => name.startsWith(`${basename(path)}-`) && isCodeFile(name));
+  return statSync(path, { throwIfNoEntry: false })?.isDirectory() ? holdsCode(path) : false;
+}
+
+/** Whether the file at `path` is a script by its first line (#!), whatever its name. */
+const isShebangScript = (path) => readFileSync(path).subarray(0, 2).toString() === "#!";
+
+/**
+ * Why a sidecar entry (`entry`, relative to src-tauri) ships code no part
+ * counts, or null: the programs Tauri bundles for it are exactly
+ * <entry>-<target triple>[.exe]; one that is code (by extension or a #!
+ * line) fails, and so does none among the repository's `files` (at `root`),
+ * as for a program the build makes.
+ */
+function sidecarWhy(root, files, entry) {
+  const path = posix.join("src-tauri", entry);
+  if (isCodeFile(path)) return BUNDLED;
+  const programs = files.filter((file) => file.startsWith(`${path}-`) && SIDECAR_SUFFIX.test(file.slice(path.length)));
+  if (programs.length === 0) return SIDECAR_UNLISTED;
+  return programs.some((file) => isShebangScript(join(root, file))) ? BUNDLED : null;
+}
+
+/** Why a bundle entry under `key` ships code no part counts, or null. */
+function bundleWhy(root, files, key, entry) {
+  if (key === "externalBin") return sidecarWhy(root, files, entry);
+  return resourceShipsCode(join(root, "src-tauri", entry)) ? BUNDLED : null;
 }
 
 /**
@@ -456,8 +481,9 @@ export function bundledCode(root = ROOT, files = repositoryFiles(root)) {
       const config = JSON.parse(text);
       return BUNDLE_KEYS.flatMap((key) =>
         bundleEntries(config, key)
-          .filter((entry) => shipsCode(join(root, "src-tauri", entry), key))
-          .map((entry) => `${file}:${lineOf(text, JSON.stringify(entry))}: bundle.${key} ${JSON.stringify(entry)}: ${BUNDLED}`),
+          .map((entry) => ({ entry, why: bundleWhy(root, files, key, entry) }))
+          .filter(({ why }) => why)
+          .map(({ entry, why }) => `${file}:${lineOf(text, JSON.stringify(entry))}: bundle.${key} ${JSON.stringify(entry)}: ${why}`),
       );
     });
   return [...unread, ...bundled];

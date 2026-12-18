@@ -308,12 +308,16 @@ test("a module the window's build ships that no report counts fails, named: from
     "/r/src/routeTree.gen.ts", "/r/src/vendor/lib/index.js",
     // The round-6 review's case: a script vendored into public/.
     "/r/public/vendor/lib.min.js",
+    // The round-7 review's cases: a script forced inline ships in the chunk, with no asset to read.
+    "/r/scripts/inl.js?url&inline", "/r/scripts/i.js?inline",
   ];
   assert.deepEqual(uncountedShipped(ids, root, new Set(["src/main.tsx"])), [
     `../elsewhere/lib.js: ${SHIPPED_UNCOUNTED}`,
     `\\0virtual:plugin-code: ${SHIPPED_UNSEEN}`,
     `eslint.config.js: ${SHIPPED_UNCOUNTED}`,
     `public/vendor/lib.min.js: ${PUBLIC_SCRIPT}`,
+    `scripts/i.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/inl.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
     `scripts/sw.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/u.js: ${SHIPPED_UNCOUNTED}`,
@@ -441,18 +445,26 @@ test("the window's build ships its public folder's files and scripts it emits as
       'audioWorklet.addModule(new URL("../scripts/audio.js", import.meta.url));',
       'audioWorklet.addModule(new URL("./tone.js", import.meta.url));',
       'document.body.style.background = `url(${new URL("./logo.png", import.meta.url)})`;',
+      'import forced from "../scripts/forced.js?url&inline";',
+      "audioWorklet.addModule(forced);",
     ].join("\n"),
     "src/paint.js": "registerPaint('x', class {});\n",
     "src/tone.js": "registerProcessor('t', class {});\n",
     "src/logo.png": "PNG",
     "scripts/worklet.js": "registerProcessor('x', class {});\n",
     "scripts/audio.js": "registerProcessor('a', class {});\n",
+    "scripts/forced.js": "registerProcessor('f', class {});\n",
     "public/splash.html": '<!doctype html>\n<script>window.SPLASH = 1;</script>\n',
     "public/favicon.svg": "<svg/>",
     "public/vendor/lib.min.js": "var lib=1;\n",
   });
   const modules = await buildModules(root, false);
-  assert.deepEqual(uncountedShipped(modules, root), [`public/vendor/lib.min.js: ${PUBLIC_SCRIPT}`, `scripts/audio.js: ${SHIPPED_UNCOUNTED}`, `scripts/worklet.js: ${SHIPPED_UNCOUNTED}`]);
+  assert.deepEqual(uncountedShipped(modules, root), [
+    `public/vendor/lib.min.js: ${PUBLIC_SCRIPT}`,
+    `scripts/audio.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/forced.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/worklet.js: ${SHIPPED_UNCOUNTED}`,
+  ]);
   assert.deepEqual(inlinePageCode(builtPages(modules, root)), [`public/splash.html:2: ${INLINE_SCRIPT}`]);
 });
 
@@ -470,30 +482,63 @@ test("code Tauri bundles as a resource or sidecar fails, named by its config lin
       '      "data/",', //                                         6: a folder of data
       '      "assets/",', //                                       7: a folder with code in it
       '      "scripts/*"', //                                      8: a glob over code
-      "    ],", //                                                 9
-      '    "externalBin": ["binaries/helper", "binaries/tool"]', // 10: a script sidecar, then a program
-      "  }", //                                                    11
-      "}", //                                                      12
+      "    ]", //                                                  9
+      "  }", //                                                    10
+      "}", //                                                      11
     ].join("\n"),
     // The macOS config, which Tauri merges in on a Mac (the release's build), with resources' source → target form.
     "src-tauri/tauri.macos.conf.json": '{\n  "bundle": {\n    "resources": { "inject/init.js": "init.js", "notes.md": "notes.md" }\n  }\n}\n',
     "src-tauri/tauri.dev.conf.json": '{ "build": { "devUrl": "http://localhost:1420" } }',
     "src-tauri/resources/helper2.py": "print(1)\n", "src-tauri/icons/logo.png": "PNG", "src-tauri/data/a.json": "{}",
     "src-tauri/assets/a.png": "PNG", "src-tauri/assets/deep/run.mjs": "x()\n", "src-tauri/scripts/a.sh": "", "src-tauri/scripts/b.ts": "",
-    "src-tauri/binaries/helper-aarch64-apple-darwin.py": "print(2)\n", "src-tauri/binaries/tool-aarch64-apple-darwin": "ELF",
     "src-tauri/inject/init.js": "x()\n", "src-tauri/notes.md": "",
-    // A config format this check doesn't read.
+    // Config formats this check doesn't read; the round-7 review's case: a platform TOML Tauri merges in.
     "src-tauri/Tauri.toml": "[bundle]\n",
+    "src-tauri/Tauri.macos.toml": '[bundle]\nresources = ["extra/helper3.py"]\n',
+    "src-tauri/tauri.linux.conf.json5": "{}",
   });
+  const unread = "a Tauri config this check can't read, so code it bundles could ship unseen: write it as src-tauri/tauri*.conf.json";
   assert.deepEqual(bundledCode(root), [
-    `src-tauri/Tauri.toml: a Tauri config this check can't read, so code it bundles could ship unseen: write it as src-tauri/tauri*.conf.json`,
+    `src-tauri/Tauri.macos.toml: ${unread}`,
+    `src-tauri/Tauri.toml: ${unread}`,
+    `src-tauri/tauri.linux.conf.json5: ${unread}`,
     `src-tauri/tauri.conf.json:4: bundle.resources "resources/helper2.py": ${BUNDLED}`,
     `src-tauri/tauri.conf.json:7: bundle.resources "assets/": ${BUNDLED}`,
     `src-tauri/tauri.conf.json:8: bundle.resources "scripts/*": ${BUNDLED}`,
-    `src-tauri/tauri.conf.json:10: bundle.externalBin "binaries/helper": ${BUNDLED}`,
     `src-tauri/tauri.macos.conf.json:3: bundle.resources "inject/init.js": ${BUNDLED}`,
   ]);
   assert.deepEqual(bundledCode(ROOT), [], "today's app bundles no code this way");
+});
+
+const SIDECAR_UNLISTED = "Tauri bundles a sidecar program (<path>-<target triple>) git doesn't list, such as one the build makes, so this check can't see whether it is code no part counts: commit the program, or ship the code where a part counts it";
+
+test("a sidecar fails when the program Tauri bundles for it (<path>-<target triple>) is a script or isn't in git; a binary passes, and so does a build script beside it", (t) => {
+  // The round-7 review's cases: Tauri bundles exactly binaries/x-<triple>[.exe] for "binaries/x" (tauri-utils resources.rs).
+  const root = repository(t, {
+    ".gitignore": "src-tauri/binaries/ignored-*\n",
+    "src-tauri/tauri.conf.json": [
+      "{", //                                                                    1
+      '  "bundle": {', //                                                        2
+      '    "externalBin": [', //                                                 3
+      '      "binaries/pyside",', //                                             4: a committed Python script
+      '      "binaries/built",', //                                              5: made by the build, not in git
+      '      "binaries/ignored",', //                                            6: on disk, but ignored
+      '      "binaries/tool"', //                                                7: a binary, with its build script beside it
+      "    ]", //                                                                8
+      "  }", //                                                                  9
+      "}", //                                                                    10
+    ].join("\n"),
+    "src-tauri/binaries/pyside-aarch64-apple-darwin": "#!/usr/bin/env python3\nprint(1)\n",
+    "src-tauri/binaries/ignored-aarch64-apple-darwin": "ELF",
+    "src-tauri/binaries/tool-aarch64-apple-darwin": "\u007fELF\u0002",
+    "src-tauri/binaries/tool-x86_64-pc-windows-msvc.exe": "MZ",
+    "src-tauri/binaries/tool-build.py": "print('builds tool')\n",
+  });
+  assert.deepEqual(bundledCode(root), [
+    `src-tauri/tauri.conf.json:4: bundle.externalBin "binaries/pyside": ${BUNDLED}`,
+    `src-tauri/tauri.conf.json:5: bundle.externalBin "binaries/built": ${SIDECAR_UNLISTED}`,
+    `src-tauri/tauri.conf.json:6: bundle.externalBin "binaries/ignored": ${SIDECAR_UNLISTED}`,
+  ]);
 });
 
 test("today's window build ships only code the window's coverage counts", async () => {
