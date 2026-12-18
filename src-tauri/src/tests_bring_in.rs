@@ -762,3 +762,159 @@ async fn a_resume_whose_folder_is_gone_says_so() {
         ))
     );
 }
+
+// ---------------------------------- a terminal's agent, and restarts
+
+/// A Claude Code in a terminal of Sheepy's, resuming SID, as Sheepy starts
+/// one: its address and its program's pid.
+async fn claude_in_a_terminal(home: &Path) -> (String, u64) {
+    let claude = home.join("bin/claude");
+    let w = home.join("w");
+    let out = hc::run(&[
+        "run",
+        "--bg",
+        "--json",
+        "--no-parent",
+        "--keep",
+        "--cwd",
+        w.to_str().unwrap(),
+        "--",
+        claude.to_str().unwrap(),
+        "--resume",
+        SID,
+    ])
+    .await
+    .unwrap();
+    let t: Value = serde_json::from_str(&out.stdout).unwrap();
+    (
+        t["address"].as_str().unwrap().into(),
+        t["pid"].as_u64().unwrap(),
+    )
+}
+
+/// "Back to Sheepy's chat" from a terminal: the agent there ends, its
+/// terminal goes, and the conversation goes on in the chat, in its group.
+#[tokio::test]
+async fn an_agent_in_a_terminal_goes_on_in_the_chat() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let (t, pid) = claude_in_a_terminal(&home).await;
+    let w = home.join("w");
+    let new = agent_from_terminal(
+        t.clone(),
+        pid,
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        Some("Shop".into()),
+    )
+    .await;
+    assert_eq!(new.as_deref(), Ok("t2"));
+    let calls = without_gets(herdr.calls(), "t2");
+    let run = &calls[2];
+    assert_eq!(calls[1], ["rm", "t1"], "the terminal it was in goes");
+    for label in ["sheepy.group=Shop", "sheepy.title=API work"] {
+        assert!(run.iter().any(|a| a == label), "{label}: {run:?}");
+    }
+    assert_eq!(state_of(&home, &key_of(run))["state"], "idle");
+}
+
+/// The chat can't start (the agent quits as it starts there): the
+/// conversation goes on in a terminal again, in its group, rather than in
+/// a chat that's already over.
+#[tokio::test]
+async fn an_agent_in_a_terminal_that_cant_go_on_in_the_chat_stays_in_a_terminal() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let (t, pid) = claude_in_a_terminal(&home).await;
+    std::fs::write(home.join("agent-does"), "quit").unwrap();
+    let w = home.join("w");
+    let began = Instant::now();
+    let new = agent_from_terminal(
+        t,
+        pid,
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        Some("Shop".into()),
+    )
+    .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        new.as_deref(),
+        Ok("t3"),
+        "a terminal, not the chat that ended (t2)"
+    );
+    let calls = herdr.calls();
+    assert!(calls.contains(&vec![
+        "label".into(),
+        "t3".into(),
+        "sheepy.group=Shop".into()
+    ]));
+    assert!(
+        screen_says(&herdr, "t3", "resumed")
+            .await
+            .contains(&format!("resumed {SID}")),
+        "the conversation, in its agent's own screen"
+    );
+}
+
+/// A helper restarted on a newer Sheepy's (after an update) whose agent
+/// won't start in the chat now: the conversation goes on in a terminal.
+#[tokio::test]
+async fn a_helper_restarted_whose_chat_cant_start_goes_on_in_a_terminal() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let w = m.join("w");
+    let (old, key) = start_helper(
+        Some("vps"),
+        w.to_str().unwrap(),
+        None,
+        Agent::Claude,
+        SID,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    ready(&mut timing::Clock::new(), Some("vps"), &key, &old)
+        .await
+        .unwrap();
+    std::fs::write(m.join("agent-does"), "quit").unwrap();
+    let began = Instant::now();
+    let new = agent_restart(
+        old.clone(),
+        key,
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        None,
+    )
+    .await;
+    assert!(
+        began.elapsed() < Duration::from_secs(4),
+        "took {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        new.as_deref(),
+        Ok("vps/t3"),
+        "a terminal, not the chat that ended (vps/t2)"
+    );
+    assert!(
+        screen_says(&herdr, "vps/t3", "resumed")
+            .await
+            .contains(&format!("resumed {SID}"))
+    );
+}

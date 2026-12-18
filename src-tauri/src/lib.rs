@@ -1233,22 +1233,49 @@ async fn resume_timed(
     agent: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
-    // In Sheepy's chat first, in a terminal when that can't start.
-    if valid_session_id(&session) {
-        match start_helper(
-            machine.as_deref(),
-            &project,
-            None,
-            kind,
-            &session,
-            None,
-            None,
-        )
-        .await
-        {
+    chat_else_terminal(
+        clock,
+        machine.as_deref(),
+        &project,
+        None,
+        kind,
+        &session,
+        Chat::Unnamed,
+        title,
+    )
+    .await
+}
+
+/// Whether a conversation resumed in Sheepy's chat has its terminal named
+/// (the title label) or is named from its log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chat {
+    Named,
+    Unnamed,
+}
+
+/// Goes on with conversation `session` in Sheepy's chat, from `cwd` on
+/// `machine` (in `group`), and when the chat can't start there (its helper
+/// or agent stops as it starts), in a terminal of its own, its agent's own
+/// screen, titled `title`: its address. So a conversation that was running
+/// somewhere is never left with nothing.
+#[allow(clippy::too_many_arguments)] // what places the conversation, each one
+async fn chat_else_terminal(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    cwd: &str,
+    group: Option<&str>,
+    agent: Agent,
+    session: &str,
+    chat: Chat,
+    title: Option<String>,
+) -> Result<String, String> {
+    if valid_session_id(session) {
+        let label = title.as_deref().filter(|_| chat == Chat::Named);
+        match start_helper(machine, cwd, group, agent, session, label, None).await {
             Ok((address, key)) => {
                 clock.step("start");
-                match ready(clock, machine.as_deref(), &key, &address).await {
+                match ready(clock, machine, &key, &address).await {
                     Ok(()) => return Ok(address),
                     Err(e) => {
                         log::warn!("{address}: {e}; resuming in a terminal");
@@ -1260,9 +1287,20 @@ async fn resume_timed(
             Err(e) => log::warn!("the chat couldn't start ({e}); resuming in a terminal"),
         }
     }
-    let r = resume_in_terminal(machine, project, session, title, agent).await;
+    let r = resume_in_terminal(
+        machine.map(String::from),
+        cwd.into(),
+        session.into(),
+        title,
+        Some(agent.program().into()),
+    )
+    .await;
     clock.step("terminal");
-    r
+    let address = r?;
+    if let Some(g) = group.filter(|g| !g.trim().is_empty()) {
+        let _ = set_group(address.clone(), g.into()).await;
+    }
+    Ok(address)
 }
 
 /// A conversation's id as the agents make them: letters, digits, dashes.
@@ -1778,14 +1816,15 @@ async fn agent_restart(
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
     agentd::stop(machine.as_deref(), &key).await?;
     let _ = hc::run(&["rm", &address]).await;
-    let (new, _) = start_helper(
+    let new = chat_else_terminal(
+        &mut timing::Clock::new(),
         machine.as_deref(),
         &cwd,
         group.as_deref(),
         kind,
         &session,
-        title.as_deref(),
-        None,
+        Chat::Named,
+        title,
     )
     .await?;
     log::info!("restarted {address}'s helper on this Sheepy's: {new}");
@@ -1855,14 +1894,15 @@ async fn agent_from_terminal(
         _ => return Err(format!("couldn't stop it: {}", out.stderr.trim())),
     }
     let _ = hc::run(&["rm", &address]).await;
-    let (new, _) = start_helper(
+    let new = chat_else_terminal(
+        &mut timing::Clock::new(),
         machine.as_deref(),
         &cwd,
         group.as_deref(),
         kind,
         &session,
-        title.as_deref(),
-        None,
+        Chat::Named,
+        title,
     )
     .await?;
     log::info!(
