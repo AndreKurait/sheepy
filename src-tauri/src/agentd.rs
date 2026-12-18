@@ -699,6 +699,19 @@ mod tests {
             events_file(Some("vps"), "abc12345").await,
             Err("couldn't reach the session's folder there".to_string())
         );
+        // Its shell ended by a signal after it printed the path: not a
+        // folder to count on either.
+        let _herdr = Herdr::answering(
+            &Exec {
+                stdout: "/home/me/.sheepy/agents/abc12345/events.jsonl".into(),
+                ..Exec::signalled(9)
+            }
+            .answer(),
+        );
+        assert_eq!(
+            events_file(Some("vps"), "abc12345").await,
+            Err("couldn't reach the session's folder there".to_string())
+        );
     }
 
     #[tokio::test]

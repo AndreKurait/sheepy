@@ -169,18 +169,6 @@ fn core_error(out: &hc::Out) -> String {
         .to_string()
 }
 
-/// The kind of herdr-core's error (`{"error": {"kind"}}`, on stderr, where
-/// herdr-core prints its errors, or on stdout).
-fn core_error_kind(out: &hc::Out) -> Option<String> {
-    [&out.stderr, &out.stdout].into_iter().find_map(|text| {
-        serde_json::from_str::<Value>(text.trim())
-            .ok()?
-            .pointer("/error/kind")?
-            .as_str()
-            .map(String::from)
-    })
-}
-
 /// Types `text` into the agent's terminal and presses Enter. herdr-core
 /// refuses while the agent shows a question (typing would answer it);
 /// `force`: the window chose the answer to type into on purpose. A refusal
@@ -195,7 +183,8 @@ async fn send(address: String, text: String, force: Option<bool>) -> Result<(), 
     if out.ok() {
         return Ok(());
     }
-    let blocked = core_error_kind(&out).as_deref() == Some("blocked");
+    // herdr-core's error is on stderr (its cli.rs, `fail`).
+    let blocked = hc::CoreError::parse(&out.stderr).is_some_and(|e| e.kind == "blocked");
     let e = core_error(&out);
     log::warn!("sending to {address} failed: {e}");
     Err(if blocked { format!("blocked: {e}") } else { e })
@@ -208,9 +197,11 @@ static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock
 /// install script replaces the app in place): the window offers a restart.
 #[tauri::command]
 fn newer_installed() -> bool {
-    let Some(started) = STARTED.get() else {
-        return false;
-    };
+    STARTED.get().is_some_and(installed_since)
+}
+
+/// Whether this program's file was written after `started`.
+fn installed_since(started: &std::time::SystemTime) -> bool {
     std::env::current_exe()
         .ok()
         .and_then(|p| std::fs::metadata(p).ok())
@@ -2695,9 +2686,15 @@ mod tests {
 
     #[test]
     fn a_snapshot_that_isnt_a_png_is_refused_before_anything_is_written() {
+        // A release build takes none at all.
+        let refused = if cfg!(debug_assertions) {
+            "Invalid symbol 32, offset 3."
+        } else {
+            "only in development builds"
+        };
         assert_eq!(
             save_snapshot("data:image/png;base64,not base64!".into()),
-            Err("Invalid symbol 32, offset 3.".to_string())
+            Err(refused.to_string())
         );
     }
 
@@ -2711,8 +2708,10 @@ mod tests {
 
     // ---- Sessions: started, closed, restarted, forked, resumed, moved ----
     //
-    // Each test has a machine of its own: where an agent's program is, is
-    // looked up once per machine and kept for the process (agent_argv).
+    // Where an agent's program is, is looked up once per machine and kept
+    // (agent_argv; in tests, for the test's thread only). A test that starts
+    // a session prewarms first (`warmed`): otherwise the folder check and
+    // the lookup run at once, in no fixed order, and its calls with them.
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|p| p.to_string()).collect()
@@ -3524,19 +3523,78 @@ mod tests {
         );
     }
 
+    /// An agent that doesn't stop where it runs is left there, with
+    /// take_over's own advice; nothing is resumed.
     #[tokio::test]
-    async fn taking_over_stops_the_agent_there_first() {
-        let _herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+    async fn taking_over_an_agent_that_wont_stop_says_to_quit_it_there() {
+        let herdr = core_answering(&[(STOPS_A_PROCESS, stop_said(4, "running\n", ""))]);
+        let (app, _) = mock_app_hearing("none");
         assert_eq!(
-            stop_agent(
-                Some("tk"),
+            take_over(
+                app.handle().clone(),
+                Some("tk".into()),
                 300,
-                Agent::Codex,
-                "quit it where it runs, then try again"
+                "codex".into(),
+                CLAUDE_SESSION.into(),
+                "/w".into(),
+                Some("Gouda".into()),
             )
             .await,
             Err("it didn't stop: quit it where it runs, then try again".to_string())
         );
+        assert_eq!(herdr.calls(), vec![stopping("tk", "300", "codex")]);
+        assert_eq!(timings_kept(&app), [], "nothing was resumed");
+    }
+
+    /// Taken over where the chat can't start, it goes on in a terminal
+    /// named by the title the window gave.
+    #[tokio::test]
+    async fn a_session_taken_over_whose_chat_cant_start_keeps_its_title() {
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        )
+        .script();
+        let herdr = core_answering(&[
+            (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*" python3 "*"#, spawn_failed),
+            (r#""run "*"#, started_as("tt/t5")),
+        ]);
+        let (app, _) = mock_app_hearing("none");
+        let codex_id = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let new = take_over(
+            app.handle().clone(),
+            Some("tt".into()),
+            5150,
+            "codex".into(),
+            codex_id.into(),
+            "/srv/api".into(),
+            Some("Gouda".into()),
+        )
+        .await;
+        assert_eq!(new, Ok("tt/t5".to_string()));
+        let terminal = argv(&[
+            "run",
+            "--bg",
+            "--json",
+            "--no-parent",
+            "--keep",
+            "--cwd",
+            "/srv/api",
+            "--on",
+            "tt",
+            "--label",
+            "where=Resumed / Gouda",
+            "--",
+            "/home/me/.local/bin/codex",
+            "resume",
+            codex_id,
+        ]);
+        let got = herdr.calls();
+        assert_eq!(got[0], stopping("tt", "5150", "codex"));
+        assert_eq!(got.last(), Some(&terminal));
     }
 
     #[tokio::test]
@@ -3904,7 +3962,8 @@ mod tests {
     }
 
     /// A machine whose programs are known already (prewarm), so starting a
-    /// session there looks only at its folder.
+    /// session there looks only at its folder, and the calls come in one
+    /// order.
     async fn warmed(machine: &str) {
         assert_eq!(prewarm(Some(machine.into())).await, ["claude", "codex"]);
     }
@@ -4964,10 +5023,25 @@ mod tests {
         );
     }
 
+    /// A first line that isn't a full picture (a notification) is neither
+    /// kept nor sent.
+    #[tokio::test]
+    async fn a_refresh_without_a_full_picture_sends_nothing() {
+        let _herdr = Herdr::new(&events(&[title_event(13)]));
+        let (app, terminals) = mock_app_hearing("terminals");
+        assert_eq!(refresh_now(app.handle().clone()).await, Ok(()));
+        assert_eq!(terminals.try_recv().ok(), None);
+        assert_eq!(app.state::<Latest>().0.lock().unwrap().clone(), None);
+    }
+
     async fn terminals_of(app: &tauri::App<tauri::test::MockRuntime>) -> Result<Value, String> {
         terminals(app.state::<Latest>()).await
     }
 
+    /// A development build never asks GitHub (`cargo test`); a release
+    /// build (`cargo test --release`) is checked in
+    /// a_release_build_asks_for_the_latest_release.
+    #[cfg(debug_assertions)]
     #[tokio::test]
     async fn a_development_build_never_asks_for_a_newer_release() {
         let (app, _) = mock_app_hearing("none");
@@ -4980,19 +5054,45 @@ mod tests {
 
     #[test]
     fn a_build_installed_after_the_app_started_is_offered() {
-        // The only test that sets when the app started: before this build was made.
-        STARTED.set(std::time::UNIX_EPOCH).unwrap();
+        // Tests never set when the app started (`run` does): no restart
+        // is offered then.
+        assert!(!newer_installed(), "not started");
         assert!(
-            newer_installed(),
+            installed_since(&std::time::UNIX_EPOCH),
             "this test's own build is newer than 1970"
+        );
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert!(!installed_since(&later), "nothing newer since");
+    }
+
+    /// A release build asks GitHub for the latest release (in tests, the
+    /// fake home's downloads stand in for it).
+    #[cfg(not(debug_assertions))]
+    #[tokio::test]
+    async fn a_release_build_asks_for_the_latest_release() {
+        let home = hc::fake::Home::new();
+        home.write(
+            "downloads/sheepy-latest.json",
+            r#"{"tag_name": "v999.0.0", "body": " Faster starts \n"}"#,
+        );
+        let (app, _) = mock_app_hearing("none");
+        let current = app.package_info().version.to_string();
+        assert_eq!(
+            update_check(app.handle().clone()).await,
+            Ok(
+                json!({ "current": current, "latest": "v999.0.0", "newer": true, "notes": "Faster starts" })
+            )
         );
     }
 
     #[tokio::test]
     async fn a_log_followed_for_the_window_is_kept_until_unfollowed() {
-        // On a machine: its reads go through herdr-core, from a task of its
-        // own (which finds no stand-in, so reads nothing anywhere).
-        let (app, _) = mock_app_hearing("log");
+        // On a machine: its reads go through herdr-core, from a task on
+        // Tauri's own threads, where no stand-in is (hc::fake's rules): so
+        // the window hears herdr-core couldn't be run. That it's asked at
+        // all says the log is read with encontra (a plain read waits for
+        // the file without a word) on the machine (here, it would be sh).
+        let (app, log) = mock_app_hearing("log");
         let follows = || app.state::<logs::Follows>();
         follow(
             app.handle().clone(),
@@ -5012,6 +5112,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["f1"]
         );
+        assert_eq!(
+            heard(&log),
+            json!({ "id": "f1", "error": "can't run herdr-core: Not a directory (os error 20)" })
+        );
         unfollow(follows(), "f1".into());
         assert_eq!(follows().0.lock().unwrap().len(), 0);
     }
@@ -5028,7 +5132,7 @@ mod tests {
         assert_eq!(
             fork_session(
                 h(),
-                "t2".into(),
+                "tm2/t2".into(),
                 CLAUDE_LOG.into(),
                 "F".into(),
                 Some("--x".into())
@@ -5068,7 +5172,7 @@ mod tests {
             timings_kept(&app),
             [
                 timing("restart", Some("tm1"), false, &[]),
-                timing("fork", None, false, &[]),
+                timing("fork", Some("tm2"), false, &[]),
                 timing("resume", Some("tm3"), false, &["terminal"]),
                 timing("new", Some("tm4"), false, &[]),
             ]
