@@ -5,7 +5,11 @@ import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, coverageIgnores, unreportedPython, pythonMeasuring, pythonReport } from "../scripts/coverage.mjs";
+import { fileURLToPath } from "node:url";
+import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport } from "../scripts/coverage.mjs";
+import { isWindowFile } from "../scripts/window-files.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 // Istanbul's coverage of one file: statements at lines, and how often each ran.
 const file = (statements) => ({
@@ -67,27 +71,71 @@ test("a logic test's .ts file from src/ is counted by the lines Node ran, not a 
   const ran = spawnSync(process.execPath, [join(root, "run.mjs")], { env: { ...process.env, NODE_V8_COVERAGE: v8 } });
   assert.equal(ran.status, 0, String(ran.stderr));
   const files = new Map();
-  for (const map of await logicCoverage(v8, `${src}/`)) addCoverage(files, map);
+  for (const map of await logicCoverage(v8, (file) => file.startsWith(`${src}/`))) addCoverage(files, map);
   assert.deepEqual(windowFiles(files), [{ file: core, tested: 2, total: 3 }]);
 });
 
-test("a coverage-ignore comment in the window or the helper's Python fails, naming its file and line", () => {
-  const problems = coverageIgnores([
+const HINT = "a coverage-ignore hint leaves code out of the measurement (a comment that only mentions one fails too: reword it, e.g. \"v8-ignore\")";
+const VITEST_SKIPS = "vitest's coverage leaves out code under import.meta.vitest, _ts_decorate(...) and vite's generated __vite_ssr_ and __vite__cjsImport names: don't use them in the window's code";
+
+test("a coverage-ignore hint in the window's code fails, naming its file and line", () => {
+  const problems = hiddenWindowCode([
     { file: "src/a.js", text: "const a = 1;\n/* v8 ignore next */\nb();" },
     { file: "src/b.ts", text: "// c8 ignore start" },
     { file: "src/c.tsx", text: "x\ny\n/* istanbul ignore file */" },
     { file: "src/d.js", text: "/* node:coverage ignore next */" },
-    { file: "src/ok.js", text: "// the v8 engine ignores nothing here; pragma: no cover is Python's" },
-    { file: "src-tauri/src/x.py", text: "import os\ndef f():  # pragma: no cover\n    pass\n#PRAGMA NO COVER" },
-    { file: "src-tauri/src/ok.py", text: "# v8 ignore next is the window's, not Python's" },
+    { file: "src/ok.js", text: "// the v8 engine ignores nothing here; a v8-ignore hint isn't one" },
+  ]);
+  assert.deepEqual(problems, [`src/a.js:2: ${HINT}`, `src/b.ts:1: ${HINT}`, `src/c.tsx:3: ${HINT}`, `src/d.js:1: ${HINT}`]);
+});
+
+test("a hint split over lines fails at its first line, between comment markers too; a comment that only mentions one fails", () => {
+  const problems = hiddenWindowCode([
+    // The review's probe: ast-v8-to-istanbul reads the comment whole, so the file would vanish.
+    { file: "src/split.js", text: "/*\n  v8\n  ignore file\n*/\nexport const x = 1;" },
+    { file: "src/doc.js", text: "x;\n/**\n * c8\n * ignore next\n */\ny();" },
+    { file: "src/lines.js", text: "// istanbul\n// ignore next\nz();" },
+    { file: "src/mention.js", text: "// we never use v8 ignore here" },
+  ]);
+  assert.deepEqual(problems, [`src/split.js:2: ${HINT}`, `src/doc.js:3: ${HINT}`, `src/lines.js:1: ${HINT}`, `src/mention.js:1: ${HINT}`]);
+});
+
+test("the code vitest's coverage skips with no comment fails: import.meta.vitest, _ts_decorate, vite's generated names", () => {
+  const problems = hiddenWindowCode([
+    { file: "shared/meta.js", text: "if (import.meta.vitest) {} else {\n  run();\n}\nif (import . meta\n  .vitest) {}" },
+    { file: "src/deco.ts", text: "a;\nb;\n_ts_decorate([x], C);" },
+    { file: "src/ssr.js", text: "const __vite_ssr_import_0__ = 1;\nconst m = __vite__cjsImport0_react;" },
+    { file: "src/ok.js", text: "import.meta.env.DEV; const vitest = 1; my_ts_decorate();" },
   ]);
   assert.deepEqual(problems, [
-    "src/a.js:2: a coverage-ignore comment leaves code out of the measurement",
-    "src/b.ts:1: a coverage-ignore comment leaves code out of the measurement",
-    "src/c.tsx:3: a coverage-ignore comment leaves code out of the measurement",
-    "src/d.js:1: a coverage-ignore comment leaves code out of the measurement",
-    "src-tauri/src/x.py:2: a coverage-ignore comment leaves code out of the measurement",
-    "src-tauri/src/x.py:4: a coverage-ignore comment leaves code out of the measurement",
+    `shared/meta.js:1: ${VITEST_SKIPS}`,
+    `shared/meta.js:4: ${VITEST_SKIPS}`,
+    `src/deco.ts:3: ${VITEST_SKIPS}`,
+    `src/ssr.js:1: ${VITEST_SKIPS}`,
+    `src/ssr.js:2: ${VITEST_SKIPS}`,
+  ]);
+});
+
+test("the window's code is every JS or TS file outside the tests, the tools, the Rust side, build output and the build's config", () => {
+  const counted = ["src/App.tsx", "src/lib/a.js", "shared/format.js", "lib/x.mjs", "a.cts", "src/vite.config.ts", "src/lib/b.test.ts", "docs/demo.ts", ".github/x.js"];
+  const notCounted = ["test/a.test.js", "ui-test/x.test.tsx", "scripts/coverage.mjs", "src-tauri/src/x.js", "dist/assets/a.js", "dist-ssr/a.js",
+    "coverage/ui/a.js", "node_modules/x/a.js", "src/node_modules/x.js", ".git/hooks/a.js", "vite.config.ts", "vitest.config.ts", "src/styles.css", "README.md"];
+  assert.deepEqual(counted.filter((path) => !isWindowFile(path)), []);
+  assert.deepEqual(notCounted.filter((path) => isWindowFile(path)), []);
+});
+
+test("vitest's coverage counts the same files as isWindowFile", async () => {
+  const { default: config } = await import("../vitest.config.ts");
+  assert.deepEqual(config.test.coverage.include, ["**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"]);
+  assert.deepEqual(config.test.coverage.exclude, [
+    "node_modules/**", ".git/**", "test/**", "ui-test/**", "scripts/**", "src-tauri/**", "dist/**", "dist-ssr/**", "coverage/**", "**/node_modules/**", "vite.config.ts", "vitest.config.ts",
+  ]);
+});
+
+test("a window file in neither suite's report fails, naming it", () => {
+  const files = new Map([[join(ROOT, "src/App.tsx"), new Map()]]);
+  assert.deepEqual(unreportedWindow(files, [join(ROOT, "src/App.tsx"), join(ROOT, "shared/x.js")]), [
+    "shared/x.js: the window's code, but in neither suite's coverage report: vitest.config.ts and scripts/coverage.mjs disagree on which files count",
   ]);
 });
 
@@ -116,4 +164,35 @@ test("a Python file in a folder without __init__.py, which nothing runs, counts 
     { file: join(source, "run.py"), tested: 1, total: 1 },
     { file: join(source, "tools", "fmt.py"), tested: 0, total: 3 },
   ]);
+});
+
+test("coverage.py leaves out no line: a pragma split over two lines, or if TYPE_CHECKING: on a def line, still counts", { skip: !hasCoveragePy && "needs coverage.py" }, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-coverage-py-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, "src");
+  mkdirSync(source);
+  // The review's probes. Each def line runs when the file does; no body does.
+  writeFileSync(join(source, "hidden.py"), [
+    "def hidden(  # pragma", //                                      1
+    "        nocover=None):", //                                      2
+    "    a = 1", //                                                   3
+    "    return a", //                                                4
+    "", //                                                            5
+    "", //                                                            6
+    "def big():  # works even if TYPE_CHECKING: is set", //          7
+    "    b = 2", //                                                   8
+    "    return b", //                                                9
+    "", //                                                           10
+    "", //                                                           11
+    "def plain():  # pragma: no cover", //                          12
+    "    c = 3", //                                                  13
+    "    return c", //                                               14
+  ].join("\n") + "\n");
+  const out = join(root, "out");
+  const measuring = pythonMeasuring(out, source);
+  const ran = spawnSync("python3", [join(source, "hidden.py")], { env: { ...process.env, ...measuring.env } });
+  assert.equal(ran.status, 0, String(ran.stderr));
+  const report = pythonReport(measuring, out);
+  assert.deepEqual(pythonFiles(report), [{ file: join(source, "hidden.py"), tested: 3, total: 9 }]);
+  assert.deepEqual(report.files[join(source, "hidden.py")].excluded_lines, []);
 });
