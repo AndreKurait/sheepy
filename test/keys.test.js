@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  ACTIONS, RESERVED, chordOf, normalChord, formatChord, parseKeys, keysOf, actionOf, runsWhileTyping,
-  inTextField, setChord, removeChord, resetAction, changed, filterActions, bindable,
+  ACTIONS, chordOf, normalChord, formatChord, shortcutHint, parseKeys, keysOf, actionOf, runsAt,
+  inTextField, setChord, refusal, removeChord, resetAction, changed, filterActions,
 } from "../src/lib/keys.js";
 import { commandList } from "../src/lib/commands.js";
 
@@ -43,7 +43,7 @@ test("every default shortcut is written the one way key presses are, and none is
   for (const a of ACTIONS) {
     for (const k of a.keys) {
       assert.equal(normalChord(k), k, `${a.id}: ${k}`);
-      assert.ok(!RESERVED[k], `${a.id} takes ${k}, which ${RESERVED[k]}`);
+      assert.equal(refusal(k), null, `${a.id} takes ${k}`);
       assert.ok(!seen.has(k), `${k}: ${seen.get(k)} and ${a.id}`);
       seen.set(k, a.id);
     }
@@ -80,13 +80,17 @@ test("the defaults: what other Mac apps use", () => {
   assert.equal(run(press("k")), null);
 });
 
-test("shortcuts with ⌘ or ⌃ run while typing; the others only for actions that ask to", () => {
-  assert.ok(runsWhileTyping("cmd+k", "palette"));
-  assert.ok(runsWhileTyping("ctrl+tab", "next-session"));
-  assert.ok(runsWhileTyping("shift+escape", "mark-all-read"), "it marks itself as safe while typing");
-  assert.ok(!runsWhileTyping("alt+down", "next-session"), "⌥↓ moves the cursor in a box");
-  assert.ok(!runsWhileTyping("j", "next-session"));
-  assert.ok(!runsWhileTyping(null, "palette"));
+test("where a shortcut runs goes by its keys: ⌘ and ⌃ ones while typing or in a dialog, ⌘ ones and ⌃` in a terminal", () => {
+  const places = ["window", "field", "terminal"];
+  const where = (chord) => places.filter((p) => runsAt(chord, p));
+  assert.deepEqual(where("cmd+k"), places);
+  assert.deepEqual(where("ctrl+cmd+s"), places);
+  assert.deepEqual(where("ctrl+tab"), ["window", "field"], "⌃ keys are the shell's");
+  assert.deepEqual(where("ctrl+`"), places, "the terminal panel's own");
+  assert.deepEqual(where("shift+escape"), ["window"], "Esc with ⇧ held is Esc in a box or a dialog");
+  assert.deepEqual(where("alt+down"), ["window"], "⌥↓ moves the cursor in a box");
+  assert.deepEqual(where("m"), ["window"]);
+  assert.deepEqual(where(null), []);
 });
 
 test("text fields are where the person types; buttons and checkboxes aren't", () => {
@@ -104,8 +108,8 @@ function window_() { return { addEventListener() {} }; }
 
 test("written shortcuts made tidy, or refused", () => {
   assert.equal(normalChord("Cmd+Shift+F"), "shift+cmd+f");
-  assert.equal(normalChord("command+option+a"), "alt+cmd+a");
-  assert.equal(normalChord("control+`"), "ctrl+`");
+  assert.equal(normalChord("alt+cmd+a"), "alt+cmd+a");
+  assert.equal(normalChord("command+k"), null, "only the names Sheepy writes");
   assert.equal(normalChord("cmd++"), "cmd+=");
   assert.equal(normalChord("f12"), "f12");
   assert.equal(normalChord("cmd+cmd+k"), null, "twice");
@@ -128,15 +132,21 @@ test("how shortcuts are shown", () => {
   assert.equal(formatChord(null), "");
 });
 
+test("an action's shortcut for a button's title", () => {
+  const keys = keysOf({ archived: [] });
+  assert.equal(shortcutHint(keys, "search"), " (⇧⌘F)");
+  assert.equal(shortcutHint(keys, "archived"), "");
+  assert.equal(shortcutHint(keys, "no-such-action"), "");
+});
+
 test("stored changes come back; anything odd is dropped", () => {
-  assert.deepEqual(parseKeys('{"palette":["cmd+p"],"sidebar":[]}'), { palette: ["cmd+p"], sidebar: [] });
-  assert.deepEqual(parseKeys('{"palette":["Cmd+P","cmd+p","nonsense+p"]}'), { palette: ["cmd+p"] }, "tidied, once each");
-  assert.deepEqual(parseKeys('{"theme-dark":["ctrl+cmd+d"]}'), { "theme-dark": ["ctrl+cmd+d"] }, "a palette command");
-  assert.deepEqual(parseKeys('{"go:t1":["cmd+j"]}'), {}, "a session isn't an action");
-  assert.deepEqual(parseKeys('{"palette":"cmd+p"}'), {});
-  for (const bad of [null, "", "{", "7", "[]", '"x"']) assert.deepEqual(parseKeys(bad), {});
-  assert.ok(!bindable(""));
-  assert.ok(!bindable("x".repeat(100)));
+  const known = new Set([...ACTIONS.map((a) => a.id), ...commandList([], {}).map((c) => c.id)]);
+  assert.deepEqual(parseKeys('{"palette":["cmd+p"],"sidebar":[]}', known), { palette: ["cmd+p"], sidebar: [] });
+  assert.deepEqual(parseKeys('{"palette":["Cmd+P","cmd+p","nonsense+p"]}', known), { palette: ["cmd+p"] }, "tidied, once each");
+  assert.deepEqual(parseKeys('{"theme-dark":["ctrl+cmd+d"]}', known), { "theme-dark": ["ctrl+cmd+d"] }, "a palette command");
+  assert.deepEqual(parseKeys('{"go:t1":["cmd+j"]}', known), {}, "a session isn't an action");
+  assert.deepEqual(parseKeys('{"palette":"cmd+p"}', known), {});
+  for (const bad of [null, "", "{", "7", "[]", '"x"']) assert.deepEqual(parseKeys(bad, known), {});
 });
 
 test("a person's changes go over the defaults, and the rest stay", () => {
@@ -205,4 +215,91 @@ test("finding an action by its name or its shortcut", () => {
   assert.ok(filterActions(ACTIONS, keys, "go to").length >= 4, "by its group");
   assert.deepEqual(filterActions(ACTIONS, keys, "nothing like this"), []);
   assert.equal(filterActions(ACTIONS, keys, "").length, ACTIONS.length);
+});
+
+test("a + key that types + without ⇧ is the = key: the number pad, and German, Nordic, Spanish and Italian keyboards", () => {
+  assert.equal(chordOf(press("+", { metaKey: true }, "NumpadAdd")), "cmd+=");
+  assert.equal(chordOf(press("+", { metaKey: true }, "BracketRight")), "cmd+=", "German");
+  assert.equal(chordOf(press("+", { metaKey: true }, "Minus")), "cmd+=", "Swedish");
+  assert.equal(run(press("+", { metaKey: true }, "NumpadAdd")), "zoom-in");
+  // Shown as Mac menus show zoom in.
+  assert.equal(formatChord("cmd+="), "⌘+");
+  assert.equal(formatChord(chordOf(press("+", { metaKey: true }, "NumpadAdd"))), "⌘+");
+});
+
+test("⌥Space is a shortcut, though it types a no-break space", () => {
+  assert.equal(chordOf(press("\u00a0", { altKey: true }, "Space")), "alt+space");
+});
+
+test("a shortcut a person chose wins over a later Sheepy's default for another action, whichever is listed first", () => {
+  const later = (first) => {
+    const added = { id: "new-thing", title: "New thing", group: "Sessions", keys: ["cmd+j"] };
+    return first ? [added, ...ACTIONS] : [...ACTIONS, added];
+  };
+  const mine = { "fork-session": ["cmd+j"] };
+  for (const first of [true, false]) {
+    const keys = keysOf(mine, later(first));
+    assert.equal(actionOf("cmd+j", keys), "fork-session", `new action listed ${first ? "first" : "last"}`);
+    assert.deepEqual(keys["new-thing"], [], "the default gives way");
+  }
+  // A palette command's shortcut, the same.
+  assert.equal(actionOf("ctrl+cmd+d", keysOf({ "theme-dark": ["ctrl+cmd+d"] }, [{ id: "toggle-dark", title: "Dark", group: "View", keys: ["ctrl+cmd+d"] }])), "theme-dark");
+});
+
+test("stored shortcuts for actions that no longer exist, or ones Sheepy refuses, are dropped", () => {
+  const known = new Set(["palette", "theme-dark"]);
+  assert.deepEqual(parseKeys('{"palette":["cmd+p"],"theme-dark":["ctrl+cmd+d"]}', known), { palette: ["cmd+p"], "theme-dark": ["ctrl+cmd+d"] });
+  assert.deepEqual(parseKeys('{"theme-gone":["cmd+e"]}', known), {}, "a theme a later Sheepy dropped");
+  assert.deepEqual(parseKeys('{"constructor":["cmd+j"],"__proto__":["cmd+j"]}', known), {}, "names every object has");
+  assert.deepEqual(parseKeys('{"palette":["cmd+c","escape","cmd+p"]}', known), { palette: ["cmd+p"] }, "what setting one refuses");
+});
+
+test("removing a default and adding it back keeps no change", () => {
+  const removed = removeChord({}, "sidebar", "ctrl+cmd+s");
+  assert.deepEqual(removed, { sidebar: ["shift+cmd+s"] });
+  assert.deepEqual(setChord(removed, "sidebar", "ctrl+cmd+s", { replace: false }).changes, {});
+});
+
+test("shortcuts macOS takes first, or that typing and moving around need, are refused", () => {
+  for (const [chord, why] of [
+    ["shift+cmd+3", /screenshot/], ["shift+cmd+4", /screenshot/], ["shift+cmd+5", /screenshot/],
+    ["ctrl+cmd+q", /locks/], ["shift+cmd+q", /logs out/], ["ctrl+left", /space/], ["ctrl+right", /space/], ["alt+cmd+d", /Dock/],
+    ["cmd+left", /line/], ["cmd+right", /line/], ["cmd+up", /start/], ["cmd+down", /end/], ["cmd+backspace", /line/],
+    ["ctrl+a", /line/], ["ctrl+e", /line/], ["ctrl+k", /line/],
+    ["cmd+b", /bold/], ["cmd+i", /italic/], ["cmd+e", /code/],
+  ]) assert.match(setChord({}, "palette", chord).error ?? "", why, chord);
+  for (const chord of ["up", "down", "left", "right", "shift+tab", "shift+up", "home", "pageup"]) {
+    assert.match(setChord({}, "palette", chord).error ?? "", /on its own/, chord);
+  }
+  assert.ok(setChord({}, "palette", "alt+up").changes, "with ⌥, an arrow is fine");
+  assert.ok(setChord({}, "palette", "shift+escape").changes, "⇧Esc is a default");
+});
+
+test("more of the defaults, and keys that run nothing", () => {
+  assert.equal(run(press("}", { metaKey: true, shiftKey: true }, "BracketRight")), "next-session");
+  assert.equal(run(press("{", { metaKey: true, shiftKey: true }, "BracketLeft")), "previous-session");
+  assert.equal(run(press("]", { metaKey: true }, "BracketRight")), "forward");
+  assert.equal(run(press("s", { metaKey: true, ctrlKey: true })), "sidebar");
+  assert.equal(run(press("S", { metaKey: true, shiftKey: true })), "sidebar");
+  assert.equal(run(press(".", { metaKey: true })), "stop");
+  assert.equal(run(press("g", { metaKey: true })), "find-next");
+  assert.equal(run(press("G", { metaKey: true, shiftKey: true })), "find-previous");
+  assert.equal(run(press("-", { metaKey: true })), "zoom-out");
+  assert.equal(run(press("0", { metaKey: true })), "zoom-reset");
+  for (const e of [
+    press("[", {}, "BracketLeft"), press("s", { ctrlKey: true }), press("s", { ctrlKey: true, shiftKey: true, metaKey: true }),
+    press("s", { ctrlKey: true, altKey: true, metaKey: true }), press("d", { ctrlKey: true, metaKey: true }),
+    press("`", {}, "Backquote"), press("`", { metaKey: true }, "Backquote"), press("`", { ctrlKey: true, altKey: true }, "Backquote"), press("a", { ctrlKey: true }),
+  ]) assert.equal(run(e), null, JSON.stringify(e));
+});
+
+test("each action shown in the shortcuts list and in ⌘K has the one title and group", () => {
+  const commands = new Map(commandList([], {}).map((c) => [c.id, c]));
+  for (const a of ACTIONS) {
+    const c = commands.get(a.id);
+    if (!c) continue;
+    assert.equal(a.group, c.group, `${a.id}'s group`);
+    // The sidebar's command says what it will do now: show or hide.
+    if (a.id !== "sidebar") assert.equal(a.title, c.title, `${a.id}'s title`);
+  }
 });

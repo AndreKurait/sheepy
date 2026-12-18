@@ -266,6 +266,8 @@ test("the sessions as the sidebar lists them: hosts, groups in the person's orde
   assert.deepEqual(at(sidebarSessions(list, { nest: (x) => [...x].reverse().map((session) => ({ session })) })), ["a2", "a1", "b1", "c1"]);
   const folded = sidebarSessions(list, { folded: new Set(["b", "vps"]) });
   assert.deepEqual(folded.map((r) => r.hidden), [false, false, true, true], "a folded group, and a folded host");
+  assert.deepEqual(folded.map((r) => r.folds), [[], [], ["b"], ["vps"]], "what to unfold for each");
+  assert.deepEqual(sidebarSessions(list, { folded: new Set(["local", "a"]) })[0].folds, ["local", "a"], "its host and its group");
   assert.deepEqual(sidebarSessions(null), []);
   assert.deepEqual(sidebarSessions([{ id: "x", groups: [] }]), []);
 });

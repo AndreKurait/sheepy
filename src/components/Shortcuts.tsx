@@ -1,13 +1,17 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useReturnFocus } from "./focus";
-import { ACTIONS, chordOf, formatChord, keysOf, parseKeys, setChord, removeChord, resetAction, changed, filterActions } from "../lib/keys.js";
+import { ACTIONS, chordOf, formatChord, keysOf, parseKeys, setChord, removeChord, resetAction, changed, filterActions, shortcutHint } from "../lib/keys.js";
+import { commandList } from "../lib/commands.js";
 
 type Changes = Record<string, string[]>;
 type Action = { id: string; title: string; group: string; keys: string[] };
 
+// Every action a shortcut can run: the window's, and the palette's commands (a theme, a font).
+const BINDABLE = new Set([...ACTIONS.map((a) => a.id), ...commandList([], undefined).map((c) => c.id)]);
+
 /** A person's shortcut changes, kept across restarts (lib/keys.js has the defaults). */
 export function useKeys() {
-  const [changes, setState] = useState<Changes>(() => parseKeys(localStorage.getItem("keys")));
+  const [changes, setState] = useState<Changes>(() => parseKeys(localStorage.getItem("keys"), BINDABLE));
   const set = (c: Changes) => { localStorage.setItem("keys", JSON.stringify(c)); setState(c); };
   const keys = useMemo(() => keysOf(changes), [changes]);
   return { changes, keys, set };
@@ -21,10 +25,9 @@ export function useShortcut(id: string) {
   return formatChord(useContext(KeysContext)[id]?.[0] ?? "");
 }
 
-/** " (⌘⇧F)" for a title, or nothing when the action has no shortcut. */
+/** " (⇧⌘F)" for a title, or nothing when the action has no shortcut. */
 export function useShortcutHint(id: string) {
-  const k = useShortcut(id);
-  return k ? ` (${k})` : "";
+  return shortcutHint(useContext(KeysContext), id);
 }
 
 /** While a shortcut is being set, keys go to that, not to what they run. */
@@ -41,8 +44,11 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
   const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
   const changesNow = useRef(changes);
   changesNow.current = changes;
+  const searchBox = useRef<HTMLInputElement>(null);
+  // What had the focus is noted first, then the search box takes it.
   useReturnFocus(true);
-  const all: Action[] = useMemo(() => [...ACTIONS, ...more.filter((m) => !ACTIONS.some((a) => a.id === m.id))], [more]);
+  useEffect(() => { searchBox.current?.focus(); }, []);
+  const all: Action[] = useMemo(() => byGroup([...ACTIONS, ...more.filter((m) => !ACTIONS.some((a) => a.id === m.id))]), [more]);
   const keys = keysOf(changes, all);
   const shown = filterActions(all, keys, q) as Action[];
   const title = (id: string) => all.find((a) => a.id === id)?.title ?? id;
@@ -74,7 +80,7 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
       onKeyDown={(e) => { if (e.key === "Escape" && !setting) { e.preventDefault(); onClose(); } }}>
       <div className="palette shortcuts" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
         <div className="palette-title">Keyboard shortcuts</div>
-        <input className="palette-input" autoFocus value={q} placeholder="Find an action or a shortcut" spellCheck={false}
+        <input ref={searchBox} className="palette-input" value={q} placeholder="Find an action or a shortcut" spellCheck={false}
           aria-label="Find an action or a shortcut" onChange={(e) => setQ(e.target.value)} />
         {note && <div className={`hint shortcut-note ${note.error ? "error" : ""}`} role={note.error ? "alert" : "status"}>{note.text}</div>}
         <div className="palette-list" role="list">
@@ -121,7 +127,7 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
           })}
         </div>
         <div className="palette-foot">
-          Shortcuts with ⌘ or ⌃ work while you type; others, once you aren't typing in a box. In a terminal, only ⌘ shortcuts do.
+          Shortcuts with ⌘ or ⌃ work while you type; others, once you aren't typing in a box or using a dialog. In a terminal, only ⌘ shortcuts and ⌃` do.
         </div>
         <div className="form-actions">
           <button disabled={!Object.keys(changes).length} onClick={() => { onChange({}); setNote({ text: "Every shortcut is back to its default.", error: false }); }}>Reset all</button>
@@ -130,4 +136,10 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
       </div>
     </div>
   );
+}
+
+/** The actions with each group's together, the groups in the order they first come. */
+function byGroup(list: Action[]) {
+  const groups = [...new Set(list.map((a) => a.group))];
+  return [...list].sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group));
 }

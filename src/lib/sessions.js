@@ -276,15 +276,17 @@ export function sessionOfLog(file) {
  * each host's groups in the person's order (`order`: host id → group ids),
  * forks after their parents (`nest`: lib/forks.js nestForks). `folded`: the
  * host and group ids folded away; their sessions are `hidden`. `closed`:
- * addresses just closed, left out. [{ session, hidden }].
+ * addresses just closed, left out. [{ session, hidden, folds }], `folds`:
+ * the folded ids that hide it.
  */
 export function sidebarSessions(hostList, { order = {}, folded = new Set(), closed = new Set(), nest = (s) => s.map((session) => ({ session })) } = {}) {
   const out = [];
   for (const h of hostList ?? []) {
     for (const g of orderGroups(h.groups, order[h.id])) {
-      const hidden = folded.has(h.id) || folded.has(g.id);
+      // The folded host or group a row is hidden in, to unfold for it.
+      const folds = [h.id, g.id].filter((id) => folded.has(id));
       const list = (g.sessions ?? []).filter((s) => !closed.has(s.address));
-      for (const { session } of nest(list)) out.push({ session, hidden });
+      for (const { session } of nest(list)) out.push({ session, hidden: folds.length > 0, folds });
     }
   }
   return out;

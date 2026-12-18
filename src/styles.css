@@ -544,12 +544,13 @@ kbd { display: inline-block; min-width: 18px; padding: 0 4px; margin-right: 2px;
 .shortcut-keys { display: flex; gap: 5px; flex: none; }
 .shortcut .keys { color: var(--dim); font-size: 12px; }
 .shortcut .chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border: 1px solid var(--border); border-radius: 5px; color: var(--fg); font-variant-numeric: tabular-nums; }
-.shortcut .chip-x { display: none; padding: 0 1px; font-size: 12px; line-height: 1; color: var(--dim); }
-.shortcut .chip:hover .chip-x, .shortcut .chip-x:focus-visible { display: inline; }
+/* Shown on hover, and while the keyboard is in the row; never hidden outright, so Tab and VoiceOver reach them. */
+.shortcut .chip-x { padding: 0 1px; font-size: 12px; line-height: 1; color: var(--dim); opacity: 0; }
+.shortcut .chip:hover .chip-x, .shortcut:focus-within .chip-x { opacity: 1; }
 .shortcut .recording { color: var(--accent); }
 .shortcut-actions { display: flex; gap: 10px; flex: none; min-width: 92px; justify-content: flex-end; font-size: 12px; }
-.shortcut-actions button { visibility: hidden; }
-.shortcut:hover .shortcut-actions button, .shortcut.on .shortcut-actions button, .shortcut-actions button:focus-visible { visibility: visible; }
+.shortcut-actions button { opacity: 0; }
+.shortcut:hover .shortcut-actions button, .shortcut.on .shortcut-actions button, .shortcut:focus-within .shortcut-actions button { opacity: 1; }
 .shortcut-note { padding: 6px 16px; }
 .shortcut-note.error { color: var(--blocked); }
 .shortcuts .form-actions { padding: 8px 12px 12px; justify-content: flex-end; }

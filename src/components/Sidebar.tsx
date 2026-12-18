@@ -1,4 +1,4 @@
-import { useEffect, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { pressable } from "./pressable";
 import { elsewhereTarget } from "../lib/elsewhere.js";
 import { clampSidebar, cardPlace, SIDEBAR_MIN, SIDEBAR_MAX, DEFAULT_VIEW } from "../lib/view.js";
@@ -172,25 +172,6 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
     window.addEventListener("sheepy:close-group", all);
     return () => { window.removeEventListener("sheepy:close-session", one); window.removeEventListener("sheepy:close-group", all); };
   });
-  // Shortcuts (lib/keys.js): the previous or next session as listed here,
-  // or the next unread one, even in a folded group; or the nth one shown.
-  useEffect(() => {
-    const listed = () => sidebarSessions(hosts, { order, folded, closed, nest: (s) => nestForks(s, forkParents) });
-    const open = (s: Session | null | undefined) => { if (s) onSelect({ kind: "session", address: s.address, title: s.title }); };
-    const step = (e: Event) => {
-      const { dir, unread: only } = (e as CustomEvent).detail ?? {};
-      open(stepSession(listed(), target?.address ?? null, dir, only ? { ok: (s: Session) => unread(s.terminal), folded: true } : {}));
-    };
-    // The ninth: the last one, as in Safari's tabs.
-    const nth = (e: Event) => {
-      const rows = listed().filter((r) => !r.hidden);
-      const n = Number((e as CustomEvent).detail);
-      open((n === 9 ? rows[rows.length - 1] : rows[n - 1])?.session);
-    };
-    window.addEventListener("sheepy:step-session", step);
-    window.addEventListener("sheepy:session-at", nth);
-    return () => { window.removeEventListener("sheepy:step-session", step); window.removeEventListener("sheepy:session-at", nth); };
-  });
   const move = (address: string, group: string) => { setMoveError(null); onRegroup([address], group).catch((e) => setMoveError(String(e))); };
   const renameGroup = async (g: Win, name: string) => {
     setRenaming(null);
@@ -211,6 +192,44 @@ export function Sidebar({ hosts, target, logs, forked, forkParents, onSelect, on
     setOrder(next);
     localStorage.setItem("group.order", JSON.stringify(next));
   };
+
+  // Shortcuts (lib/keys.js): the previous or next session as listed here,
+  // or the next unread one, even in a folded group (which then unfolds); or
+  // the nth one shown. Sessions being closed are passed over. The listeners
+  // read the sidebar as last drawn (`drawn`), so a key pressed just after
+  // a new list arrives goes by it.
+  const drawn = useRef({ hosts, order, folded, closed, closing, forkParents, target, unread, onSelect, toggle });
+  drawn.current = { hosts, order, folded, closed, closing, forkParents, target, unread, onSelect, toggle };
+  useEffect(() => {
+    const listed = () => {
+      const d = drawn.current;
+      return sidebarSessions(d.hosts, { order: d.order, folded: d.folded, closed: d.closed, nest: (s) => nestForks(s, d.forkParents) });
+    };
+    const open = (row: { session: Session; folds: string[] } | undefined) => {
+      if (!row) return;
+      const d = drawn.current;
+      for (const id of row.folds) d.toggle(id);
+      d.onSelect({ kind: "session", address: row.session.address, title: row.session.title });
+    };
+    const step = (e: Event) => {
+      const { dir, unread: only } = (e as CustomEvent).detail ?? {};
+      const d = drawn.current;
+      const rows = listed();
+      const staying = (s: Session) => !d.closing.has(s.address);
+      const ok = only ? (s: Session) => staying(s) && d.unread(s.terminal) : staying;
+      const next = stepSession(rows, d.target?.address ?? null, dir, { ok, folded: Boolean(only) });
+      open(rows.find((r) => r.session === next));
+    };
+    // The ninth: the last one, as in Safari's tabs.
+    const nth = (e: Event) => {
+      const rows = listed().filter((r) => !r.hidden);
+      const n = Number((e as CustomEvent).detail);
+      open(n === 9 ? rows[rows.length - 1] : rows[n - 1]);
+    };
+    window.addEventListener("sheepy:step-session", step);
+    window.addEventListener("sheepy:session-at", nth);
+    return () => { window.removeEventListener("sheepy:step-session", step); window.removeEventListener("sheepy:session-at", nth); };
+  }, []);
 
   const group = (h: Host, w: Win) => {
     const open = !folded.has(w.id);

@@ -9,7 +9,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Palette } from "./components/Palette";
 import { CommandPalette, runCommand } from "./components/CommandPalette";
 import { Shortcuts, KeysContext, useKeys, recording } from "./components/Shortcuts";
-import { chordOf, actionOf, runsWhileTyping, inTextField, formatChord } from "./lib/keys.js";
+import { chordOf, actionOf, runsAt, inTextField, shortcutHint } from "./lib/keys.js";
 import { commandList } from "./lib/commands.js";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
@@ -439,7 +439,7 @@ export default function App() {
         };
         await Promise.all([work(), work(), work()]);
         core.refreshNow().catch(() => {});
-        setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: done === n ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${n} sessions on ${where}; the rest are in Archived (Search conversations).`, failed: done < n }]);
+        setNotices((x) => [...x.filter((y) => y.id !== id), { id, text: done === n ? `Reopened ${done} session${done === 1 ? "" : "s"} on ${where}.` : `Reopened ${done} of ${n} sessions on ${where}; the rest are in Archived${shortcutHint(now.current.keys, "search")}.`, failed: done < n }]);
         if (done === n) setTimeout(() => setNotices((x) => x.filter((y) => y.id !== id)), 8000);
       })();
     }
@@ -491,8 +491,8 @@ export default function App() {
       if (id !== "palette") setCommands(false);
       if (id === "palette") { setSearch(null); setCommands((p) => !p); return; }
       if (id === "search") { window.dispatchEvent(new Event("sheepy:search")); return; }
-      const steps: Record<string, [number, boolean]> = { "previous-session": [-1, false], "next-session": [1, false], "previous-unread": [-1, true], "next-unread": [1, true] };
-      if (steps[id]) { window.dispatchEvent(new CustomEvent("sheepy:step-session", { detail: { dir: steps[id][0], unread: steps[id][1] } })); return; }
+      const step = STEPS.get(id);
+      if (step) { window.dispatchEvent(new CustomEvent("sheepy:step-session", { detail: step })); return; }
       const nth = /^session-([1-9])$/.exec(id);
       if (nth) { window.dispatchEvent(new CustomEvent("sheepy:session-at", { detail: Number(nth[1]) })); return; }
       if (id === "find-next" || id === "find-previous" || id === "focus-message") { window.dispatchEvent(new Event(`sheepy:${id}`)); return; }
@@ -504,10 +504,7 @@ export default function App() {
       const chord = chordOf(e);
       const id = actionOf(chord, now.current.keys);
       if (!id) return;
-      const el = e.target as HTMLElement | null;
-      // In a terminal, only ⌘ shortcuts and the terminal's own: the rest are keys for the shell.
-      const terminal = Boolean(el?.closest?.(".xterm"));
-      if (terminal ? !(chord!.includes("cmd") || id === "shell") : inTextField(el) && !runsWhileTyping(chord, id)) return;
+      if (!runsAt(chord, placeOf(e.target as HTMLElement | null))) return;
       e.preventDefault();
       e.stopPropagation();
       run(id);
@@ -516,8 +513,8 @@ export default function App() {
     return () => { window.removeEventListener("keydown", press, true); window.removeEventListener("sheepy:shortcuts", openKeys); };
   }, []);
   // Palette commands without a shortcut of their own can take one too (a theme, a font).
-  const sidebarHint = hintOf(shortcuts.keys, "sidebar");
-  const paletteHint = hintOf(shortcuts.keys, "palette");
+  const sidebarHint = shortcutHint(shortcuts.keys, "sidebar");
+  const paletteHint = shortcutHint(shortcuts.keys, "palette");
   const moreActions = useMemo(() => commandList([], view).map((c) => ({ id: c.id, title: c.title, group: c.group, keys: [] as string[] })), [view]);
 
   return (
@@ -644,8 +641,22 @@ export default function App() {
   );
 }
 
-/** " (⌃⌘S)" for an action's shortcut, or nothing when it has none. */
-function hintOf(keys: Record<string, string[]>, id: string) {
-  const k = keys[id]?.[0];
-  return k ? ` (${formatChord(k)})` : "";
+// The shortcuts that go up and down the sidebar: which way, and whether only to unread sessions.
+const STEPS = new Map([
+  ["previous-session", { dir: -1, unread: false }], ["next-session", { dir: 1, unread: false }],
+  ["previous-unread", { dir: -1, unread: true }], ["next-unread", { dir: 1, unread: true }],
+]);
+
+// Places that use plain keys and Esc themselves, as text fields do: dialogs,
+// menus and the file viewer.
+const OWN_KEYS = '[role="dialog"], [role="alertdialog"], .popover, .viewer';
+// What takes Esc wherever the focus is, while it's open: a modal dialog, a
+// confirmation, a menu.
+const HOLDS_KEYS = '[aria-modal="true"], [role="alertdialog"], .popover';
+
+/** Where a key was pressed, for which shortcuts run there (lib/keys.js runsAt). */
+function placeOf(el: HTMLElement | null): "window" | "field" | "terminal" {
+  if (el?.closest?.(".xterm")) return "terminal";
+  if (inTextField(el) || el?.closest?.(OWN_KEYS) || document.querySelector(HOLDS_KEYS)) return "field";
+  return "window";
 }

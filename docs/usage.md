@@ -53,7 +53,7 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
 - **Sessions outside Sheepy**: Claude Code and Codex sessions running outside Sheepy (a
   terminal app, an editor, tmux) are listed under their host. Read one, or
   *Continue in Sheepy*: it ends there and resumes here, same conversation.
-- **Search** (⌘⇧F): what was said in every session on every machine, and
+- **Search** (⇧⌘F): what was said in every session on every machine, and
   *Archived* to resume a finished one.
 - **Back and forward** (⌘[ and ⌘], the ‹ › at the top left of the
   conversation, or a mouse's side buttons): between the sessions and
@@ -78,8 +78,10 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   unread and ⇧Esc marks every session read. Choose *Change* or *Set* on
   any action and press the keys you want; any command in ⌘K (a theme, a
   font) can take one too. A shortcut another action had moves to the new
-  one, and the list says so; the Mac's own (⌘Q, ⌘W, ⌘C…) are refused.
-  *Reset* puts an action's back, *Reset all* every one. Shortcuts with ⌘
-  or ⌃ work while you type; others only outside the message box, and in
-  a terminal only ⌘ ones (and ⌃\`).
+  one, and the list says so. The Mac's own (⌘Q, ⌘W, ⌘C…) and the keys
+  for editing text (⌘←, ⌃A, ⌘B…) are refused. *Reset* puts an action's
+  back, *Reset all* every one. Shortcuts with ⌘ or ⌃ work while you
+  type; others only outside text fields and dialogs (so ⇧Esc in the
+  message box still stops the agent), and in a terminal only ⌘ ones and
+  ⌃\`. Zoom in is ⌘+ on any keyboard, the number pad's + too.
 

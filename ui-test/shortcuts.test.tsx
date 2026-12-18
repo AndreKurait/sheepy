@@ -2,7 +2,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { render, screen, fireEvent, waitFor, within } from "@testing-library/react";
 import App from "../src/App";
-import { handlers } from "./tauri";
+import { handlers, callsOf } from "./tauri";
+// @ts-expect-error type error without @types/node package (as in vite.config.ts)
+import { readFileSync } from "node:fs";
 
 const term = (address: string, title: string, cwd: string, extra: any = {}) => ({
   address, state: "live", agent: "claude", title, labels: {}, foreground: { name: "claude", pid: address.length + 7, cwd }, status: { state: "idle" }, ...extra,
@@ -19,8 +21,41 @@ const side = () => within(document.querySelector("aside.sidebar") as HTMLElement
 const title = () => document.querySelector(".chat-title")?.textContent;
 const press = (key: string, mods: any = {}, target: any = window) => fireEvent.keyDown(target, { key, ...mods });
 const panel = () => within(screen.getByRole("dialog", { name: "Keyboard shortcuts" }));
+// The panel lists every action: more than this many rows have a Change or Set.
+const ACTION_ROWS_AT_LEAST = 20;
+// styles.css has more than this many rules for the panel.
+const PANEL_RULES_AT_LEAST = 5;
 // The sidebar's sessions, top to bottom.
 const listed = () => [...document.querySelectorAll("aside.sidebar button.row .label")].map((e) => e.textContent);
+// The open session's message box, once it's drawn.
+const messageBox = () => waitFor(() => {
+  const el = document.querySelector(".composer-wrap textarea") as HTMLTextAreaElement | null;
+  expect(el?.isConnected).toBe(true);
+  return el!;
+});
+const unreadRows = () => document.querySelectorAll("aside.sidebar button.row.unread").length;
+// Lets the tasks already queued run first: a closing dialog gives the focus
+// back in a setTimeout, queued before this one.
+const queuedTasks = () => new Promise((done) => setTimeout(done, 0));
+// Write docs has news; the others were read. `working`: that session's agent is busy.
+function withUnread(working?: string) {
+  localStorage.setItem("seen", JSON.stringify({ t1: { at: 1, turn: 1 }, t2: { at: 1, turn: 1 }, t3: { at: 1, turn: 1 } }));
+  const status = (address: string) => ({ state: address === working ? "working" : "idle" });
+  handlers.terminals = () => ({ terminals: [
+    term("t1", "Tune cache", "/srv/api", { turn: 1, status_ms: 0, status: status("t1") }),
+    term("t2", "Fix build", "/srv/api", { turn: 1, status_ms: 0, status: status("t2") }),
+    term("t3", "Write docs", "/srv/shop", { turn: 4, status: { state: "done" }, status_ms: 5000 }),
+  ] });
+}
+// xterm.js is a stand-in in these tests (setup.ts): a terminal's own text field.
+function terminalField() {
+  const xterm = document.createElement("div");
+  xterm.className = "xterm";
+  const input = document.createElement("textarea");
+  xterm.appendChild(input);
+  document.body.appendChild(xterm);
+  return input;
+}
 
 beforeEach(() => { localStorage.clear(); serve(); });
 
@@ -178,3 +213,228 @@ describe("keyboard shortcuts", () => {
     xterm.remove();
   });
 });
+
+describe("where shortcuts run, and the keyboard's focus", () => {
+  it("a shortcut without ⌘ or ⌃ never runs while typing or in a terminal, whichever action it has", async () => {
+    localStorage.setItem("keys", JSON.stringify({ "mark-all-read": ["m"], shell: ["t"] }));
+    withUnread();
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe(listed()[0]));
+    const box = await messageBox();
+    expect(press("m", {}, box)).toBe(true);
+    expect(unreadRows()).toBe(1);
+    const shell = terminalField();
+    expect(press("t", {}, shell)).toBe(true);
+    expect(document.querySelector(".shell-panel")).toBeNull();
+    shell.parentElement!.remove();
+    // Outside a text field, M is the shortcut.
+    expect(press("m", {}, document.body)).toBe(false);
+    await waitFor(() => expect(unreadRows()).toBe(0));
+  });
+
+  it("⇧Esc is Esc in the message box and in a dialog; elsewhere it marks every session read", async () => {
+    withUnread("t1");
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    const box = await messageBox();
+    press("Escape", { shiftKey: true }, box);
+    await waitFor(() => expect(callsOf("interrupt")).toEqual([{ address: "t1" }]));
+    expect(unreadRows()).toBe(1);
+
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    const ask = await screen.findByRole("alertdialog");
+    const cancel = within(ask).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    press("Escape", { shiftKey: true }, cancel);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(unreadRows()).toBe(1);
+
+    press("Escape", { shiftKey: true }, document.body);
+    await waitFor(() => expect(unreadRows()).toBe(0));
+  });
+
+  it("⌘K → Keyboard shortcuts… puts the keyboard in the panel; Esc closes it without stopping the agent, and the message box gets it back", async () => {
+    withUnread("t1");
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    const box = await messageBox();
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    press("k", { metaKey: true }, box);
+    const query = within(await screen.findByRole("dialog", { name: "Commands" })).getByRole("combobox");
+    fireEvent.change(query, { target: { value: "keyboard shortcuts" } });
+    press("Enter", {}, query);
+    const find = await panel().findByLabelText("Find an action or a shortcut");
+    await queuedTasks();
+    expect(document.activeElement).toBe(find);
+    press("Escape", {}, find);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    expect(callsOf("interrupt")).toEqual([]);
+  });
+
+  it("⌘K → Find in this conversation leaves the keyboard in the find box", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    const box = await messageBox();
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    press("k", { metaKey: true }, box);
+    const query = within(await screen.findByRole("dialog", { name: "Commands" })).getByRole("combobox");
+    fireEvent.change(query, { target: { value: "find in this conversation" } });
+    press("Enter", {}, query);
+    const find = await screen.findByPlaceholderText("Find in this conversation");
+    await queuedTasks();
+    expect(document.activeElement).toBe(find);
+  });
+
+  it("⌘/ from the message box, then Done: the message box has the keyboard again", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    const box = await messageBox();
+    await waitFor(() => expect(document.activeElement).toBe(box));
+    press("/", { metaKey: true }, box);
+    await waitFor(() => expect(document.activeElement).toBe(panel().getByLabelText("Find an action or a shortcut")));
+    fireEvent.click(panel().getByRole("button", { name: "Done" }));
+    await waitFor(() => expect(document.activeElement).toBe(box));
+  });
+
+  it("every control in the panel's rows can take the keyboard: none is hidden until the pointer is over it", async () => {
+    // Vitest leaves CSS files empty, and jsdom can't read all of styles.css:
+    // the panel's own rules are read from the file and given to it.
+    const styles: string = readFileSync("src/styles.css", "utf8"); // from the repo's root, where the tests run
+    const sheet = document.createElement("style");
+    sheet.textContent = (styles.match(/[^{}]+\{[^{}]*\}/g) ?? []).filter((rule) => /shortcut/.test(rule.split("{")[0])).join("\n");
+    document.head.appendChild(sheet);
+    expect(sheet.sheet!.cssRules.length).toBeGreaterThan(PANEL_RULES_AT_LEAST);
+    try {
+      render(<App />);
+      await side().findByText("Write docs");
+      press("/", { metaKey: true });
+      const controls = [...screen.getByRole("dialog", { name: "Keyboard shortcuts" }).querySelectorAll(".shortcut button")];
+      expect(controls.length).toBeGreaterThan(ACTION_ROWS_AT_LEAST);
+      const hidden = (el: Element | null): boolean => {
+        for (; el; el = el.parentElement) {
+          const s = getComputedStyle(el);
+          if (s.display === "none" || s.visibility === "hidden") return true;
+        }
+        return false;
+      };
+      const unreachable = controls.filter(hidden).map((b) => b.getAttribute("aria-label"));
+      expect(unreachable).toEqual([]);
+    } finally {
+      sheet.remove();
+    }
+  });
+
+  it("a shortcut pressed the moment the sessions are drawn goes by them", async () => {
+    // Pressed from a MutationObserver: after the rows are in the page, before React's effects run.
+    const pressed = new Promise<void>((done) => {
+      const watch = new MutationObserver(() => {
+        if (!document.querySelector("aside.sidebar button.row")) return;
+        watch.disconnect();
+        press("1", { metaKey: true });
+        done();
+      });
+      watch.observe(document.body, { childList: true, subtree: true });
+    });
+    render(<App />);
+    await pressed;
+    await waitFor(() => expect(title()).toBe(listed()[0]));
+  });
+
+  it("next unread opens a session in a folded group, and unfolds it", async () => {
+    withUnread();
+    localStorage.setItem("folded", JSON.stringify(["local:folder:/srv/shop"]));
+    render(<App />);
+    await side().findByText("Fix build");
+    expect(side().queryByText("Write docs")).toBeNull();
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    press("å", { metaKey: true, altKey: true, code: "KeyA" });
+    await waitFor(() => expect(title()).toBe("Write docs"));
+    expect(await side().findByText("Write docs")).toBeTruthy();
+  });
+
+  it("⌃Tab skips a session that is closing", async () => {
+    handlers.close_session = () => new Promise(() => {});
+    render(<App />);
+    await side().findByText("Write docs");
+    press("2", { metaKey: true });
+    const second = listed()[1];
+    await waitFor(() => expect(title()).toBe(second));
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Close session" }));
+    await waitFor(() => expect(document.querySelector("aside.sidebar button.row.closing")).toBeTruthy());
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe(listed()[0]));
+    press("Tab", { ctrlKey: true });
+    await waitFor(() => expect(title()).toBe(listed()[2]));
+  });
+
+  it("⌘1 and ⌃Tab follow the sidebar's group order", async () => {
+    localStorage.setItem("group.order", JSON.stringify({ "host:local": ["local:folder:/srv/shop", "local:folder:/srv/api"] }));
+    render(<App />);
+    await side().findByText("Write docs");
+    expect(listed()).toEqual(["Write docs", "Tune cache", "Fix build"]);
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Write docs"));
+    press("Tab", { ctrlKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+  });
+
+  it("a shortcut's keys are the window's alone: ⌃Tab in the message box doesn't also indent the list item", async () => {
+    // One session, so the message box stays as it is.
+    handlers.terminals = () => ({ terminals: [term("t1", "Tune cache", "/srv/api")] });
+    render(<App />);
+    await side().findByText("Tune cache");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    const box = await messageBox();
+    fireEvent.change(box, { target: { value: "- item" } });
+    expect(press("Tab", { ctrlKey: true }, box)).toBe(false);
+    expect(box.value).toBe("- item");
+    // Tab on its own still indents it.
+    press("Tab", {}, box);
+    await waitFor(() => expect(box.value).toBe("  - item"));
+  });
+
+  it("while a shortcut is being set, the keys pressed run nothing", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Set the shortcut for Fork this session" }));
+    press("n", { metaKey: true });
+    expect(await panel().findByText(/⌘N now runs “Fork this session”/)).toBeTruthy();
+    expect(screen.queryByLabelText("Folder")).toBeNull();
+  });
+
+  it("a stored shortcut for an action that's gone leaves its key alone", async () => {
+    localStorage.setItem("keys", JSON.stringify({ "theme-gone": ["cmd+e"], constructor: ["cmd+j"] }));
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    const box = await messageBox();
+    fireEvent.change(box, { target: { value: "abc" } });
+    box.setSelectionRange(0, 3);
+    press("e", { metaKey: true }, box);
+    await waitFor(() => expect(box.value).toBe("`abc`"));
+  });
+
+  it("⌘+ zooms in where + is its own key: the number pad, and a German keyboard", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    const zoom = () => JSON.parse(localStorage.getItem("view") ?? "{}").zoom ?? 1;
+    press("+", { metaKey: true, code: "NumpadAdd" });
+    await waitFor(() => expect(zoom()).toBe(1.1));
+    press("+", { metaKey: true, code: "BracketRight" });
+    await waitFor(() => expect(zoom()).toBe(1.25));
+  });
+});
+
