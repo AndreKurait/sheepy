@@ -140,7 +140,7 @@ const ID = { a: "01a23855-5da6-7f80-8d85-de4997dc944b", b: "01a23855-5da6-7f80-8
   h: "01a23855-5da6-7f80-8d85-de4997dc9452", k: "01a23855-5da6-7f80-8d85-de4997dc9453", l: "01a23855-5da6-7f80-8d85-de4997dc9454",
   n: "01a23855-5da6-7f80-8d85-de4997dc9455", p: "01a23855-5da6-7f80-8d85-de4997dc9456", q: "01a23855-5da6-7f80-8d85-de4997dc9457",
   s: "01a23855-5da6-7f80-8d85-de4997dc9458", r: "01a23855-5da6-7f80-8d85-de4997dc9459", x: "01a23855-5da6-7f80-8d85-de4997dc945a",
-  y: "01a23855-5da6-7f80-8d85-de4997dc945b" };
+  y: "01a23855-5da6-7f80-8d85-de4997dc945b", v: "01a23855-5da6-7f80-8d85-de4997dc945c" };
 const iso = (ms) => new Date(ms).toISOString();
 const SECOND = 1000;
 const HOUR = 3600 * SECOND;
@@ -236,6 +236,9 @@ test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a 
 //   s  named "Shelved", archived; "Parked work" in the index
 //   k  also "Totals check" in the index; its log begins `subagent` s after this Codex, if given
 //   x  named "Nightly report", a `codex exec` session (Codex resumes only its own and VS Code's)
+//   v  named "Editor work", a VS Code session
+//   outside, notes  when `outside`: a copy of b's log outside ~/.codex/sessions, and a file
+//      in a day's folder there that isn't a log
 //   g  the log begun 10 s before the codex-linux-sandbox child started, when `child`
 //   a_ a's log since a prompt of it was edited (rollout-<time>-<a>_<r>.jsonl), when `edited`
 //   late  a new session's log begun 11 minutes after this Codex started, when `late`
@@ -253,7 +256,7 @@ test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a 
 // [keys] }, the logs those processes have open, seen `via` the stand-in /proc ("proc") or lsof
 // ("lsof", on a machine without /proc).
 function resumedByLabel(t, args, { fresh = [], before = [], started = false, child = false, newer = 0, database = "codex",
-  etime = "05:00", subagent = null, edited = false, late = false, others = () => [], holds = {}, via = "proc" } = {}) {
+  etime = "05:00", subagent = null, edited = false, late = false, outside = false, others = () => [], holds = {}, via = "proc" } = {}) {
   const began = Date.now() - 300 * SECOND;
   const m = machine(t);
   const project = join(m.root, "shop");
@@ -270,7 +273,7 @@ function resumedByLabel(t, args, { fresh = [], before = [], started = false, chi
     m.write(`${day}/${date.slice(8, 10)}/rollout-${date}T10-00-00-${ID[key]}.jsonl`, lines(sessionMeta(ID[key], project, iso(at))), mtime);
   const a = [log("a", "2026-12-01", began - 400 * HOUR, written("a") - (newer === 0 ? 0 : 60)), log("a", "2026-12-05", began - 300 * HOUR, written("a") - (newer === 1 ? 0 : 60))];
   const logs = { a: a[newer] };
-  for (const [key, date] of [["b", "2026-12-02"], ["h", "2026-12-07"], ["c", "2026-12-03"], ["f", "2026-12-04"], ["l", "2026-11-20"], ["n", "2026-11-21"], ["p", "2026-11-22"], ["q", "2026-11-23"], ["s", "2026-11-24"]]) {
+  for (const [key, date] of [["b", "2026-12-02"], ["h", "2026-12-07"], ["c", "2026-12-03"], ["f", "2026-12-04"], ["l", "2026-11-20"], ["n", "2026-11-21"], ["p", "2026-11-22"], ["q", "2026-11-23"], ["s", "2026-11-24"], ["v", "2026-11-25"]]) {
     logs[key] = log(key, date, began - 100 * HOUR);
   }
   m.write(`${day}/06/rollout-2026-12-06T10-00-00-${ID.a}.copy.jsonl`, lines(sessionMeta(ID.a, project, iso(began - 200 * HOUR))), now);
@@ -283,6 +286,12 @@ function resumedByLabel(t, args, { fresh = [], before = [], started = false, chi
   if (edited) {
     logs.a_ = m.write(`${day}/08/rollout-2026-12-08T10-00-00-${ID.a}_${ID.r}.jsonl`, lines(sessionMeta(ID.a, project, iso(began - 400 * HOUR))),
       fresh.includes("a_") ? now - 30 : written("a") + 30);
+  }
+  if (outside) {
+    logs.outside = join(m.root, "export", `rollout-2026-12-02T10-00-00-${ID.b}.jsonl`);
+    mkdirSync(dirname(logs.outside));
+    writeFileSync(logs.outside, lines(sessionMeta(ID.b, project, iso(began - 100 * HOUR))));
+    logs.notes = m.write(`${day}/18/notes.txt`, "not a log\n");
   }
   if (late) logs.late = m.write(`${day}/18/rollout-2026-12-18T10-11-00-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(began + 660 * SECOND))));
   m.write(".codex/session_index.jsonl", lines(
@@ -311,6 +320,7 @@ function resumedByLabel(t, args, { fresh = [], before = [], started = false, chi
     row("q", { title: "Speed up the API tests", first: "Speed up the API tests" }),
     row("s", { name: "Shelved", archived: 1, first: "park this" }),
     row("x", { source: "exec", name: "Nightly report", first: "write the nightly report" }),
+    row("v", { source: "vscode", name: "Editor work", first: "tidy the editor settings" }),
   ];
   const db = join(m.home, ".codex/state_5.sqlite");
   if (["codex", "unindexed", "older"].includes(database)) {
@@ -346,6 +356,7 @@ test("locate: a Codex resumed by a label has that session's log once it's been w
     ["resume Payments review", "c", readable("c", database), "its name in the database (not its sub-agent's, the same)"],
     ["resume Speed up the API tests", "q", readable("q", database), "no name: its preview"],
     ["resume Old checkout notes", "l", readable("l", database), "a legacy session's title"],
+    ["resume Editor work", "v", readable("v", database), "a VS Code session's name"],
   ];
   for (const database of LABELLED) {
     for (const newer of [0, 1]) {
@@ -543,6 +554,8 @@ test("locate: the log the outermost Codex has open is its own, whatever its comm
     ["fix the resume flow", { holds: ["d"], started: true }, "d", "a prompt with the word in it"],
     ["", { holds: ["late"], late: true }, "late", "a new Codex whose log began 11 minutes after it started"],
     ["resume Checkout timeout fix", { holds: ["a", "k"], subagent: 20 }, "a", "its log and a sub-agent's: its own"],
+    ["resume Checkout timeout fix", { holds: ["a", "outside"], outside: true }, "a", "its log and a copy outside Codex's sessions: its own"],
+    ["resume Checkout timeout fix", { holds: ["a", "notes"], outside: true }, "a", "its log and a file beside Codex's logs that isn't one: its own"],
     ["resume Review", { holds: ["b", "h"], fresh: ["b", "h"] }, null, "two sessions' logs: as by its command line, none"],
     [`resume ${ID.b}`, { holds: ["b", "h"] }, "b", "two sessions' logs: as by its command line, the id's"],
   ];
@@ -552,6 +565,9 @@ test("locate: the log the outermost Codex has open is its own, whatever its comm
       assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${via}, ${args}: ${note}`);
     }
   }
+  const host = resumedByLabel(t, "", { started: true, database: "none", others: (project) => [{ pid: 5000005, ppid: 5000003, tty: "ttys003",
+    comm: "codex-code-mode-host", etime: "04:58", cwd: project, args: "/opt/homebrew/lib/node_modules/@openai/codex/vendor/codex/codex-code-mode-host" }] });
+  assert.deepEqual(host.m.run("locate", "5000001"), found(host.logs.d), "a process of its own begun as its log did: not another Codex");
   const unseen = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], via: "lsof", database: "none" });
   assert.deepEqual(unseen.m.run("locate", "5000001"), found(unseen.logs.a), "lsof can't say what it has open: by its command line");
 });
@@ -591,6 +607,10 @@ test("locate: two new Codex processes in one folder: each has its own log, not t
   const y = m.write(`${day}/rollout-2026-12-18T10-00-31-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(Date.now() - 269 * SECOND))));
   assert.deepEqual(m.run("locate", "5000001"), found(null), "X, before its own log: not Y's");
   assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: its own");
+  const away = [...procs("04:30"), ...codexUnder(5000021, 5000023, "", { tty: "ttys005", etime: "04:29", cwd: join(m.root, "other") })];
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(away));
+  assert.deepEqual(m.run("locate", "5000011"), found(y), "Y, beside a Codex in another folder begun as its log did: its own");
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("04:30")));
   const x = m.write(`${day}/rollout-2026-12-18T10-00-02-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(Date.now() - 298 * SECOND))));
   assert.deepEqual(m.run("locate", "5000001"), found(x), "X, once it has written: its own");
   assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: still its own");
