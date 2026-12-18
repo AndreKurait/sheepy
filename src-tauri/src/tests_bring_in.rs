@@ -452,6 +452,34 @@ async fn without_python3_on_the_machine_it_goes_on_in_a_terminal_at_once() {
     );
 }
 
+/// A python3 that's there but can't run (macOS's own before its developer
+/// tools are installed: it prints why and exits): the helper ends before it
+/// writes anything, which Sheepy sees from its terminal, not 20 s later.
+#[tokio::test]
+async fn a_helper_that_ends_before_its_first_word_is_seen_at_once() {
+    let home = Home::new();
+    agents_in(&home);
+    fake::write_program(
+        &home.join("bin/python3"),
+        "#!/bin/sh\necho 'xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)' >&2\nexit 1\n",
+    );
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let began = Instant::now();
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    let took = began.elapsed();
+    assert_eq!(r.as_deref(), Ok("t2"), "in a terminal");
+    assert!(took < Duration::from_secs(3), "took {took:?}");
+    assert!(!outside.running());
+    let calls = herdr.calls();
+    assert_eq!(calls.iter().filter(|c| c[0] == "run").count(), 2);
+    assert!(
+        calls.contains(&vec!["kill".to_string(), "t1".into()])
+            && calls.contains(&vec!["rm".to_string(), "t1".into()]),
+        "the helper's terminal is cleared: {calls:?}"
+    );
+}
+
 /// The agent quits as it starts in the chat (a login that expired, a bad
 /// config): its reason is in the helper's state at once, and the
 /// conversation goes on in a terminal, where the agent's own screen says it.
@@ -548,4 +576,25 @@ async fn a_machine_that_cant_be_reached_ends_nothing() {
     );
     assert!(outside.running());
     assert!(herdr.calls().iter().all(|c| c[0] == "exec"));
+}
+
+/// The machine drops while the chat starts there: Sheepy stops waiting at
+/// once rather than for its 20 s.
+#[tokio::test]
+async fn a_machine_that_drops_as_the_chat_starts_is_given_up_on_at_once() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    herdr.drop_on("run", 1);
+    let began = Instant::now();
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(4), "took {took:?}");
+    let err = r.unwrap_err();
+    assert!(
+        err.contains("cannot reach vps: ssh: connect to host vps"),
+        "{err}"
+    );
 }

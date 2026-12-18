@@ -832,7 +832,7 @@ async fn fork_timed(
     )
     .await?;
     clock.step("start");
-    if let Err(e) = ready(clock, machine.as_deref(), &key).await {
+    if let Err(e) = ready(clock, machine.as_deref(), &key, &new).await {
         let _ = hc::run(&["kill", &new]).await;
         let _ = hc::run(&["rm", &new]).await;
         return Err(format!("the fork didn't start: {e}"));
@@ -1146,7 +1146,7 @@ async fn resume_timed(
         {
             Ok((address, key)) => {
                 clock.step("start");
-                match ready(clock, machine.as_deref(), &key).await {
+                match ready(clock, machine.as_deref(), &key, &address).await {
                     Ok(()) => return Ok(address),
                     Err(e) => {
                         log::warn!("{address}: {e}; resuming in a terminal");
@@ -1414,7 +1414,7 @@ async fn start_session(
             .and_then(|out| started(&out, machine.as_deref(), folder.as_deref()));
         clock.step("start");
         match run {
-            Ok(a) => match ready(clock, machine.as_deref(), &key).await {
+            Ok(a) => match ready(clock, machine.as_deref(), &key, &a).await {
                 Ok(()) => {
                     in_chat = true;
                     address = Some(a);
@@ -1505,10 +1505,16 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
     ]
 }
 
-/// Waits for a helper to take messages (20 s at most), timing it: "ready",
-/// of which "agent" was its agent getting going, as the helper saw it.
-async fn ready(clock: &mut timing::Clock, machine: Option<&str>, key: &str) -> Result<(), String> {
-    let r = agentd::wait_ready(machine, key, 20).await;
+/// Waits for a helper (in terminal `address`) to take messages (20 s at
+/// most), timing it: "ready", of which "agent" was its agent getting going,
+/// as the helper saw it.
+async fn ready(
+    clock: &mut timing::Clock,
+    machine: Option<&str>,
+    key: &str,
+    address: &str,
+) -> Result<(), String> {
+    let r = agentd::wait_ready(machine, key, address, 20).await;
     clock.step("ready");
     if let Ok(Some(ms)) = r {
         clock.add("agent", ms);

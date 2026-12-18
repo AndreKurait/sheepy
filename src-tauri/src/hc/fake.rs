@@ -441,7 +441,8 @@ impl Herdr {
             .script()
             .replace("MACHINE", "'\"$on\"'");
         Herdr::new(&format!(
-            r#"{before}if [ "$1" = exec ]; then
+            r#"if [ -f "$d/drop-on" ] && [ ! -f "$d/drop-at" ]; then read -r w o < "$d/drop-on"; [ "$1" = "$w" ] && echo $((n + o)) > "$d/drop-at"; fi
+{before}if [ "$1" = exec ]; then
   shift; json=0; on=
   while [ $# -gt 0 ]; do
     case $1 in --) shift; break ;; --json) json=1 ;; --on) on=$2; shift ;; --timeout|--cwd|--env) shift ;; esac
@@ -470,6 +471,13 @@ fi
     /// dropped. Calls for this computer go on.
     pub fn drop_at(&self, call: usize) {
         std::fs::write(self.dir().join("drop-at"), call.to_string()).unwrap();
+    }
+
+    /// The machine drops (as `drop_at`) at the first call of `command`
+    /// (`run`, `exec`…) from now on, or `after` calls later: whatever came
+    /// before it.
+    pub fn drop_on(&self, command: &str, after: usize) {
+        std::fs::write(self.dir().join("drop-on"), format!("{command} {after}\n")).unwrap();
     }
 
     /// The PATH of the programs `run` starts from now on (`with_terminals`),

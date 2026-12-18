@@ -230,33 +230,74 @@ pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p')
 [ -n "$pid" ] && ! kill -0 "$pid" 2>/dev/null && echo gone
 exit 0"#;
 
-/// Waits up to `secs` for the helper of `key` to take messages: its state,
-/// read often (a session starts as soon as it can). How long its agent took
-/// to get going, as the helper saw it, when it says. An error when it
-/// stopped (no agent there, say) or didn't get going: the session then
-/// starts in a terminal instead.
+/// How many reads of a starting helper's state in a row may fail (the
+/// machine unreachable) before the wait gives up on it.
+const READS_THAT_MAY_FAIL: u32 = 3;
+
+/// Waits up to `secs` for the helper of `key`, running in `terminal`, to
+/// take messages: its state, read often (a session starts as soon as it
+/// can). How long its agent took to get going, as the helper saw it, when
+/// it says. An error as soon as it's known it won't: the helper said it
+/// stopped (no agent there, say), its process is gone, its terminal ended
+/// before it wrote a word (a python3 that can't run), or its machine stopped
+/// answering. The session then starts in a terminal instead.
 pub async fn wait_ready(
     machine: Option<&str>,
     key: &str,
+    terminal: &str,
     secs: u64,
 ) -> Result<Option<u64>, String> {
     if !valid_key(key) {
         return Err("not a helper's key".into());
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    let mut failed = 0;
     while std::time::Instant::now() < until {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         let out = match hc::sh(machine, STATE_OF, &[key], 10).await {
             Ok(o) => o,
-            Err(_) => continue,
+            Err(e) => {
+                failed += 1;
+                if failed >= READS_THAT_MAY_FAIL {
+                    return Err(e);
+                }
+                continue;
+            }
         };
+        failed = 0;
         match start_of(&out.stdout) {
             Some(Ok(ms)) => return Ok(ms),
             Some(Err(e)) => return Err(e),
             None => {}
         }
+        // No state yet: only its terminal can say the helper is gone.
+        if out.stdout.trim().is_empty()
+            && let Some(e) = ended(terminal).await
+        {
+            return Err(e);
+        }
     }
     Err(format!("the chat didn't start in {secs} s"))
+}
+
+/// How terminal `address` ended, when it has (herdr-core's `get`): its
+/// program's exit code or signal. None while it runs, or when that can't
+/// be read.
+async fn ended(address: &str) -> Option<String> {
+    let got = hc::run(&["get", address, "--json"]).await.ok()?;
+    let t: Value = serde_json::from_str(got.stdout.trim()).ok()?;
+    if t.get("state").and_then(Value::as_str) != Some("finished") {
+        return None;
+    }
+    let how = match (
+        t.get("exit_code").and_then(Value::as_i64),
+        t.get("signal").and_then(Value::as_i64),
+    ) {
+        (Some(code), _) => format!(" (exit code {code})"),
+        (None, Some(signal)) => format!(" (signal {signal})"),
+        _ => String::new(),
+    };
+    Some(format!("the chat's helper ended before it started{how}"))
 }
 
 /// What a helper's state says of its start: taking messages (with how long
