@@ -60,8 +60,10 @@ jobs:
           toolchain: 1.100.1
           components: rustfmt, clippy, llvm-tools-preview
       # Pinned, so a new release can't rename the flag the measured tests
-      # use or change llvm-cov's default file filter.
-      - uses: taiki-e/install-action@v2
+      # use or change llvm-cov's default file filter. The action is pinned
+      # to a commit too (its v2 tag on 2026-12-18), so a push to it can't
+      # change what this gate runs.
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-llvm-cov@0.9.4
       - uses: Swatinem/rust-cache@v2

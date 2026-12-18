@@ -43,7 +43,8 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   assert.match(rust, /uses: dtolnay\/rust-toolchain@[0-9a-f]{40} # .*\d+\.\d+\.\d+\n {8}with:\n {10}toolchain: \d+\.\d+\.\d+\n/);
   assert.ok(!existsSync(new URL("../rust-toolchain.toml", import.meta.url)) && !existsSync(new URL("../src-tauri/rust-toolchain.toml", import.meta.url)), "no repo-wide pin: contributors and the release build keep their toolchain");
   // Pinned, so a new release can't drop the flag's name below or change llvm-cov's default filter.
-  assert.match(rust, /tool: cargo-llvm-cov@0\.9\.4\n/);
+  // The installing action too, at a full commit (a tag such as v2 moves), with its version in a comment.
+  assert.match(rust, /uses: taiki-e\/install-action@[0-9a-f]{40} # v\d+\.\d+\.\d+\n {8}with:\n {10}tool: cargo-llvm-cov@0\.9\.4\n/);
   // The tests run once, measured, and the floor is checked on the lcov they write (production lines only).
   // --no-default-ignore-filename-regex: llvm-cov would otherwise drop files in tests/, examples/ or
   // benches/ folders and files named tests.rs or *_tests.rs; rust-coverage.mjs keeps src-tauri/src/ only.
