@@ -886,4 +886,124 @@ con.commit()
         let found = locate("local", std::process::id() as u64).await.unwrap();
         assert_eq!(found, None);
     }
+
+    /// The pid of a process that has ended: none runs with it now.
+    fn ended_pid() -> u32 {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    }
+
+    /// Claude Code's records as they are while sessions start and end: one
+    /// being written, one of a session that ended, one that isn't a record,
+    /// and a running session whose log went between listing and reading it
+    /// (Claude Code deletes old logs; here a link to nothing, which reads
+    /// the same). The running sessions are listed all the same, the one
+    /// whose log went without a log.
+    #[tokio::test]
+    async fn records_half_written_or_gone_leave_the_running_sessions_listed() {
+        let home = crate::hc::fake::Home::new();
+        let me = std::process::id();
+        let kept = "0412402d-2239-43de-b2a4-2e360538da01";
+        let lost = "0412402d-2239-43de-b2a4-2e360538da02";
+        let record = |sid: &str, pid: u32| {
+            format!(r#"{{"pid":{pid},"sessionId":"{sid}","cwd":"/w","kind":"interactive"}}"#)
+        };
+        home.write(&format!(".claude/sessions/{me}.json"), &record(kept, me));
+        home.write(".claude/sessions/2.json", &record(lost, me));
+        home.write(".claude/sessions/3.json", r#"{"pid": 12"#);
+        home.write(".claude/sessions/4.json", "[1]");
+        let ended = ended_pid();
+        home.write(
+            &format!(".claude/sessions/{ended}.json"),
+            &record("0412402d-2239-43de-b2a4-2e360538da03", ended),
+        );
+        let log = home.write(&format!(".claude/projects/-w/{kept}.jsonl"), "{}\n");
+        std::os::unix::fs::symlink(
+            home.join("deleted.jsonl"),
+            home.join(format!(".claude/projects/-w/{lost}.jsonl")),
+        )
+        .unwrap();
+
+        let found = discover(None).await.unwrap();
+        assert_eq!(found.get("note"), None, "{found}");
+        let mut got: Vec<(&str, &Value)> = found["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["agent"] == "claude")
+            .map(|s| (s["session"].as_str().unwrap(), &s["log"]))
+            .collect();
+        got.sort_by_key(|(session, _)| *session);
+        assert_eq!(
+            got,
+            [(kept, &json!(log.to_str().unwrap())), (lost, &Value::Null)]
+        );
+    }
+
+    /// A Codex running here as `codex …` with `args` after it (a stand-in:
+    /// python3 named codex, sleeping), ended when dropped.
+    struct Codex(std::process::Child);
+
+    impl Codex {
+        fn start(args: &[&str]) -> Codex {
+            use std::os::unix::process::CommandExt;
+            let child = std::process::Command::new("python3")
+                .arg0("codex")
+                .args(["-c", "import time; time.sleep(60)"])
+                .args(args)
+                .spawn()
+                .unwrap();
+            Codex(child)
+        }
+
+        fn pid(&self) -> String {
+            self.0.id().to_string()
+        }
+    }
+
+    impl Drop for Codex {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Codex's logs as they are while it archives some (it moves them out of
+    /// sessions/) or writes a new one: a resumed session's newest log that's
+    /// there is found though an older copy went, and a log whose first line
+    /// isn't a session's record is passed over, not a crash.
+    #[tokio::test]
+    async fn codex_logs_gone_or_odd_are_passed_over() {
+        let home = crate::hc::fake::Home::new();
+        let tid = "01a23391-ddb5-7183-a25d-c6052d8c7d86";
+        let day = ".codex/sessions/2026/12/18";
+        let log = home.write(
+            &format!("{day}/rollout-2026-12-18T10-00-00-{tid}.jsonl"),
+            &format!("{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{tid}\"}}}}\n"),
+        );
+        std::os::unix::fs::symlink(
+            home.join("archived.jsonl"),
+            home.join(format!("{day}/rollout-2026-12-17T10-00-00-{tid}.jsonl")),
+        )
+        .unwrap();
+        let resumed = Codex::start(&["resume", tid]);
+        let found = locate("local", resumed.0.id() as u64).await.unwrap();
+        assert_eq!(found.as_deref(), log.to_str());
+
+        home.write(
+            &format!(
+                "{day}/rollout-2026-12-18T11-00-00-01a23391-ddb5-7183-a25d-c6052d8c7d87.jsonl"
+            ),
+            "{\"type\":\"session_meta\",\"payload\":\"not a record\"}\n",
+        );
+        let new = Codex::start(&[]);
+        let out = hc::sh(None, PYTHON, &[AGENTS_PY, "locate", &new.pid()], 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.code, out.stdout.as_str(), out.stderr.as_str()),
+            (1, "", "")
+        );
+    }
 }

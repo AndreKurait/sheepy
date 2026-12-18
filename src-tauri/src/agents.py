@@ -79,9 +79,25 @@ def meta_of(path):
     try:
         with open(path) as f:
             first = json.loads(f.readline())
-        return first.get("payload") if first.get("type") == "session_meta" else None
+        meta = first.get("payload") if first.get("type") == "session_meta" else None
+        return meta if isinstance(meta, dict) else None
     except Exception:
         return None
+
+
+def newest(paths):
+    """The most recently written of `paths` that are still there, or None: a
+    log can go between listing and reading it (Claude Code deletes old ones,
+    Codex moves the ones archived)."""
+    best = None
+    for path in paths:
+        try:
+            t = os.path.getmtime(path)
+        except OSError:
+            continue
+        if best is None or t > best[0]:
+            best = (t, path)
+    return best[1] if best else None
 
 
 def locate(root):
@@ -91,9 +107,9 @@ def locate(root):
             continue
         m = re.search(r"\bresume\s+([0-9A-Za-z-]{16,})", args)
         if m:
-            hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1)))
-            if hits:
-                return max(hits, key=os.path.getmtime)
+            hit = newest(glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1))))
+            if hit:
+                return hit
         elapsed = run("ps", "-o", "etime=", "-p", str(pid))
         if not elapsed.strip():
             continue
@@ -303,11 +319,11 @@ def discover():
         if pid not in procs or d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
-        logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid)) if sid else []
+        log = newest(glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid))) if sid else None
         chain = above(pid, procs)
         app = "VS Code" if str(d.get("entrypoint", "")).endswith("vscode") else app_of(chain, procs)
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
-                      "session": sid, "log": max(logs, key=os.path.getmtime) if logs else None,
+                      "session": sid, "log": log,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
     # Codex: interactive codex processes (on a terminal), the outermost one,
     # named as Codex names the task.
