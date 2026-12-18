@@ -100,8 +100,7 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
-    serde_json::from_str(out.stdout.trim())
-        .map_err(|_| agents_failed("discover", on, &out, "couldn't look for sessions"))
+    agents_answer("discover", on, &out, "couldn't look for sessions")
 }
 
 /// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
@@ -112,35 +111,54 @@ pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    serde_json::from_str(out.stdout.trim())
-        .map_err(|_| agents_failed("codex-tasks", on, &out, "couldn't read Codex's tasks"))
+    agents_answer("codex-tasks", on, &out, "couldn't read Codex's tasks")
 }
 
 /// The models Codex offers on `on` (its program at `codex`), with their
 /// reasoning efforts: { models: [{ slug, name, efforts, effort }] }.
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        agents_failed(
-            "codex-models",
-            on,
-            &out,
-            "couldn't ask Codex for its models",
-        )
-    })
+    agents_answer(
+        "codex-models",
+        on,
+        &out,
+        "couldn't ask Codex for its models",
+    )
 }
 
-/// Why agents.py `what` on `on` gave no answer: the last line of what it
-/// said (a traceback's error), or `otherwise`. All it said is logged, so a
-/// crash's traceback is kept.
-fn agents_failed(what: &str, on: Option<&str>, out: &hc::Out, otherwise: &str) -> String {
-    let said = out.stderr.trim();
-    log::warn!(
-        "agents.py {what} on {}: {}",
-        on.unwrap_or("this computer"),
-        if said.is_empty() { otherwise } else { said }
-    );
-    said.lines().last().unwrap_or(otherwise).to_string()
+/// What was last logged of each agents.py call that failed ("agents.py
+/// discover on vps"), until it answers again. Sessions are looked for every
+/// few seconds, and the log is kept to 2 MB.
+static LAST_FAILURES: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// agents.py `what`'s JSON answer on `on`, or why it gave none: the last
+/// line of what it said (a traceback's error), or `otherwise`. All it said
+/// is logged, so a crash's traceback is kept, once: again only when it
+/// changes, or after an answer.
+fn agents_answer(
+    what: &str,
+    on: Option<&str>,
+    out: &hc::Out,
+    otherwise: &str,
+) -> Result<Value, String> {
+    let call = format!("agents.py {what} on {}", on.unwrap_or("this computer"));
+    let mut failures = LAST_FAILURES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(answer) = serde_json::from_str(out.stdout.trim()) else {
+        let said = out.stderr.trim();
+        let words = if said.is_empty() { otherwise } else { said };
+        if failures.get(&call).map(String::as_str) == Some(words) {
+            log::debug!("{call}: as before");
+        } else {
+            log::warn!("{call}: {words}");
+            failures.insert(call, words.to_string());
+        }
+        return Err(said.lines().last().unwrap_or(otherwise).to_string());
+    };
+    failures.remove(&call);
+    Ok(answer)
 }
 
 /// src/agents.py: finding a running Codex's log and its model, and
@@ -1668,6 +1686,49 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 format!("agents.py discover on crashbox-1: {traceback}"),
                 format!("agents.py codex-tasks on crashbox-2: {traceback}"),
                 format!("agents.py codex-models on crashbox-3: {traceback}"),
+            ]
+        );
+    }
+
+    /// Sessions are looked for every few seconds: a machine that keeps
+    /// failing the same way is logged once, not until the log is full.
+    #[tokio::test]
+    async fn agents_pys_error_is_logged_again_only_when_it_changes() {
+        assert_eq!(warnings_about("flakybox"), Vec::<String>::new());
+        let other = "Traceback (most recent call last):\nOSError: [Errno 5] Input/output error";
+        let crash = Exec::exited(1, "", TRACEBACK).answer();
+        let _herdr = answering_in_turn(&[
+            crash.clone(),
+            crash.clone(),
+            Exec::exited(0, r#"{"sessions": []}"#, "").answer(),
+            crash.clone(),
+            Exec::exited(1, "", other).answer(),
+            Exec::exited(1, "", other).answer(),
+            crash,
+            Exec::exited(1, "", "").answer(),
+        ]);
+        let mut answered = Vec::new();
+        for _ in 0..6 {
+            answered.push(discover(Some("flakybox-1")).await.is_ok());
+        }
+        assert_eq!(answered, [false, false, true, false, false, false]);
+        // The same words from another call there are its own.
+        assert!(codex_tasks(Some("flakybox-1")).await.is_err());
+        // Nothing said: the fallback's words are logged and given.
+        assert_eq!(
+            codex_models(Some("flakybox-2"), "codex").await.unwrap_err(),
+            "couldn't ask Codex for its models"
+        );
+        let traceback = TRACEBACK.trim();
+        assert_eq!(
+            warnings_about("flakybox"),
+            [
+                format!("agents.py discover on flakybox-1: {traceback}"),
+                format!("agents.py discover on flakybox-1: {traceback}"),
+                format!("agents.py discover on flakybox-1: {other}"),
+                format!("agents.py codex-tasks on flakybox-1: {traceback}"),
+                "agents.py codex-models on flakybox-2: couldn't ask Codex for its models"
+                    .to_string(),
             ]
         );
     }
