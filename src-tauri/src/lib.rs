@@ -383,6 +383,13 @@ impl Agent {
             Agent::Codex => "codex",
         }
     }
+    /// Its name, as the person knows it.
+    fn name(self) -> &'static str {
+        match self {
+            Agent::Claude => "Claude Code",
+            Agent::Codex => "Codex",
+        }
+    }
     /// The arguments that go on a conversation again.
     fn resume_args(self, session: &str) -> Vec<String> {
         match self {
@@ -1067,6 +1074,8 @@ async fn take_over_timed(
     if pid < 2 {
         return Err("not a process".into());
     }
+    can_take_over(machine.as_deref(), kind, &session, &cwd).await?;
+    clock.step("look");
     let pid_s = pid.to_string();
     let out = hc::sh(machine.as_deref(), STOP, &[&pid_s, kind.program()], 30).await?;
     match out.code {
@@ -1078,6 +1087,49 @@ async fn take_over_timed(
     clock.step("stop");
     log::info!("took over {} {pid} ({session})", kind.program());
     resume_timed(clock, machine, cwd, session, title, Some(agent)).await
+}
+
+/// Whether conversation `session` of `agent`, running outside Sheepy in
+/// `cwd` on `machine`, can go on here, checked before it's ended there: it
+/// isn't open in Sheepy already, its folder is there (an agent finds a
+/// conversation from its folder), and so is its agent's program. Else why
+/// not, the session left running.
+async fn can_take_over(
+    machine: Option<&str>,
+    agent: Agent,
+    session: &str,
+    cwd: &str,
+) -> Result<(), String> {
+    let place = machine.unwrap_or("this computer");
+    let (open, folder, program) = tokio::join!(
+        agentd::running_with(machine, session),
+        async {
+            match cwd {
+                "" => None,
+                f => Some(folder_state_on(machine, f).await),
+            }
+        },
+        agent_argv(machine, agent)
+    );
+    if open?.is_some() {
+        return Err("it's open in Sheepy already".into());
+    }
+    if let Some(state) = folder {
+        let (state, path) = state.map_err(|e| format!("couldn't check {cwd} on {place}: {e}"))?;
+        if state != "dir" {
+            return Err(format!(
+                "There's no folder {path} on {place}, so it was left running there."
+            ));
+        }
+    }
+    if !program[0].contains('/') {
+        return Err(format!(
+            "{} isn't installed on {place} ({} wasn't found), so it was left running there.",
+            agent.name(),
+            agent.program()
+        ));
+    }
+    Ok(())
 }
 
 /// Where Sheepy writes its log./// Where Sheepy writes its log.

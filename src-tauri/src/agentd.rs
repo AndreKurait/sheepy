@@ -300,6 +300,29 @@ async fn ended(address: &str) -> Option<String> {
     Some(format!("the chat's helper ended before it started{how}"))
 }
 
+// The keys of the helpers still running conversation $1: their state says
+// so (not exited) and their process is there.
+const RUNNING_WITH: &str = r#"for f in "$HOME"/.sheepy/agents/*/state; do [ -f "$f" ] || continue; s=$(tr -d '\n' < "$f"); case "$s" in *"\"session\": \"$1\""*) ;; *) continue ;; esac; case "$s" in *'"state": "exited"'*) continue ;; esac; pid=$(printf '%s' "$s" | sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p'); [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null || continue; k=${f%/state}; echo "${k##*/}"; done"#;
+
+/// The key of a helper on `machine` still running conversation `session`,
+/// if one is.
+pub async fn running_with(machine: Option<&str>, session: &str) -> Result<Option<String>, String> {
+    if session.is_empty()
+        || !session
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("not a session id".into());
+    }
+    let out = hc::sh(machine, RUNNING_WITH, &[session], 20).await?;
+    Ok(out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .find(|k| valid_key(k))
+        .map(String::from))
+}
+
 /// What a helper's state says of its start: taking messages (with how long
 /// its agent took, when it says), stopped, or not yet (None).
 pub fn ready_of(state: &str) -> Option<Result<Option<u64>, String>> {
@@ -431,6 +454,35 @@ mod tests {
             (0, ""),
             "no state yet"
         );
+    }
+
+    /// A conversation is open in a helper only while that helper runs: a
+    /// state left by one that was killed (herdr-core restarted) or that
+    /// stopped doesn't count.
+    #[tokio::test]
+    async fn a_conversation_is_open_only_in_a_helper_still_running() {
+        let home = hc::fake::Home::new();
+        let mut child = Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let live = std::process::id();
+        for (key, session, state, pid) in [
+            ("aaaa0001", "s-1", "idle", dead),
+            ("aaaa0002", "s-1", "exited", live),
+            ("aaaa0003", "s-2", "working", live),
+            ("aaaa0004", "s-1x", "idle", live),
+        ] {
+            home.write(
+                &format!(".sheepy/agents/{key}/state"),
+                &format!("{{\"state\": \"{state}\", \"session\": \"{session}\", \"pid\": {pid}}}"),
+            );
+        }
+        assert_eq!(running_with(None, "s-1").await.unwrap(), None);
+        assert_eq!(
+            running_with(None, "s-2").await.unwrap().as_deref(),
+            Some("aaaa0003")
+        );
+        assert!(running_with(None, "s-1\"*").await.is_err(), "not an id");
     }
 
     #[test]

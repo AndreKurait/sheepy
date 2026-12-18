@@ -384,6 +384,59 @@ async fn a_codex_session_on_a_machine_is_continued_in_sheepys_chat() {
     );
 }
 
+/// The agent's program isn't on the machine's PATH, nor its login shell's
+/// (it runs from a folder of its own): Sheepy can't start it, so the
+/// session it would end is left running, and says so.
+#[tokio::test]
+async fn an_agent_sheepy_cant_find_is_left_running() {
+    let home = Home::new();
+    agents_in(&home);
+    std::fs::create_dir_all(home.join("opt")).unwrap();
+    std::fs::rename(home.join("bin/claude"), home.join("opt/claude")).unwrap();
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("opt/claude"), &["--resume", SID]);
+    let began = Instant::now();
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    assert_eq!(
+        r,
+        Err("Claude Code isn't installed on this computer (claude wasn't found), so it was left running there.".into())
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        began.elapsed()
+    );
+    assert!(outside.running(), "the session outside Sheepy goes on");
+    assert_eq!(herdr.calls(), Vec::<Vec<String>>::new(), "nothing started");
+}
+
+/// The session's folder is gone (moved, deleted): Claude Code finds a
+/// conversation only from its folder, so it can't be resumed here, and the
+/// session outside is left running.
+#[tokio::test]
+async fn a_folder_thats_gone_leaves_the_session_running() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    let gone = m.join("gone");
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &gone).await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "There's no folder {} on vps, so it was left running there.",
+            gone.display()
+        ))
+    );
+    assert!(outside.running());
+    assert!(
+        herdr.calls().iter().all(|c| c[0] == "exec"),
+        "nothing started: {:?}",
+        herdr.calls()
+    );
+}
+
 /// A Claude Code that ignores SIGTERM (busy, or a wrapper that traps it):
 /// after its 10 s, Sheepy says to quit it where it runs, and starts nothing.
 #[tokio::test]
@@ -406,6 +459,35 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
     );
     assert!(outside.running());
     assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
+}
+
+/// A retry once the first take-over is done (its process is gone): the
+/// conversation is open in Sheepy already, so nothing else starts.
+#[tokio::test]
+async fn a_retry_after_it_was_continued_starts_no_second_session() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let w = home.join("w");
+    assert_eq!(
+        take_over_of(None, &outside, "claude", SID, &w)
+            .await
+            .as_deref(),
+        Ok("t1")
+    );
+    let again = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(
+        again,
+        Err("it's open in Sheepy already".into()),
+        "not resumed a second time"
+    );
+    let runs: Vec<_> = herdr
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == "run")
+        .collect();
+    assert_eq!(runs.len(), 1, "{runs:?}");
 }
 
 // ------------------------------------------------- a chat that can't start
