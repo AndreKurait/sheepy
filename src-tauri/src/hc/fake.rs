@@ -29,7 +29,8 @@
 //!   /proc itself, is built for tests to see only those processes too), and
 //!   for the look for another
 //!   copy of a conversation just those the test states (`processes`,
-//!   `add_process`, `remove_process`); and an `ssh` that reads only
+//!   `add_process`, `remove_process`), and an `lsof` that answers only the
+//!   files the test states they have open; and an `ssh` that reads only
 //!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
 //!   system's `/etc/profile`. A program `find_program` finds on this
 //!   computer outside a test's folder counts as not found, and so does one
@@ -328,6 +329,22 @@ done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
 
+/// `lsof -p <pid> -Fn` on a test machine: the files the test states the
+/// process has open (`Process::open`), as lsof prints them (`p<pid>`,
+/// then `f<fd>` and `n<path>` for each); for a process the test didn't
+/// state, nothing (exit 1). Never the system's lsof.
+const LSOF: &str = r#"#!/bin/sh
+pid= prev=
+for a in "$@"; do [ "$prev" = -p ] && pid=$a; prev=$a; done
+dir=$HOME/.harness/proc/$pid
+[ -n "$pid" ] && [ -d "$dir" ] || exit 1
+printf 'p%s\n' "$pid"
+for fd in "$dir"/fd/*; do
+  [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
+done
+exit 0
+"#;
+
 /// The `ps` arguments of the listing `PS` answers from a test's own list
 /// (`processes`).
 pub const PROCESS_LIST: &str = "-ww -A -o pid= -o ppid= -o uid= -o args=";
@@ -359,6 +376,9 @@ pub struct Process<'a> {
     pub start: u64,
     /// It ended, and isn't reaped yet: a zombie, with no command line.
     pub zombie: bool,
+    /// The files it has open (Linux's /proc/<pid>/fd, and what `lsof`
+    /// answers of it), by path: they needn't be there.
+    pub open: &'a [&'a str],
 }
 
 impl<'a> Process<'a> {
@@ -372,6 +392,7 @@ impl<'a> Process<'a> {
             args,
             start: 1000 + pid,
             zombie: false,
+            open: &[],
         }
     }
 }
@@ -458,6 +479,11 @@ fn write_process(proc: &Path, p: &Process) -> String {
         p.ppid
     );
     std::fs::write(dir.join("status"), status).unwrap();
+    let fd = dir.join("fd");
+    std::fs::create_dir_all(&fd).unwrap();
+    for (n, path) in p.open.iter().enumerate() {
+        std::os::unix::fs::symlink(path, fd.join((n + 3).to_string())).unwrap();
+    }
     line
 }
 
@@ -688,6 +714,7 @@ fn make_home(home: &Path) {
     dir.recursive(true).create(&bin).unwrap();
     write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
     write_program(&bin.join("ps"), PS);
+    write_program(&bin.join("lsof"), LSOF);
     write_program(&bin.join("ssh"), SSH);
     write_program(&bin.join("uname"), UNAME);
     processes(home, &[]);

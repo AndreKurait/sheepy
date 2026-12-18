@@ -156,9 +156,7 @@ fn agents_in(home: &Path) {
         "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"Add rate limits\"}}\n",
     )
     .unwrap();
-    let rollout = home.join(format!(
-        ".codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-{TID}.jsonl"
-    ));
+    let rollout = rollout_of(home, TID);
     std::fs::create_dir_all(rollout.parent().unwrap()).unwrap();
     std::fs::write(
         &rollout,
@@ -170,6 +168,13 @@ fn agents_in(home: &Path) {
     .unwrap();
 }
 
+/// Where Codex keeps the log of conversation `id` in `home`.
+fn rollout_of(home: &Path, id: &str) -> PathBuf {
+    home.join(format!(
+        ".codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-{id}.jsonl"
+    ))
+}
+
 /// A session running outside Sheepy (a terminal app's): the agent at
 /// `program` with `args`, in a machine's environment. Ended when dropped,
 /// if nothing ended it, and no longer listed on its machine
@@ -178,6 +183,23 @@ struct Outside(std::process::Child, PathBuf);
 
 impl Outside {
     fn start(home: &Path, program: &Path, args: &[&str]) -> Outside {
+        Outside::holding(home, program, args, &[])
+    }
+
+    /// Codex running conversation `id`, with its log open, as Codex keeps
+    /// it (lib.rs `RESUMERS`).
+    fn codex(home: &Path, args: &[&str], id: &str) -> Outside {
+        let log = rollout_of(home, id);
+        Outside::holding(
+            home,
+            &home.join("bin/codex"),
+            args,
+            &[log.to_str().unwrap()],
+        )
+    }
+
+    /// The same, listed on its machine with the files `open` open.
+    fn holding(home: &Path, program: &Path, args: &[&str], open: &[&str]) -> Outside {
         // In `home`'s environment, which may be a machine's, not this thread's.
         let child = fake::command(program)
             .args(args)
@@ -195,7 +217,7 @@ impl Outside {
             std::thread::sleep(Duration::from_millis(5));
         }
         let line = format!("{} {}", program.display(), args.join(" "));
-        list_running(home, outside.pid(), &line);
+        list_running(home, outside.pid(), &line, open);
         outside
     }
 
@@ -219,19 +241,17 @@ impl Drop for Outside {
 
 /// Process `pid`, which this test started and which runs, listed on
 /// `home`'s machine (`fake::add_process`) as this account's, running
-/// `line`, with its real start time: what the look for copies reads of it,
-/// and what STOP checks it against.
-fn list_running(home: &Path, pid: u64, line: &str) {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
-    let start = stat
-        .rsplit(") ")
-        .next()
-        .unwrap()
-        .split(' ')
-        .nth(19)
-        .unwrap();
+/// `line`, with the files `open` open: what the look for copies reads of
+/// it. On Linux with its real start time, which STOP checks it against;
+/// on macOS neither reads one.
+fn list_running(home: &Path, pid: u64, line: &str, open: &[&str]) {
     let mut listed = fake::Process::new(fake::my_uid(), pid, 1, line);
-    listed.start = start.parse().unwrap();
+    listed.open = open;
+    if cfg!(target_os = "linux") {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let start = stat.rsplit(") ").next().unwrap().split(' ').nth(19);
+        listed.start = start.unwrap().parse().unwrap();
+    }
     fake::add_process(home, &listed);
 }
 
@@ -483,7 +503,7 @@ async fn a_codex_session_on_a_machine_is_continued_in_sheepys_chat() {
     let m = herdr.home();
     agents_in(&m);
     let codex = m.join("bin/codex");
-    let mut outside = Outside::start(&m, &codex, &["resume", TID]);
+    let mut outside = Outside::codex(&m, &["resume", TID], TID);
     let address = take_over_of(Some("vps"), &outside, "codex", TID, &m.join("w")).await;
     assert_eq!(address.as_deref(), Ok("vps/t1"));
     assert_eq!(gave_up(), Vec::<String>::new());
@@ -785,7 +805,10 @@ async fn an_agent_that_quits_as_the_chat_starts_goes_on_in_a_terminal_at_once() 
             "claude" => (SID, ["--resume", SID]),
             _ => (TID, ["resume", TID]),
         };
-        let outside = Outside::start(&m, &m.join("bin").join(agent), &args);
+        let outside = match agent {
+            "claude" => Outside::start(&m, &m.join("bin/claude"), &args),
+            _ => Outside::codex(&m, &args, TID),
+        };
         let r = take_over_of(Some("vps"), &outside, agent, session, &m.join("w")).await;
         assert_eq!(r.as_deref(), Ok("vps/t2"), "{agent}: in a terminal");
         let run = herdr.calls().into_iter().find(|c| c[0] == "run").unwrap();
@@ -827,8 +850,12 @@ async fn a_conversation_the_agent_cant_resume_shows_its_words_at_once() {
             ),
         };
         // It ran before its log went: a process to take over. Claude Code
-        // keeps a record of the session it runs; Codex none.
-        let outside = Outside::start(&home, &home.join("bin").join(agent), &[]);
+        // keeps a record of the session it runs; Codex none, but the log
+        // open, gone since.
+        let outside = match agent {
+            "claude" => Outside::start(&home, &home.join("bin/claude"), &[]),
+            _ => Outside::codex(&home, &[], session),
+        };
         if agent == "claude" {
             let pid = outside.pid();
             home.write(
@@ -2063,7 +2090,12 @@ async fn an_agent_in_a_terminal_of_its_own_is_taken_over() {
     let herdr = Herdr::with_terminals("");
     let (t, pid) = claude_in_a_terminal(&home).await;
     let claude = home.join("bin/claude");
-    list_running(&home, pid, &format!("{} --resume {SID}", claude.display()));
+    list_running(
+        &home,
+        pid,
+        &format!("{} --resume {SID}", claude.display()),
+        &[],
+    );
     let r = take_over_timed(
         &mut timing::Clock::new(),
         None,
@@ -2694,6 +2726,7 @@ async fn a_take_over_of_a_pid_another_program_has_now_ends_nothing() {
         &home,
         pid,
         &format!("sh -c sleep editor {}", notes.display()),
+        &[],
     );
     let r = take_over_timed(
         &mut timing::Clock::new(),
@@ -2708,14 +2741,37 @@ async fn a_take_over_of_a_pid_another_program_has_now_ends_nothing() {
     assert_eq!(
         r,
         Err(format!(
-            "Sheepy can't tell whether process {pid} on this computer still runs it, so it was \
-             left running there: refresh the list, then take it over again."
+            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+             left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
         ))
     );
     assert!(editor.try_wait().unwrap().is_none(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
     let _ = editor.kill();
     let _ = editor.wait();
+}
+
+/// A Codex that hasn't the conversation's log open isn't confirmed to run
+/// it, whatever its command line names: /new inside it goes on with
+/// another (pr-79-round8.md, defect 1). Nothing is ended or started, and
+/// the person reads how to go on.
+#[tokio::test]
+async fn a_take_over_of_a_codex_without_its_log_open_ends_nothing() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/codex"), &["resume", TID]);
+    let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
+    let pid = outside.pid();
+    assert_eq!(
+        r,
+        Err(format!(
+            "Sheepy can't confirm that process {pid} on this computer still runs it, so it was \
+             left running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
+        ))
+    );
+    assert!(outside.running(), "left running");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
 }
 
 /// Taking over one copy of the conversation while another copy runs: the
