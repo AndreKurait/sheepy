@@ -997,6 +997,24 @@ test("Codex: /compact while a sub-agent's question is listed still waits on the 
   assert.deepEqual(settled(states.at(-1)), idle(2));
 });
 
+test("Codex: a Stop before Codex has answered the turn/start stops that turn once Codex names it, or leaves nothing behind when it's refused", async () => {
+  const stopped = { stopped: (s) => s.stopped };
+  const stop = { c: "interrupt", when: (s) => s.state === "working" };
+  const [answered, refused] = await Promise.all([
+    run("codex", [[gate("stopped"), "reply", turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")]], [send(), stop], { gates: stopped }),
+    // Its name, said in the next turn, says that turn runs; a Stop left over would stop it.
+    run("codex", [[gate("stopped"), "refuse"], [turn("main", "T2"), note("thread/name/updated", { threadId: "main", threadName: "Next" }), turn("main", "T2", "completed")]],
+      [send(), stop, { ...send("again"), when: (s) => s.state === "idle" && s.stopped }], { gates: stopped }),
+  ]);
+  assert.deepEqual(settled(answered.states.find((s) => s.stopped) ?? {}), { ...idle(0), state: "working", stopped: true }, "stopped as the person pressed Stop");
+  assert.deepEqual(answered.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
+  assert.deepEqual(trail(answered.events), ["status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(answered.states.at(-1)), idle(1, { stopped: true }));
+  assert.deepEqual(refused.requests.filter((r) => r.method === "turn/interrupt"), [], "the refused turn never started; the next isn't stopped");
+  assert.deepEqual(trail(refused.events), ["status idle", "status working", `error ${REFUSED}`, "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(refused.states.at(-1)), idle(1));
+});
+
 test("Codex: a turn it ends as interrupted is a stopped one, though no Stop came from here", async () => {
   const { states, events, requests } = await run("codex", [[turn("main", "T1"), turn("main", "T1", "interrupted")]], [send()]);
   assert.deepEqual(trail(events), ["status idle", "status working", "status idle"], "not an error");

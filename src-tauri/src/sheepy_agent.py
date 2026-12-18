@@ -709,11 +709,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     thread = [None]
     turn = [None]  # the turn in progress
     starting = [False]  # a turn/start sent that Codex hasn't answered yet
+    stop_asked = [False]  # a Stop pressed while a turn starts: sent once Codex names the turn
     queue = []     # messages sent while a turn starts or runs: the next turns'
-    # turn, starting and queue are changed by the reader (a turn's start and
-    # end) and by the person's messages, on two threads: each change is under
-    # queue_lock, so a message sent as a turn ends is either started at once or
-    # queued before the reader looks for the next one. Never held while
+    # turn, starting, stop_asked and queue are changed by the reader (a turn's
+    # start and end) and by the person's messages, on two threads: each change
+    # is under queue_lock, so a message sent as a turn ends is either started at
+    # once or queued before the reader looks for the next one. Never held while
     # writing to Codex, nor with asks_lock.
     queue_lock = threading.Lock()
     settings = {"model": model, "effort": effort}
@@ -805,11 +806,20 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         start_turn(text, images)
         queued()
 
+    def interrupt(turn_id):
+        request("turn/interrupt", {"threadId": thread[0], "turnId": turn_id})
+
     def began(turn_id):
-        """A turn of its own runs: Codex answered the turn/start, or said turn/started."""
+        """A turn of its own runs: Codex answered the turn/start, or said
+        turn/started. A Stop pressed before Codex named it stops it now."""
         with queue_lock:
             turn[0] = turn_id or turn[0]
             starting[0] = False
+            stopping = turn[0] if stop_asked[0] else None
+            if stopping:
+                stop_asked[0] = False
+        if stopping:
+            interrupt(stopping)
 
     def read():
         for line in p.stdout:
@@ -846,10 +856,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     h.emit("error", text=text)
                     if what in ("turn/start", "thread/compact/start"):
                         # A turn it won't start: what it's doing without it,
-                        # and the next queued message's turn.
+                        # and the next queued message's turn. A Stop pressed
+                        # for it has nothing left to stop.
                         if what == "turn/start":
                             with queue_lock:
                                 starting[0] = False
+                                stop_asked[0] = False
                         with asks_lock:
                             h.set(state=now())
                         next_turn()
@@ -1019,9 +1031,15 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     result = {"decision": cmd.get("decision") or ("accept" if cmd.get("behavior") == "allow" else "decline")}
                 write({"jsonrpc": "2.0", "id": rid, "result": result})
             elif c == "interrupt":
-                if thread[0] and turn[0]:
+                # A turn Codex has yet to name is stopped once it does (began).
+                with queue_lock:
+                    running = turn[0]
+                    stop_asked[0] = running is None and starting[0]
+                    stopping = running is not None or stop_asked[0]
+                if stopping:
                     h.set(stopped=True)
-                    request("turn/interrupt", {"threadId": thread[0], "turnId": turn[0]})
+                if running:
+                    interrupt(running)
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
