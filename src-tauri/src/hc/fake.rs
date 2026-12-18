@@ -303,10 +303,22 @@ exec /bin/sh -c "$p$c" "$@"
 /// see the programs other tests running beside it started. But the listing
 /// Sheepy's look for another copy of a conversation reads on macOS
 /// (`PROCESS_LIST`, lib.rs `RESUMERS`) is the test's own (`processes`), so
-/// no test's answer depends on what else runs.
+/// no test's answer depends on what else runs; nor the age of a process
+/// the test states (`ps -o etime= -p <pid>`, `Process::began`).
 const PS: &str = r#"#!/bin/sh
 if [ "$*" = "-ww -A -o pid= -o ppid= -o uid= -o args=" ]; then
   exec cat "$HOME/.harness/processes"
+fi
+began=$HOME/.harness/proc/${4-}/began
+if [ "${1-} ${2-} ${3-}" = "-o etime= -p" ] && [ -f "$began" ]; then
+  [ -f "$HOME/.harness/ps-takes" ] && sleep "$(cat "$HOME/.harness/ps-takes")"
+  # Its age as ps tells it, [[dd-]hh:]mm:ss.
+  exec awk -v t="$(cat "$began")" -v now="$(date +%s)" 'BEGIN {
+    s = now - t; d = int(s / 86400); s -= d * 86400
+    h = int(s / 3600); s -= h * 3600; m = int(s / 60); s -= m * 60
+    if (d) printf "%d-%02d:%02d:%02d\n", d, h, m, s
+    else if (h) printf "%02d:%02d:%02d\n", h, m, s
+    else printf "%02d:%02d\n", m, s }'
 fi
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
@@ -328,29 +340,31 @@ done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
 
-/// `lsof` on a test machine. Of every file a process the test states has
-/// open (`lsof -p <pid> -Fn`, no `-d`), the ones the test states
-/// (`Process::open`), as lsof prints them: `p<pid>`, then `f<fd>` and
-/// `n<path>` for each. Anything else is the system's lsof, if it has one
-/// (agents.py's `-a -d cwd`, which reads where a process works).
+/// `lsof` on a test machine, which answers only what the test states and
+/// never asks the system's, so no test reads the computer's processes. Of
+/// a process the test states (`lsof -p <pid> -Fn`): the files it has open
+/// (`Process::open`), as lsof prints them, `p<pid>`, then `f<fd>` and
+/// `n<path>` for each; with `-d cwd` (agents.py, where it works), its
+/// folder (`Process::cwd`). Anything else fails, saying why.
 const LSOF: &str = r#"#!/bin/sh
 pid= prev= only=
 for a in "$@"; do
   [ "$prev" = -p ] && pid=$a
-  [ "$a" = -d ] && only=yes
+  [ "$prev" = -d ] && only=$a
   prev=$a
 done
 dir=$HOME/.harness/proc/$pid
-if [ -z "$pid" ] || [ -n "$only" ] || [ ! -d "$dir" ]; then
-  for real in /usr/bin/lsof /usr/sbin/lsof /bin/lsof /sbin/lsof; do
-    [ -x "$real" ] && exec "$real" "$@"
-  done
-  exit 1
-fi
-printf 'p%s\n' "$pid"
-for fd in "$dir"/fd/*; do
-  [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
-done
+no() { echo "lsof (the test harness's): $*" >&2; exit 1; }
+[ -n "$pid" ] && [ -d "$dir" ] || no "process ${pid:-?} isn't one the test states"
+case $only in
+'') printf 'p%s\n' "$pid"
+    for fd in "$dir"/fd/*; do
+      [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
+    done ;;
+cwd) [ -L "$dir/cwd" ] || no "process $pid's folder isn't stated"
+    printf 'p%s\nfcwd\nn%s\n' "$pid" "$(readlink "$dir/cwd")" ;;
+*) no "-d $only isn't answered" ;;
+esac
 exit 0
 "#;
 
@@ -365,6 +379,12 @@ if [ "$*" = -s ] && [ -f "$HOME/.harness/os" ]; then exec cat "$HOME/.harness/os
 for real in /bin/uname /usr/bin/uname; do [ -x "$real" ] && exec "$real" "$@"; done
 exit 127
 "#;
+
+/// From now on, `home`'s machine's `ps` takes `secs` seconds to tell a
+/// process's age (`Process::began`).
+pub fn ps_takes(home: &Path, secs: u64) {
+    std::fs::write(home.join(".harness/ps-takes"), secs.to_string()).unwrap();
+}
 
 /// From now on, `home`'s machine says its system is `os` (`uname -s`:
 /// "Linux", "Darwin").
@@ -388,6 +408,12 @@ pub struct Process<'a> {
     /// The files it has open (Linux's /proc/<pid>/fd, and what `lsof`
     /// answers of it), by path: they needn't be there.
     pub open: &'a [&'a str],
+    /// When it started, in seconds since 1970, for its age as `ps -o
+    /// etime=` tells it (macOS); else ps tells none.
+    pub began: Option<u64>,
+    /// The folder it works in (its /proc/<pid>/cwd, and what `lsof -d cwd`
+    /// answers of it), if the test states one.
+    pub cwd: Option<&'a str>,
 }
 
 impl<'a> Process<'a> {
@@ -402,6 +428,8 @@ impl<'a> Process<'a> {
             start: 1000 + pid,
             zombie: false,
             open: &[],
+            began: None,
+            cwd: None,
         }
     }
 }
@@ -492,6 +520,12 @@ fn write_process(proc: &Path, p: &Process) -> String {
     std::fs::create_dir_all(&fd).unwrap();
     for (n, path) in p.open.iter().enumerate() {
         std::os::unix::fs::symlink(path, fd.join((n + 3).to_string())).unwrap();
+    }
+    if let Some(began) = p.began {
+        std::fs::write(dir.join("began"), began.to_string()).unwrap();
+    }
+    if let Some(cwd) = p.cwd {
+        std::os::unix::fs::symlink(cwd, dir.join("cwd")).unwrap();
     }
     line
 }
@@ -2105,14 +2139,16 @@ mod tests {
     }
 
     /// `lsof` on a test machine answers the files the test states for its
-    /// processes, and passes anything else (where one works, `-d cwd`) to
-    /// the system's, if any.
+    /// processes, and where one works (`-d cwd`); anything else fails,
+    /// saying why, and never reaches the system's lsof, which reads the
+    /// computer's processes (pr-79-round9.md, defect 9).
     #[test]
-    fn lsof_answers_the_files_a_test_states() {
+    fn lsof_answers_only_what_a_test_states() {
         let home = Home::new();
         let mut p = Process::new(my_uid(), 40, 1, "codex");
         p.open = &["/h/a.jsonl", "/h/b b.md"];
-        processes(&home, &[p]);
+        p.cwd = Some("/h/w");
+        processes(&home, &[p, Process::new(my_uid(), 42, 1, "codex")]);
         let lsof = |args: &[&str]| {
             let out = command(home.join(".harness/bin/lsof"))
                 .args(args)
@@ -2120,20 +2156,46 @@ mod tests {
                 .unwrap();
             (
                 String::from_utf8_lossy(&out.stdout).to_string(),
+                String::from_utf8_lossy(&out.stderr).to_string(),
                 out.status.code(),
             )
         };
         assert_eq!(
             lsof(&["-w", "-p", "40", "-Fn"]),
-            ("p40\nf3\nn/h/a.jsonl\nf4\nn/h/b b.md\n".into(), Some(0))
+            (
+                "p40\nf3\nn/h/a.jsonl\nf4\nn/h/b b.md\n".into(),
+                String::new(),
+                Some(0)
+            )
         );
-        let real = ["/usr/bin/lsof", "/usr/sbin/lsof", "/bin/lsof", "/sbin/lsof"]
-            .iter()
-            .any(|p| Path::new(p).is_file());
-        if !real {
-            assert_eq!(lsof(&["-p", "41", "-Fn"]), (String::new(), Some(1)));
-            assert_eq!(lsof(&["-a", "-d", "cwd", "-p", "40", "-Fn"]).1, Some(1));
-        }
+        assert_eq!(
+            lsof(&["-a", "-d", "cwd", "-p", "40", "-Fn"]),
+            ("p40\nfcwd\nn/h/w\n".into(), String::new(), Some(0))
+        );
+        let refused = |why: &str| {
+            (
+                String::new(),
+                format!("lsof (the test harness's): {why}\n"),
+                Some(1),
+            )
+        };
+        let this_one = std::process::id().to_string();
+        assert_eq!(
+            lsof(&["-p", &this_one, "-Fn"]),
+            refused(&format!("process {this_one} isn't one the test states"))
+        );
+        assert_eq!(
+            lsof(&["-Fn"]),
+            refused("process ? isn't one the test states")
+        );
+        assert_eq!(
+            lsof(&["-a", "-d", "cwd", "-p", "42", "-Fn"]),
+            refused("process 42's folder isn't stated")
+        );
+        assert_eq!(
+            lsof(&["-d", "txt", "-p", "40"]),
+            refused("-d txt isn't answered")
+        );
     }
 
     /// A process this test run didn't start is invisible to what a test

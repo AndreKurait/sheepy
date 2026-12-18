@@ -168,6 +168,12 @@ fn agents_in(home: &Path) {
     .unwrap();
 }
 
+/// Codex's writer lock of conversation `id` in `home`, which a Codex that
+/// has it loaded holds open.
+fn lock_of(home: &Path, id: &str) -> PathBuf {
+    home.join(format!(".codex/thread-writer-locks/{id}.lock"))
+}
+
 /// Where Codex keeps the log of conversation `id` in `home`.
 fn rollout_of(home: &Path, id: &str) -> PathBuf {
     home.join(format!(
@@ -186,15 +192,15 @@ impl Outside {
         Outside::holding(home, program, args, &[])
     }
 
-    /// Codex running conversation `id`, with its log open, as Codex keeps
-    /// it (lib.rs `RESUMERS`).
+    /// Codex running conversation `id` itself, with its writer lock and
+    /// log open, as Codex keeps them (lib.rs `RESUMERS`).
     fn codex(home: &Path, args: &[&str], id: &str) -> Outside {
-        let log = rollout_of(home, id);
+        let (lock, log) = (lock_of(home, id), rollout_of(home, id));
         Outside::holding(
             home,
             &home.join("bin/codex"),
             args,
-            &[log.to_str().unwrap()],
+            &[lock.to_str().unwrap(), log.to_str().unwrap()],
         )
     }
 
@@ -247,6 +253,9 @@ impl Drop for Outside {
 fn list_running(home: &Path, pid: u64, line: &str, open: &[&str]) {
     let mut listed = fake::Process::new(fake::my_uid(), pid, 1, line);
     listed.open = open;
+    // Where `Outside` starts it.
+    let cwd = home.join("w");
+    listed.cwd = cwd.to_str();
     if cfg!(target_os = "linux") {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
         let start = stat.rsplit(") ").next().unwrap().split(' ').nth(19);
@@ -2772,6 +2781,89 @@ async fn a_take_over_of_a_codex_without_its_log_open_ends_nothing() {
     );
     assert!(outside.running(), "left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
+}
+
+/// Codex's shared background server, of this account, with conversation
+/// `id` loaded (its writer lock open), as Codex starts it
+/// (app-server-daemon/src/backend/pid.rs:401-413 at rust-v0.179.0): only
+/// listed, as Sheepy never ends it.
+fn shared_server_with(home: &Path, id: &str) {
+    let lock = lock_of(home, id);
+    let open = [lock.to_str().unwrap()];
+    let codex = format!(
+        "{} app-server --listen unix:// --analytics-default-enabled",
+        home.join("bin/codex").display()
+    );
+    let mut server = fake::Process::new(fake::my_uid(), 4900, 1, &codex);
+    server.open = &open;
+    fake::add_process(home, &server);
+}
+
+/// A Codex in its terminal whose conversation Codex's shared background
+/// server runs (Codex's default: the terminal's `codex` only shows it)
+/// isn't ended, nor is the server; the person reads why, and what works
+/// (pr-79-round9.md, defect 1).
+#[tokio::test]
+async fn a_take_over_of_a_codex_its_shared_server_runs_ends_nothing() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/codex"), &["resume", TID]);
+    shared_server_with(&home, TID);
+    let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
+    assert_eq!(
+        r,
+        Err(
+            "It runs in Codex's shared background server on this computer, which runs all of \
+             Codex's conversations there, so Sheepy can't end just this one, and it was left \
+             running there: quit it in its terminal (/quit), then resume it from Archived (⌘⇧F). \
+             Codex lets go of it a minute after it's quit, or after the answer it's writing \
+             ends, so if it still has it, try again in a minute."
+                .to_string()
+        )
+    );
+    assert!(outside.running(), "left running");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
+}
+
+/// A Codex that runs another conversation besides this one (/new or
+/// /resume Y in it, this one still loaded) isn't ended for it: that would
+/// end the other (pr-79-round9.md, defect 2). One that runs only this
+/// conversation's sub-agents besides is taken over.
+#[tokio::test]
+async fn a_take_over_of_a_codex_that_runs_another_conversation_too_ends_nothing() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let other = "019b0000-0000-7000-8000-00000000000b";
+    let (own_lock, own_log) = (lock_of(&home, TID), rollout_of(&home, TID));
+    let (other_lock, other_log) = (lock_of(&home, other), rollout_of(&home, other));
+    std::fs::write(&other_log, "{\"type\":\"session_meta\",\"payload\":{}}\n").unwrap();
+    let open = [&own_lock, &own_log, &other_lock, &other_log].map(|p| p.to_str().unwrap());
+    let codex = home.join("bin/codex");
+    let mut outside = Outside::holding(&home, &codex, &["resume", TID], &open);
+    let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
+    let pid = outside.pid();
+    assert_eq!(
+        r,
+        Err(format!(
+            "Process {pid} on this computer runs other Codex conversations besides this one \
+             (after /new or /resume in it), so Sheepy can't end just this one, and it was left \
+             running there: quit it where it runs, then resume it from Archived (⌘⇧F)."
+        ))
+    );
+    assert!(outside.running(), "left running");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
+    drop(outside);
+    // The other its sub-agent.
+    let spawned = format!(
+        "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{other}\",\"parent_thread_id\":\"{TID}\"}}}}\n"
+    );
+    std::fs::write(&other_log, spawned).unwrap();
+    let mut outside = Outside::holding(&home, &codex, &["resume", TID], &open);
+    let r = take_over_of(None, &outside, "codex", TID, &home.join("w")).await;
+    assert!(r.is_ok(), "{r:?}");
+    assert!(!outside.running(), "taken over");
 }
 
 /// Taking over one copy of the conversation while another copy runs: the
