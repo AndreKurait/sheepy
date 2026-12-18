@@ -163,16 +163,65 @@ impl Drop for LocalChild {
     }
 }
 
-/// Runs an installer (made with `local_command`), waiting at most `limit`:
-/// what it printed, or None when the time ran out. Either way it runs to
-/// its end: ended halfway, an installer can leave an app removed and not
-/// yet replaced. So it's never ended, and it writes to files, not to pipes
-/// that would close (and end it at its next line) once Sheepy stops
-/// reading.
+/// How an installer's run went: what it printed, or why it couldn't be run
+/// or read.
+type InstallerResult = Result<std::process::Output, String>;
+
+/// An installer's run, as it goes: None until it ends.
+type InstallerRun = tokio::sync::watch::Receiver<Option<InstallerResult>>;
+
+/// The installers running, by name and home, and those that ended with no
+/// one yet told how.
+static INSTALLERS: std::sync::Mutex<std::collections::BTreeMap<(String, PathBuf), InstallerRun>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Runs the installer `name` (`cmd`, made with `local_command`), waiting at
+/// most `limit`: what it printed, or None when the time ran out. Either way
+/// it runs to its end: ended halfway, an installer can leave an app
+/// removed and not yet replaced. So it's never ended, it writes to files,
+/// not to pipes that would close (and end it at its next line) once Sheepy
+/// stops reading, and only one runs at a time: asked again while one Sheepy
+/// stopped waiting for still runs, or ended with no one told, this waits
+/// for that one and gives its result instead of running `cmd` beside it.
 pub async fn installer_output(
+    name: &str,
     cmd: &mut Command,
     limit: std::time::Duration,
-) -> std::io::Result<Option<std::process::Output>> {
+) -> Result<Option<std::process::Output>, String> {
+    let installers = || {
+        INSTALLERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let key = (name.to_string(), home().unwrap_or_default());
+    let mut run = {
+        let mut running = installers();
+        match running.get(&key) {
+            Some(run) => run.clone(),
+            None => {
+                let run = start_installer(name, cmd).map_err(|e| e.to_string())?;
+                running.insert(key.clone(), run.clone());
+                run
+            }
+        }
+    };
+    let Ok(ended) = tokio::time::timeout(limit, run.wait_for(Option::is_some)).await else {
+        return Ok(None);
+    };
+    let result = ended.map(|r| (*r).clone().expect("it ended"));
+    // Told now: the next call runs it again.
+    let mut running = installers();
+    if running.get(&key).is_some_and(|r| r.same_channel(&run)) {
+        running.remove(&key);
+    }
+    result
+        .map_err(|_| format!("Sheepy lost track of the {name}"))?
+        .map(Some)
+}
+
+/// Starts the installer `name` with its output going to files of its own,
+/// kept until it ends.
+fn start_installer(name: &str, cmd: &mut Command) -> std::io::Result<InstallerRun> {
     let dir = PrivateDir::new("sheepy-installer")?;
     let (out, err) = (dir.join("out"), dir.join("err"));
     let mut child = cmd
@@ -180,15 +229,25 @@ pub async fn installer_output(
         .stderr(std::fs::File::create(&err)?)
         .kill_on_drop(false)
         .spawn()?;
-    // Dropped on a timeout, `child` leaves it running; tokio reaps it.
-    let Ok(status) = tokio::time::timeout(limit, child.wait()).await else {
-        return Ok(None);
-    };
-    Ok(Some(std::process::Output {
-        status: status?,
-        stdout: std::fs::read(out)?,
-        stderr: std::fs::read(err)?,
-    }))
+    let (tell, run) = tokio::sync::watch::channel(None);
+    let name = name.to_string();
+    tokio::spawn(async move {
+        let read = |status| -> std::io::Result<std::process::Output> {
+            Ok(std::process::Output {
+                status,
+                stdout: std::fs::read(&out)?,
+                stderr: std::fs::read(&err)?,
+            })
+        };
+        let result = child.wait().await.and_then(read).map_err(|e| e.to_string());
+        match &result {
+            Ok(out) => log::info!("the {name} ended: {}", out.status),
+            Err(e) => log::warn!("the {name}: {e}"),
+        }
+        drop(dir);
+        let _ = tell.send(Some(result));
+    });
+    Ok(run)
 }
 
 /// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
@@ -842,6 +901,7 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
         );
         let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
         let late = installer_output(
+            "test installer",
             local_command("sh")
                 .args(["-c", &script])
                 .stdin(Stdio::null()),
@@ -863,6 +923,7 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
         );
         // In time, what it said comes back.
         let said = installer_output(
+            "another test installer",
             local_command("sh")
                 .args(["-c", "echo out; echo err >&2; exit 3"])
                 .stdin(Stdio::null()),
@@ -879,6 +940,42 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
             ),
             (Some(3), &b"out\n"[..], &b"err\n"[..])
         );
+    }
+
+    /// Asked for again while one it gave up on still runs, Sheepy waits for
+    /// that one and gives its result, running no second one beside it (two
+    /// at once could each remove the app the other put in place). Once
+    /// that result is given, the next ask runs it again.
+    #[tokio::test]
+    async fn an_installer_still_running_is_waited_for_not_run_again() {
+        let home = fake::Home::new();
+        home.write(
+            "downloads/install.sh",
+            r#"n=$(($(cat "$HOME/runs" 2>/dev/null || echo 0) + 1)); echo $n > "$HOME/runs"
+until [ -e "$HOME/go" ]; do sleep 0.05; done
+echo "run $n installed""#,
+        );
+        let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
+        let install = || {
+            let mut cmd = local_command("sh");
+            cmd.args(["-c", &script]).stdin(Stdio::null());
+            cmd
+        };
+        let ask = |limit| {
+            let mut cmd = install();
+            async move { installer_output("test installer", &mut cmd, limit).await }
+        };
+        // It waits for "go", so it can't end in time.
+        let given_up = ask(std::time::Duration::from_millis(100)).await.unwrap();
+        assert!(given_up.is_none(), "{given_up:?}");
+        std::fs::write(home.join("go"), "").unwrap();
+        let said = |out: Option<std::process::Output>| {
+            String::from_utf8(out.expect("in time").stdout).unwrap()
+        };
+        let long = std::time::Duration::from_secs(600);
+        assert_eq!(said(ask(long).await.unwrap()), "run 1 installed\n");
+        assert_eq!(said(ask(long).await.unwrap()), "run 2 installed\n");
+        assert_eq!(std::fs::read_to_string(home.join("runs")).unwrap(), "2\n");
     }
 
     #[test]

@@ -43,8 +43,9 @@ const ENCONTRA_FIND: &str = r#"for s in "$HOME/.local/bin/encontra" "$(command -
 done
 exit 1"#;
 
-/// How long Sheepy waits for an installer before saying it took too long.
-/// The installer itself still runs to its end (`hc::installer_output`).
+/// How long Sheepy waits for an installer before saying it's taking long.
+/// The installer itself still runs to its end, and asking again waits for
+/// it and tells how it went (`hc::installer_output`).
 const INSTALLER_LIMIT: Duration = Duration::from_secs(300);
 
 /// Where a download comes from: `url`. In tests, the fake home's
@@ -97,6 +98,7 @@ pub async fn install_herdr_core() -> Result<String, String> {
     let installer = download(HERDR_CORE_INSTALLER, "herdr-core-install.sh");
     let script = format!("curl -fsSL {installer} | sh");
     let out = hc::installer_output(
+        "herdr-core installer",
         hc::local_command("sh")
             .args(["-c", &script])
             .stdin(std::process::Stdio::null()),
@@ -104,7 +106,10 @@ pub async fn install_herdr_core() -> Result<String, String> {
     )
     .await
     .map_err(|e| format!("couldn't run the herdr-core installer: {e}"))?
-    .ok_or("the herdr-core installer took longer than 5 minutes")?;
+    .ok_or(
+        "the herdr-core installer is taking longer than 5 minutes. It's still finishing \
+         in the background: try again to see how it went.",
+    )?;
     let said = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -517,6 +522,7 @@ pub async fn install_update() -> Result<String, String> {
     let installer = download(INSTALLER, "sheepy-install.sh");
     let script = format!("curl -fsSL {installer} | sh");
     let out = hc::installer_output(
+        "update",
         hc::local_command("sh")
             .args(["-c", &script])
             .env("SHEEPY_NO_OPEN", "1")
@@ -524,9 +530,11 @@ pub async fn install_update() -> Result<String, String> {
             .stdin(std::process::Stdio::null()),
         INSTALLER_LIMIT,
     )
-    .await
-    .map_err(|e| e.to_string())?
-    .ok_or("the update took longer than 5 minutes")?;
+    .await?
+    .ok_or(
+        "the update is taking longer than 5 minutes. It's still finishing in the \
+         background: try again to see how it went.",
+    )?;
     if !out.status.success() {
         let said = String::from_utf8_lossy(&out.stderr);
         return Err(said
