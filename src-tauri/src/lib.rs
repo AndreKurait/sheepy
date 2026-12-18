@@ -2468,6 +2468,33 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         assert_eq!(herdr.calls().len(), 1);
     }
 
+    /// A stand-in machine runs its programs on this computer, so a program
+    /// it finds outside a test's folders counts as not found, as here,
+    /// whatever its `.profile` puts on PATH: no test runs a real `codex`.
+    #[tokio::test]
+    async fn a_stand_in_machine_finds_no_program_outside_the_tests_folders() {
+        let _home = hc::fake::Home::new();
+        let herdr = hc::fake::Herdr::machine("");
+        // A folder like /usr/bin: not a test's own.
+        let system = hc::PrivateDir::new_in(&std::env::temp_dir(), "sheepy-not-a-test").unwrap();
+        let ran = system.join("ran");
+        hc::fake::write_program(
+            &system.join("codex"),
+            &format!(
+                "#!/bin/sh\necho \"$0 $*\" >> {}\necho '{{\"models\": [{{\"slug\": \"the-real-codex\", \"visibility\": \"list\"}}]}}'\n",
+                hc::fake::quote(ran.to_str().unwrap())
+            ),
+        );
+        std::fs::write(
+            herdr.home().join(".profile"),
+            format!("PATH={}:$PATH\n", system.display()),
+        )
+        .unwrap();
+        assert_eq!(find_program(Some("vps"), "codex").await, None);
+        let models = codex_models(Some("vps".into())).await;
+        assert!(!ran.exists(), "it ran: {models:?}");
+    }
+
     #[test]
     fn program_paths_for_each_agent() {
         assert_eq!(

@@ -28,7 +28,9 @@
 //!   nothing can find, or `kill`, any other); and an `ssh` that reads only
 //!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
 //!   system's `/etc/profile`. A program `find_program` finds on this
-//!   computer outside a test's folder counts as not found.
+//!   computer outside a test's folder counts as not found, and so does one
+//!   a stand-in machine (`Herdr::machine`, which runs here) finds, whatever
+//!   its `.profile` says.
 //! - Downloads come from `file://<home>/downloads/<name>`, never the
 //!   internet: `herdr-core-install.sh` (herdr-core's installer, run with
 //!   `sh`), `encontra/` (a release: `encontra-<target>.tar.gz` and its
@@ -382,6 +384,15 @@ type Slot = &'static std::thread::LocalKey<Registry>;
 thread_local! {
     static HOMES: Registry = const { Registry(RefCell::new(Vec::new())) };
     static HERDRS: Registry = const { Registry(RefCell::new(Vec::new())) };
+    /// The stand-ins among `HERDRS` that play a machine (`Herdr::machine`).
+    static MACHINES: Registry = const { Registry(RefCell::new(Vec::new())) };
+}
+
+/// Whether the stand-in answering now plays a machine (`Herdr::machine`),
+/// whose programs run on this computer, so its paths are this computer's.
+pub fn stand_in_runs_here() -> bool {
+    let newest = HERDRS.with(|r| r.0.borrow().last().map(|e| e.path.clone()));
+    newest.is_some_and(|herdr| MACHINES.with(|r| r.0.borrow().iter().any(|e| e.path == herdr)))
 }
 
 fn newest(slot: Slot) -> Option<PathBuf> {
@@ -542,6 +553,8 @@ impl AsRef<Path> for Home {
 #[must_use = "the stand-in is gone as soon as this is dropped"]
 pub struct Herdr {
     // Unregistered before its folder goes.
+    /// In `MACHINES` too, for one that plays a machine.
+    machine: Option<Registered>,
     registered: Registered,
     folder: Folder,
     /// Whether the test asked what it got.
@@ -559,6 +572,7 @@ impl Herdr {
         let program = folder.join("herdr-core");
         write_program(&program, &format!("{}{script}\n", preamble(&folder)));
         Herdr {
+            machine: None,
             registered: Registered::new(&HERDRS, program),
             folder,
             asked: Cell::new(false),
@@ -594,7 +608,7 @@ impl Herdr {
         } else {
             others.to_string()
         };
-        Herdr::new(&format!(
+        let mut herdr = Herdr::new(&format!(
             r#"if [ "$1" = exec ]; then
   shift; json=0
   while [ $# -gt 0 ]; do
@@ -614,7 +628,9 @@ impl Herdr {
 fi
 {others}"#,
             ms = answer::MS,
-        ))
+        ));
+        herdr.machine = Some(Registered::new(&MACHINES, herdr.folder.join("herdr-core")));
+        herdr
     }
 
     /// A stand-in that gives `answer` to every call.

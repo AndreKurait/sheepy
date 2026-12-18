@@ -36,11 +36,12 @@ pub fn home() -> Option<PathBuf> {
 
 /// Whether Sheepy may use a program it found at `path` on `on` (None: this
 /// computer): always. In tests, one on this computer only inside a test's
-/// own folder, so no test runs a real agent; another machine's paths are
-/// its own, as in production.
+/// own folder, so no test runs a real agent. That includes a stand-in
+/// machine (`fake::Herdr::machine`), which runs its programs here; another
+/// machine's paths are its own, as in production.
 pub fn program_allowed(on: Option<&str>, path: &str) -> bool {
     #[cfg(test)]
-    return on.is_some() || fake::is_test_path(path);
+    return (on.is_some() && !fake::stand_in_runs_here()) || fake::is_test_path(path);
     #[cfg(not(test))]
     {
         let _ = (on, path);
