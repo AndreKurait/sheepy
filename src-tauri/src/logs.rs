@@ -378,17 +378,19 @@ pub fn unfollow(follows: &Follows, id: &str) {
 
 /// How soon a follow reads again: a plain tail's wait between reads (and
 /// for a file that isn't there yet), and the first wait before retrying a
-/// read that failed, in seconds (it then backs off).
+/// read that failed, in seconds (it then backs off), waited by `rest`.
 #[derive(Clone, Copy)]
 struct Pace {
     poll: std::time::Duration,
     retry: u64,
+    rest: fn(std::time::Duration) -> tokio::time::Sleep,
 }
 
 impl Pace {
     const LIVE: Pace = Pace {
         poll: std::time::Duration::from_secs(2),
         retry: 3,
+        rest: tokio::time::sleep,
     };
 }
 
@@ -434,13 +436,13 @@ async fn read_log(
                 emit(
                     json!({ "id": id, "error": p.get("error").cloned().unwrap_or(json!("can't read the log")) }),
                 );
-                tokio::time::sleep(backoff.next_wait()).await;
+                (pace.rest)(backoff.next_wait()).await;
                 continue;
             }
             Ok(None) => return plain_tail(&emit, id, on, file, pace).await,
             Err(e) => {
                 emit(json!({ "id": id, "error": e }));
-                tokio::time::sleep(backoff.next_wait()).await;
+                (pace.rest)(backoff.next_wait()).await;
                 continue;
             }
         };
@@ -478,11 +480,11 @@ async fn read_log(
                         .and_then(|f| f.get("error").cloned())
                         .unwrap_or(json!("can't follow the log"));
                     emit(json!({ "id": id, "error": e }));
-                    tokio::time::sleep(backoff.next_wait()).await;
+                    (pace.rest)(backoff.next_wait()).await;
                 }
                 Err(e) => {
                     emit(json!({ "id": id, "error": e }));
-                    tokio::time::sleep(backoff.next_wait()).await;
+                    (pace.rest)(backoff.next_wait()).await;
                 }
             }
         }
@@ -993,7 +995,64 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
     const NOW: Pace = Pace {
         poll: std::time::Duration::ZERO,
         retry: 0,
+        rest: tokio::time::sleep,
     };
+
+    thread_local! {
+        /// The retry waits a follow asked for on this thread, in seconds.
+        static WAITS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// A retry's wait, noted and not waited.
+    fn noted(wait: std::time::Duration) -> tokio::time::Sleep {
+        WAITS.with(|w| w.borrow_mut().push(wait.as_secs()));
+        tokio::time::sleep(std::time::Duration::ZERO)
+    }
+
+    #[tokio::test]
+    async fn retries_wait_less_again_after_a_read_that_works() {
+        let herdr = fake::Herdr::machine("");
+        let busy = ("", "encontra: busy\n", 2);
+        encontra(
+            &herdr.home(),
+            &[
+                busy,
+                busy,
+                (
+                    r#"{"from":0,"to":10,"size":10,"lines":[{"at":0,"line":"L1"}]}"#,
+                    "",
+                    0,
+                ),
+                busy,
+                busy,
+                (
+                    r#"{"from":10,"to":10,"size":10,"lines":[],"reset":false}"#,
+                    "",
+                    0,
+                ),
+                busy,
+            ],
+        );
+        let pace = Pace {
+            retry: 3,
+            rest: noted,
+            ..NOW
+        };
+        let send = |_: Value| {};
+        let reading = std::pin::pin!(read_log(
+            &send,
+            "t4",
+            Some("vps"),
+            "/srv/s.jsonl",
+            false,
+            pace
+        ));
+        let waits = || WAITS.with(|w| w.borrow().clone());
+        until(reading, || waits().len() >= 5).await;
+        // Doubling from 3 s, and from 3 s again after the first page and
+        // after a follow that worked.
+        assert_eq!(waits(), [3, 6, 3, 6, 3]);
+    }
 
     /// Runs `reading` (which never ends by itself) until `done` holds,
     /// checked after each step it takes; a minute at most.
@@ -1436,14 +1495,24 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
     }
 
+    /// herdr-core's error for a machine over ssh it can't reach: `cannot
+    /// reach <target>: <ssh's last words>`, with its hint (herdr-core's
+    /// crates/herdr-core/src/machines.rs:285-292, from :415-416).
+    const UNREACHABLE: &str =
+        "cannot reach vps: ssh: connect to host vps port 22: Connection refused";
+    const SSH_HINT: &str =
+        "check that `ssh vps` logs in without a password prompt (keys or an agent)";
+
+    fn unreachable() -> Answer {
+        Answer::error(Kind::Unreachable, UNREACHABLE, SSH_HINT)
+    }
+
     #[tokio::test]
     async fn a_model_agents_py_cant_be_asked_for_is_none() {
         // MODELS finds no model for 4242 and nothing for 77; agents.py then
         // can't be reached: what MODELS found stands.
-        let herdr = answering_in_turn(&[
-            Exec::exited(0, "4242\t\t\t\n", "").answer(),
-            Answer::error(Kind::Unreachable, "can't reach vps: ssh exited 255", ""),
-        ]);
+        let herdr =
+            answering_in_turn(&[Exec::exited(0, "4242\t\t\t\n", "").answer(), unreachable()]);
         assert_eq!(
             models(Some("vps"), &[4242, 77]).await.unwrap(),
             vec![ModelOf {
@@ -1467,11 +1536,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         let file = "/srv/rollout.jsonl";
         let herdr = answering_in_turn(&[
             Exec::exited(0, "4\n", "").answer(),
-            Answer::error(
-                Kind::Unreachable,
-                "can't reach vps: ssh exited 255",
-                "is it on?",
-            ),
+            unreachable(),
             Exec::exited(0, "one\n", "").answer(),
             Exec::exited(0, "", "").answer(),
         ]);
@@ -1484,7 +1549,7 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         assert_eq!(
             got.take(),
             [
-                json!({"id": "t3", "error": "can't reach vps: ssh exited 255; is it on?"}),
+                json!({"id": "t3", "error": format!("{UNREACHABLE}; {SSH_HINT}")}),
                 json!({"id": "t3", "first": true, "lines": [{"at": 0, "line": "one"}], "from": 0, "to": 4, "truncated": false}),
             ]
         );
