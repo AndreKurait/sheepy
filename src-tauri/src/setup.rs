@@ -151,8 +151,8 @@ pub async fn install_encontra(on: Option<&str>) -> Result<String, String> {
 /// encontra for a machine that can't download it: fetched and checked here,
 /// then written there through herdr-core (its stdin), into ~/.local/bin.
 async fn push_encontra(machine: &str) -> Result<String, String> {
-    let dir = std::env::temp_dir().join(format!("sheepy-encontra-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
+    let dir = hc::private_temp_dir("sheepy-encontra")
+        .map_err(|e| format!("couldn't make a folder to download encontra into: {e}"))?;
     let fetch = r#"set -u
 d=$2
 curl -fsSL "$1/encontra-x86_64-unknown-linux-musl.tar.gz" -o "$d/e.tgz" && curl -fsSL "$1/encontra-x86_64-unknown-linux-musl.tar.gz.sha256" -o "$d/e.sha" || exit 6
@@ -161,13 +161,15 @@ want=$(awk '{print $1}' "$d/e.sha"); have=$(shasum -a 256 < "$d/e.tgz" | awk '{p
 tar -xzf "$d/e.tgz" -C "$d" encontra"#;
     let dir_s = dir.to_string_lossy().to_string();
     let releases = download(ENCONTRA_RELEASES, "encontra");
-    let got = hc::sh(None, fetch, &[&releases, &dir_s], 180).await?;
-    let result = if got.code != 0 {
-        Err(format!(
-            "couldn't download encontra for {machine} here either ({})",
-            got.code
-        ))
-    } else {
+    // Whatever happens, the folder goes after.
+    let result = async {
+        let got = hc::sh(None, fetch, &[&releases, &dir_s], 180).await?;
+        if got.code != 0 {
+            return Err(format!(
+                "couldn't download encontra for {machine} here either ({})",
+                got.code
+            ));
+        }
         let bytes = std::fs::read(dir.join("encontra")).map_err(|e| e.to_string())?;
         let write = r#"mkdir -p "$HOME/.local/bin" && cat > "$HOME/.local/bin/encontra.new" && chmod 755 "$HOME/.local/bin/encontra.new" && mv -f "$HOME/.local/bin/encontra.new" "$HOME/.local/bin/encontra""#;
         let code = hc::exec_with_input(machine, &["sh", "-c", write], &bytes, 180).await?;
@@ -177,7 +179,8 @@ tar -xzf "$d/e.tgz" -C "$d" encontra"#;
         } else {
             Err(format!("couldn't write encontra on {machine}"))
         }
-    };
+    }
+    .await;
     let _ = std::fs::remove_dir_all(&dir);
     result
 }
@@ -309,6 +312,69 @@ mod tests {
             latest_release().await.unwrap_err(),
             "couldn't reach GitHub",
             "no release file: no GitHub"
+        );
+    }
+
+    /// Sending encontra to two machines at once, neither of which can
+    /// download it: each send fetches into a folder of its own, so neither
+    /// removes the other's download halfway through.
+    #[tokio::test]
+    async fn encontra_sent_to_two_machines_at_once_reaches_both() {
+        use hc::fake::answer::Exec;
+        let home = hc::fake::Home::new();
+        let release = home.join("downloads/encontra");
+        let program = "#!/bin/sh\necho sent\n";
+        home.write("downloads/encontra/encontra", program);
+        let tgz = release.join("encontra-x86_64-unknown-linux-musl.tar.gz");
+        let made = hc::fake::command("tar")
+            .arg("-czf")
+            .arg(&tgz)
+            .arg("-C")
+            .arg(&release)
+            .arg("encontra")
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let sum = hc::fake::command("shasum")
+            .args(["-a", "256"])
+            .arg(&tgz)
+            .output()
+            .unwrap();
+        let mut sha = tgz.into_os_string();
+        sha.push(".sha256");
+        std::fs::write(sha, sum.stdout).unwrap();
+        // The machine can't download it (6); writing what it's sent works.
+        let herdr = hc::fake::Herdr::new(&format!(
+            r#"case "$2" in --json) {} ;; *) {} ;; esac"#,
+            Exec::exited(6, "couldn't download encontra\n", "")
+                .answer()
+                .script(),
+            Exec::exited(0, "", "").raw().script()
+        ));
+        // A name anyone could guess (it was `sheepy-encontra-<pid>`) taken
+        // by something else first: not used.
+        let guessed = std::env::temp_dir().join(format!("sheepy-encontra-{}", std::process::id()));
+        std::fs::write(&guessed, "someone else's").unwrap();
+        let first = install_encontra(Some("a")).await;
+        std::fs::remove_file(&guessed).unwrap();
+        assert_eq!(first.as_deref(), Ok("encontra is installed on a"));
+        for _ in 0..40 {
+            let (a, b) = tokio::join!(install_encontra(Some("a")), install_encontra(Some("b")));
+            assert_eq!(
+                (a.as_deref(), b.as_deref()),
+                (
+                    Ok("encontra is installed on a"),
+                    Ok("encontra is installed on b")
+                )
+            );
+        }
+        let calls = herdr.calls();
+        assert_eq!(calls.len(), 162);
+        let sent: Vec<usize> = (0..calls.len()).filter(|&i| calls[i][1] == "-i").collect();
+        assert_eq!(sent.len(), 81);
+        assert!(
+            sent.iter()
+                .all(|&i| herdr.stdin(i).as_deref() == Some(program.as_bytes()))
         );
     }
 

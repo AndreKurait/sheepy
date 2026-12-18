@@ -64,6 +64,32 @@ pub fn core_command() -> Command {
     Command::new(bin())
 }
 
+/// A new folder in the temporary folder, `<prefix>-<random>`, that only this
+/// user can enter (0700): made new, never one that was there, as `mkdtemp`
+/// does, so no other call or program shares it. The caller removes it.
+pub fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::hash::BuildHasher;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const TRIES: usize = 100;
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..TRIES {
+        // RandomState's keys are random, and differ for each one made.
+        let name = std::collections::hash_map::RandomState::new()
+            .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        let path = base.join(format!("{prefix}-{name:016x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => return made.map(|()| path),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no new folder name in {}", base.display()),
+    ))
+}
+
 /// The test harness: a fake home and a herdr-core stand-in (see its docs).
 #[cfg(test)]
 pub mod fake;

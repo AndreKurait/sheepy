@@ -218,6 +218,10 @@ const SSH: &str = r#"#!/bin/sh
 exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@"
 "#;
 
+/// How a test's own folder is named in the temporary folder:
+/// `sheepy-test-<random>`.
+const TEST_FOLDER: &str = "sheepy-test";
+
 /// Whether `path` is inside a test's own folder (a fake home, a stand-in's,
 /// a `Folder`). In tests, a program found anywhere else counts as not
 /// found, so no test runs a real `claude` or `codex`.
@@ -227,7 +231,7 @@ pub fn is_test_path(path: &str) -> bool {
         .ok()
         .and_then(|rest| rest.components().next())
         .and_then(|first| first.as_os_str().to_str())
-        .is_some_and(|name| name.starts_with("sheepy-test-"))
+        .is_some_and(|name| name.starts_with(&format!("{TEST_FOLDER}-")))
 }
 
 /// Where a download named `name` comes from in tests: the fake home's
@@ -332,22 +336,10 @@ pub struct Folder {
 
 impl Folder {
     pub fn new() -> Folder {
-        use std::hash::BuildHasher;
-        use std::os::unix::fs::DirBuilderExt;
-        static MADE: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        for _ in 0..100 {
-            // RandomState's keys are random per instance.
-            let name = std::collections::hash_map::RandomState::new()
-                .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
-            let path = base.join(format!("sheepy-test-{name:016x}"));
-            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Folder { path },
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => panic!("can't make a test folder in {}: {e}", base.display()),
-            }
+        match crate::hc::private_temp_dir(TEST_FOLDER) {
+            Ok(path) => Folder { path },
+            Err(e) => panic!("can't make a test folder: {e}"),
         }
-        panic!("no new test folder name in {}", base.display())
     }
 
     pub fn path(&self) -> &Path {
