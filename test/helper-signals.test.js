@@ -852,6 +852,38 @@ test("Codex: a message queued before the person stopped the turn is new work whe
   assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "go" }], [{ type: "text", text: "next" }]]);
 });
 
+// Codex's schema: an MCP server's question carries a turnId only "if
+// app-server could correlate one" (McpServerElicitationRequestParams).
+const elicitation = (id) => ask(id, "mcpServer/elicitation/request", { threadId: "main", turnId: null, serverName: "auth", mode: "url",
+  message: "Sign in to auth", url: "https://auth.example/sign-in", elicitationId: "e1", _meta: null });
+const answers = (requests) => requests.filter((r) => "result" in r && !("method" in r));
+
+test("Codex: a turn's end withdraws only the questions that turn asked; an MCP server's question with no turn stays answerable", async () => {
+  const { states, events, requests } = await run("codex", [[
+    turn("main", "T1"), approval(6, "make deploy"), elicitation(7), gate("both"), turn("main", "T1", "completed"), "answer",
+  ]], [send(), { c: "answer", id: 7, behavior: "allow", result: { action: "accept", content: null }, when: (s) => s.state === "waiting" && s.turns === 1 }],
+  { gates: { both: (s) => s.asks.length === 2 } });
+  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 7, text: "Sign in to auth" }] },
+    "the turn's own approval went with it; the MCP server's question is still listed");
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask 6", "status waiting", "ask 7", "asked 6 cancelled", "asked 7", "status idle"]);
+  assert.deepEqual(answers(requests), [{ jsonrpc: "2.0", id: 7, result: { action: "accept", content: null } }], "the person's answer reached it");
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
+test("Codex: a sub-agent's turn end withdraws its questions too: idle once the main turn is over, working while it runs", async () => {
+  const waiting = (s) => s.state === "waiting";
+  const [afterMain, duringMain] = await Promise.all([
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("main", "T1", "completed"), gate("pause"),
+      turn("sub-1", "S1", "completed")]], [send()], { gates: { waiting, pause: (s) => s.turns === 1 } }),
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("sub-1", "S1", "completed"), gate("subDone"),
+      turn("main", "T1", "completed")]], [send()], { gates: { waiting, subDone: (s) => s.background.length === 0 && s.asks.length === 0 } }),
+  ]);
+  assert.deepEqual(settled(afterMain.states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] });
+  assert.deepEqual(trail(afterMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status idle"]);
+  assert.deepEqual(trail(duringMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status working", "status idle"]);
+  for (const { states } of [afterMain, duringMain]) assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
 test("Codex: /compact while a sub-agent's question is listed still waits on the person", async () => {
   const { states, events, requests } = await run("codex", [
     [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],

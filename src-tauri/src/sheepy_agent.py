@@ -694,7 +694,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     out_lock = threading.Lock()
     seq = [0]
     pending = {}  # our request id -> what it was
-    asks = {}     # Codex's request id -> (method, the thread that asks)
+    asks = {}     # Codex's request id -> (method, the turn that asks; None when Codex doesn't say)
     thread = [None]
     turn = [None]  # the turn in progress
     queue = []     # messages sent while a turn runs: the next turn's
@@ -712,6 +712,24 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     def asking(**fields):
         """The questions it's waiting on into the state, oldest first, with `fields`. Under asks_lock."""
         h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts], **fields)
+
+    def now():
+        """What it's doing: waiting while it lists a question, else working
+        while a turn of its own runs, else idle. Under asks_lock."""
+        return "waiting" if texts else "working" if turn[0] else "idle"
+
+    def withdraw(ended):
+        """A turn's end withdraws the questions that turn asked, whichever
+        thread's turn it is: Codex may never say so (serverRequest/resolved).
+        One it didn't tie to a turn stays answerable (an MCP server's
+        question may outlive the turn). True when any went. Under asks_lock."""
+        if not ended:
+            return False
+        gone = [rid for rid, (_, asked_in) in asks.items() if rid in texts and asked_in == ended]
+        for rid in gone:
+            del asks[rid], texts[rid]
+            h.emit("asked", id=rid, cancelled=True)
+        return bool(gone)
 
     def busy(**fields):
         """A turn of its own runs: working, or waiting while it lists a question
@@ -777,7 +795,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     # A question it goes on without an answer to isn't blocking.
                     blocking = not (method == "item/tool/requestUserInput" and par.get("isBlocking") is False)
                     with asks_lock:
-                        asks[m["id"]] = (method, par.get("threadId"))
+                        asks[m["id"]] = (method, par.get("turnId"))
                         h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                                reason=par.get("reason"), blocking=blocking)
                         if blocking:
@@ -852,7 +870,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     others[par["threadId"]] = int(time.time() * 1000)
                 else:
                     others.pop(par["threadId"], None)
-                h.set(background=[{"kind": "agent", "since": at} for at in others.values()])
+                with asks_lock:
+                    fields = {}
+                    # Its questions go with its turn, as the main turn's do.
+                    if method == "turn/completed" and withdraw((par.get("turn") or {}).get("id")):
+                        fields["state"] = now()
+                    asking(background=[{"kind": "agent", "since": at} for at in others.values()], **fields)
                 continue
             if method == "turn/started":
                 turn[0] = (par.get("turn") or {}).get("id") or turn[0]
@@ -865,12 +888,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
                 with asks_lock:
-                    # The questions this turn asked go with it (Codex says so
-                    # after, as serverRequest/resolved); a sub-agent's still waits.
-                    for rid in [rid for rid, (_, at) in asks.items() if rid in texts and at in (None, thread[0])]:
-                        del asks[rid], texts[rid]
-                        h.emit("asked", id=rid, cancelled=True)
-                    asking(state="waiting" if texts else "idle", turns=h.state.get("turns", 0) + 1)
+                    # The questions this turn asked go with it; a sub-agent's
+                    # still waits, and so does one with no turn.
+                    withdraw(t.get("id"))
+                    asking(state=now(), turns=h.state.get("turns", 0) + 1)
                 next_turn()
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
@@ -881,7 +902,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         texts.pop(rid, None)
                         h.emit("asked", id=rid, cancelled=True)
                         settled = h.state["state"] == "waiting" and not texts
-                        asking(**({"state": "working" if turn[0] else "idle"} if settled else {}))
+                        asking(**({"state": now()} if settled else {}))
             elif method == "thread/name/updated":
                 h.set(title=par.get("threadName") or par.get("name"))
             elif method == "error" and not par.get("willRetry"):
@@ -941,7 +962,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     if method is not None:
                         texts.pop(rid, None)
                         h.emit("asked", id=rid, behavior=cmd.get("behavior"))
-                        asking(state="waiting" if texts else "working" if turn[0] else "idle", input_at=int(time.time() * 1000))
+                        asking(state=now(), input_at=int(time.time() * 1000))
                 if method is None:
                     h.emit("error", text="that question was already answered")
                     continue
