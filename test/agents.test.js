@@ -460,6 +460,7 @@ test("locate: \"resume\" after other words, Codex's options or a prompt's, can't
   // ps shows a prompt with the word "resume" in it the same way.
   const none = [
     ["-m o3 resume Checkout timeout fix", ["a"], "options, then a session's name"],
+    ["--search resume Checkout timeout fix", ["a"], "a flag without a value (codex-rs/tui/src/cli.rs:91-92), then a name"],
     ["--profile work resume", [], "options, then Codex's picker"],
     ["-c model=o3 resume Review", ["b"], "options, then a name"],
     ["fix the resume flow", [], "a prompt with the word in it"],
