@@ -31,9 +31,9 @@ Both agents run under Sheepy's helper, which already speaks their protocols: Cla
 | | Claude Code | Codex |
 |---|---|---|
 | Needs you | `control_request` `can_use_tool` (e.g. AskUserQuestion arrives with `requires_user_interaction: true` and the full question) | `item/commandExecution\|fileChange\|permissions/requestApproval`, `item/tool/requestUserInput`, `mcpServer/elicitation/request` |
-| Withdrawn | `control_cancel_request` | `serverRequest/resolved` (also sent when the turn ends) |
+| Withdrawn | `control_cancel_request` | `serverRequest/resolved`, or the end of the turn that asked it (its `turnId`, on any thread). An MCP server's question with no `turnId` stays until it's answered or resolved |
 | Truly idle | `session_state_changed: idle` with an empty `background_tasks_changed` set | the main thread's `turn/completed` with nothing queued and no sub-agent's turn running (other threads' turns are its sub-agents) |
-| Failed | `result` with `is_error`, except the `error_during_execution` that ends a turn the person stopped | `turn/completed` status `failed`, `error` with `willRetry: false` |
+| Failed | `result` with `is_error`, except the `error_during_execution` that ends a turn the person stopped (a Stop between turns stops none) | `turn/completed` status `failed`, `error` with `willRetry: false` |
 
 Two facts shape the design:
 - **Claude Code only sends `session_state_changed` when `CLAUDE_CODE_SDK_READS_SESSION_STATE=1` is set** (the Agent SDK sets it, and so does Sheepy's helper). Its typings call that event's `idle` the authoritative end of a turn. Without it, `result` is all there is, and it fires at each pause.
