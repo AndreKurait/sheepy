@@ -19,6 +19,8 @@ import glob, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
+# A Codex session's id (Codex's are UUIDs), as `codex resume <id>` and its index hold it.
+SESSION_ID = r"[0-9A-Za-z-]{16,}"
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -89,7 +91,7 @@ def locate(root):
         args = run("ps", "-o", "args=", "-p", str(pid)).strip()
         if not args or not os.path.basename(args.split()[0]).startswith("codex"):
             continue
-        m = re.search(r"\bresume\s+([0-9A-Za-z-]{16,})", args)
+        m = re.search(r"\bresume\s+(%s)" % SESSION_ID, args)
         if m:
             hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1)))
             if hits:
@@ -97,47 +99,66 @@ def locate(root):
         words = args.split()
         if len(words) > 1 and words[1] == "resume":
             # `codex resume <name>`: a session resumed goes on writing the log it
-            # began, so the log begun when this process started isn't its own.
-            # Its log only when its name is one session's; else none.
+            # began. Its log only when its name is one session's and no other log
+            # could be this process's; else none, and no process under it is asked
+            # (a command Codex runs could take another session's log by its start).
             rest = " ".join(words[2:])
             if not rest or rest.startswith("-"):
-                continue  # --last or the picker: which one isn't on its command line
+                return None  # --last or the picker: which one isn't on its command line
             ids = codex_named(rest)
-            if len(ids) > 1:
-                continue
+            if ids is None or len(ids) > 1:
+                return None
             if ids:
-                hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % ids.pop()))
-                if hits:
-                    return max(hits, key=os.path.getmtime)
-                continue
+                return named_log(ids.pop(), pid)
             # No session has that name, so Codex wouldn't be running it: a prompt
             # that begins with "resume" (ps shows it without quotes).
-        elapsed = run("ps", "-o", "etime=", "-p", str(pid))
-        if not elapsed.strip():
-            continue
-        start = time.time() - seconds(elapsed)
-        cwd = cwd_of(pid)
-        best = None
-        for path in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
-            try:
-                if os.path.getmtime(path) < start - 120:
-                    continue
-            except OSError:
-                continue
-            meta = meta_of(path)
-            if not meta:
-                continue
-            if cwd and meta.get("cwd") and os.path.realpath(meta["cwd"]) != cwd:
-                continue
-            t = when(meta.get("timestamp"))
-            if t is None or t < start - 60 or t > start + 600:
-                continue
-            gap = abs(t - start)
-            if best is None or gap < best[0]:
-                best = (gap, path)
-        if best:
-            return best[1]
+        own = begun_with(pid)
+        if own:
+            return own
     return None
+
+
+def named_log(session, pid):
+    """The log of the session Codex process `pid` resumed by its name, or None:
+    a new Codex's prompt can begin with "resume <that name>", and ps shows it
+    the same way, so a log begun as `pid` started, in its folder, makes it
+    one that can't be told."""
+    hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % session))
+    if not hits:
+        return None
+    new = begun_with(pid)
+    if new and new not in hits:
+        return None
+    return max(hits, key=os.path.getmtime)
+
+
+def begun_with(pid):
+    """A new Codex's log: the one in process `pid`'s folder that began closest
+    to when it did, or None."""
+    elapsed = run("ps", "-o", "etime=", "-p", str(pid))
+    if not elapsed.strip():
+        return None
+    start = time.time() - seconds(elapsed)
+    cwd = cwd_of(pid)
+    best = None
+    for path in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
+        try:
+            if os.path.getmtime(path) < start - 120:
+                continue
+        except OSError:
+            continue
+        meta = meta_of(path)
+        if not meta:
+            continue
+        if cwd and meta.get("cwd") and os.path.realpath(meta["cwd"]) != cwd:
+            continue
+        t = when(meta.get("timestamp"))
+        if t is None or t < start - 60 or t > start + 600:
+            continue
+        gap = abs(t - start)
+        if best is None or gap < best[0]:
+            best = (gap, path)
+    return best[1] if best else None
 
 
 def latest_turn(path):
@@ -293,13 +314,16 @@ def codex_named(text):
     is what follows `resume` on its command line: each session one of whose
     names (Codex keeps every name it gives a session in its session index,
     and the latest in its database's threads.name) is `text` or its first
-    words, since ps shows the name and any prompt after it as one line."""
-    ids = set()
+    words, since ps shows the name and any prompt after it as one line.
+    None when that can't be told: an entry with such a name has no session's
+    id, or no name matched but Codex's database, which could hold one, can't
+    be read."""
+    found = []
 
     def take(sid, name):
         name = " ".join(str(name or "").split())
-        if sid and name and (text == name or text.startswith(name + " ")):
-            ids.add(sid)
+        if name and (text == name or text.startswith(name + " ")):
+            found.append(sid)
     try:
         with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
             for line in f:
@@ -320,8 +344,12 @@ def codex_named(text):
                 take(sid, name)
             con.close()
         except Exception:
-            pass
-    return ids
+            # Locked, damaged, or an SQLite before 3.8 (Codex's indexes need it).
+            if not found:
+                return None
+    if not all(isinstance(sid, str) and re.fullmatch(SESSION_ID, sid) for sid in found):
+        return None
+    return set(found)
 
 
 def codex_names():
