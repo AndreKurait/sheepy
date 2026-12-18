@@ -106,7 +106,7 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   writeFileSync(program + ".script", JSON.stringify(scripts));
   chmodSync(program, 0o755);
   const home = join(dir, "agent");
-  const p = spawn("python3", [HELPER, home, agent, dir, program], { stdio: "ignore" });
+  const p = spawn("python3", [HELPER, home, agent, dir, program], { stdio: "ignore", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
   const states = [];
   let last = "";
   const look = () => {
