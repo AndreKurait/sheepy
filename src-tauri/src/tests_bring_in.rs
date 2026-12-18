@@ -461,6 +461,36 @@ async fn a_session_that_ignores_sigterm_is_left_running_and_said() {
     assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
 }
 
+/// "Continue in Sheepy" twice at once (a double click, two windows): one
+/// session in Sheepy, not two agents writing to the same conversation.
+#[tokio::test]
+async fn a_second_take_over_at_once_starts_no_second_session() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let w = home.join("w");
+    let (a, b) = tokio::join!(
+        take_over_of(None, &outside, "claude", SID, &w),
+        take_over_of(None, &outside, "claude", SID, &w)
+    );
+    let mut got = [a, b];
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            Ok("t1".to_string()),
+            Err("Sheepy is already continuing this conversation".to_string())
+        ]
+    );
+    let runs: Vec<_> = herdr
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == "run")
+        .collect();
+    assert_eq!(runs.len(), 1, "one start: {runs:?}");
+}
+
 /// A retry once the first take-over is done (its process is gone): the
 /// conversation is open in Sheepy already, so nothing else starts.
 #[tokio::test]

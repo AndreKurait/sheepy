@@ -1074,6 +1074,7 @@ async fn take_over_timed(
     if pid < 2 {
         return Err("not a process".into());
     }
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     can_take_over(machine.as_deref(), kind, &session, &cwd).await?;
     clock.step("look");
     let pid_s = pid.to_string();
@@ -1130,6 +1131,48 @@ async fn can_take_over(
         ));
     }
     Ok(())
+}
+
+/// A conversation being moved into Sheepy, by machine and id, for as long
+/// as this is kept: a second move of it meanwhile (a double click, another
+/// window) is refused, rather than two agents writing to it.
+struct Moving(String);
+
+/// The conversations being moved, for the whole app. In tests, for the
+/// test's thread only: tests running at once move the same conversation
+/// ids, each on a machine of its own.
+fn moving<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static MOVING: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+            std::sync::OnceLock::new();
+        f(&mut MOVING.get_or_init(Default::default).lock().unwrap())
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static MOVING: std::cell::RefCell<std::collections::HashSet<String>> =
+                Default::default();
+        }
+        MOVING.with(|m| f(&mut m.borrow_mut()))
+    }
+}
+
+impl Moving {
+    fn start(machine: Option<&str>, session: &str) -> Result<Moving, String> {
+        let id = format!("{}\u{0}{session}", machine.unwrap_or(""));
+        if !moving(|m| m.insert(id.clone())) {
+            return Err("Sheepy is already continuing this conversation".into());
+        }
+        Ok(Moving(id))
+    }
+}
+
+impl Drop for Moving {
+    fn drop(&mut self) {
+        let id = &self.0;
+        moving(|m| m.remove(id));
+    }
 }
 
 /// Where Sheepy writes its log./// Where Sheepy writes its log.
