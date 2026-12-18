@@ -27,11 +27,23 @@ test("CI runs on every pull request, every push to main, and when a release call
   assert.match(ci, /group: ci-\$\{\{ github\.workflow \}\}-\$\{\{ github\.ref \}\}/);
 });
 
-test("CI runs every suite: types, logic, window, the build; Rust format, lint, tests", () => {
+test("CI runs every suite and holds what they cover to a floor: types, logic, window, the build; Rust format, lint, tests", () => {
   const window = job(ci, "window");
-  for (const step of ["npm ci", "npm run typecheck", "npm run test:logic", "npm run test:ui", "npm run build"]) assert.ok(window.includes(`run: ${step}`), step);
+  for (const step of ["npm ci", "npm run typecheck", "npm run coverage", "npm run build"]) assert.ok(window.includes(`run: ${step}`), step);
+  // The screen tests, then scripts/coverage.mjs, which runs the logic tests (test/*.test.js) and checks the floors.
+  assert.equal(scripts.coverage, "vitest run --coverage && node scripts/coverage.mjs");
+  assert.ok(window.indexOf("python3-coverage") >= 0 && window.indexOf("python3-coverage") < window.indexOf("run: npm run coverage"), "the helper's Python is measured too");
   const rust = job(ci, "rust");
-  for (const step of ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked"]) assert.ok(rust.includes(`run: ${step}`), step);
+  for (const step of ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]) assert.ok(rust.includes(`run: ${step}`), step);
+  assert.match(rust, /components: .*llvm-tools-preview/);
+  assert.match(rust, /tool: cargo-llvm-cov/);
+  // The tests run once, measured, and the floor is checked on the lcov they write (production lines only).
+  const [, lcov] = rust.match(/- working-directory: src-tauri\n {8}run: cargo llvm-cov --locked --lcov --output-path (\S+)\n/) ?? [];
+  assert.ok(lcov, "the Rust tests, measured");
+  assert.ok(rust.includes(`run: node scripts/rust-coverage.mjs src-tauri/${lcov}`), "the Rust floor, on that lcov");
+  assert.ok(rust.indexOf("rust-coverage.mjs") > rust.indexOf("cargo llvm-cov"));
+  assert.doesNotMatch(rust, /run: cargo test/, "no second, unmeasured run of the tests");
+  assert.doesNotMatch(rust, /--fail-under/, "llvm-cov's own floor counts the tests' lines");
   // `npm run check` (before every commit) runs the same.
   assert.equal(scripts.test, `${scripts["test:logic"]} && ${scripts["test:ui"]}`);
   for (const part of ["npm run typecheck", "npm test", "cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings", "cargo test --locked"]) assert.ok(scripts.check.includes(part), part);

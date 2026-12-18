@@ -46,6 +46,22 @@ unit tests only, so add Rust tests there, not in `src-tauri/tests/`.
 CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.
 
+CI also holds each part to at least 80% of its lines run by the tests, and
+fails below it: the window (`src/`), the helper's Python
+(`src-tauri/src/*.py`) and the Rust side (`src-tauri/src/`). Check a
+change's tests with:
+
+```sh
+npm run coverage   # the screen and logic tests, then the share of lines of src/ and of the helper's Python they run
+cd src-tauri && cargo llvm-cov --locked --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
+```
+
+The floors are in `scripts/coverage.mjs`. The helper's Python is measured
+when `python3 -m coverage` is there (`pip install coverage`). The Rust side
+needs cargo-llvm-cov (`cargo install cargo-llvm-cov`), and counts only
+production lines: those in `#[cfg(test)]` modules are left out
+(`scripts/rust-coverage.mjs`). Test what changed, so the share doesn't drop.
+
 ## Pull requests
 
 - **Add a test with every change**, in `test/` for logic and in `ui-test/`
