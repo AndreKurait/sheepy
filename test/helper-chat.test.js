@@ -212,20 +212,6 @@ function homeWith(t, records) {
   return { home, log: claudeLog(home, records) };
 }
 
-/**
- * The time of the person's last send, once the helper has surely written it:
- * after a later command (one that sends `method`) has reached the agent,
- * since the helper takes commands one at a time.
- */
-async function afterSend(s, method) {
-  const seen = s.requests().filter((r) => (r.method ?? r.request?.subtype) === method).length;
-  await s.command({ c: "mcp" });
-  await s.request(`the ${method} after it`, () => s.requests().filter((r) => (r.method ?? r.request?.subtype) === method).length > seen);
-  const sent = s.state().input_at;
-  assert.ok(sent > 0, "the send's time is in the state");
-  return sent;
-}
-
 test("Claude Code: a new session's id and log come from its init, and a quick model names it from its first message", async (t) => {
   const { home, log } = homeWith(t, firstMessages);
   const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] },
@@ -365,16 +351,13 @@ test("Claude Code: its questions answered as the window answers them: allowed wi
   await s.command({ c: "send", text: "Ship it" });
   await until("the questions in the state", () => s.state()?.asks.length === 3);
   const open = { r2: { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }, r3: { id: "r3", text: "Which registry should it publish to?" } };
-  assert.deepEqual(s.state().asks, [{ id: "r1", text: "Wants to run npm publish" }, open.r2, open.r3]);
-  // Not "waiting" yet: the send that led to the questions sets "working"
-  // after sending the message (sheepy_agent.py:540), and that can come after
-  // the questions (a known race). A later command is a barrier: the helper
-  // takes commands one at a time, so by its request that's done.
-  const sent = await afterSend(s, "mcp_status");
+  // The helper writes the questions and "waiting" into the state together (and the send's
+  // "working" before the message goes), so this is the state once they're listed.
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "r1", text: "Wants to run npm publish" }, open.r2, open.r3] });
   // The window's answers (src/lib/helper.js answerFor): "always" adds the rules Claude Code
   // suggested; an AskUserQuestion's choices go in its input; a deny is just that.
   await s.command({ c: "answer", id: "r1", behavior: "allow", updatedPermissions: rule });
-  await until("the answer's state", () => s.state()?.input_at > sent);
+  await until("the answer's state", () => s.state()?.asks.length === 2);
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [open.r2, open.r3] },
     "one answered, the others still open: waiting");
   const chosen = { ...question, answers: { "Which registry should it publish to?": "npm" } };
@@ -476,8 +459,9 @@ test("Codex: a message sent during a turn waits for the next, and turns take the
     { t: "queue", texts: ["and the docs"] },
     { t: "queue", texts: [] },
   ]);
-  assert.deepEqual(pick(s.state(), ["state", "model", "effort", "title", "turns", "queued"]),
-    { state: "exited", model: "gpt-5.4", effort: "high", title: "Flaky checkout test", turns: 2, queued: 0 });
+  assert.deepEqual(pick(s.state(), ["state", "model", "effort", "title", "turns", "queued", "stopped"]),
+    { state: "exited", model: "gpt-5.4", effort: "high", title: "Flaky checkout test", turns: 2, queued: 0, stopped: false },
+    "the queued message's turn is new work, not stopped");
 });
 
 test("Codex: its questions answered in the shape each kind takes; one answered of several still waits; a failed turn is said", async (t) => {
@@ -502,19 +486,15 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
   await until("four questions in the state", () => s.state()?.asks.length === 4);
-  assert.deepEqual(s.state().asks, [
+  // Written into the state together with "waiting" (and the send's "working" before the turn is asked for).
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
     { id: 90, text: "Edit: cart.js, README.md" },
     { id: 91, text: "Wants to run make deploy" },
     { id: 92, text: "Which team should own it?" },
     { id: 93, text: "Which size?" },
-  ]);
-  // Not "waiting" yet: the send that led to the questions sets "working"
-  // after asking Codex for the turn (sheepy_agent.py:712), and that can come
-  // after the questions (a known race). A later command is a barrier: the
-  // helper takes commands one at a time, so by its request that's done.
-  const sent = await afterSend(s, "mcpServerStatus/list");
+  ] });
   await s.command({ c: "answer", id: 90, behavior: "allow", decision: "acceptForSession" });
-  await until("the answer's state", () => s.state()?.input_at > sent);
+  await until("the answer's state", () => s.state()?.asks.length === 3);
   assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
     { id: 91, text: "Wants to run make deploy" }, { id: 92, text: "Which team should own it?" }, { id: 93, text: "Which size?" },
   ] }, "one answered, three still open: waiting");
