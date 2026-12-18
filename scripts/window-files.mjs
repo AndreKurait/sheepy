@@ -12,7 +12,7 @@ const NOT_WINDOW_FOLDERS = ["test", "ui-test", "scripts", "src-tauri", ".github"
 const CONFIG_EXTENSIONS = ["js", "ts", "mjs", "cjs"];
 
 /** Whether `path` (relative to the repository, with /) is `folder` or inside it. */
-const isIn = (path, folder) => path === folder || path.startsWith(`${folder}/`);
+export const isIn = (path, folder) => path === folder || path.startsWith(`${folder}/`);
 
 /** Whether the folder at `path` (relative to the repository, with /) holds no source: build output, dependencies. */
 function isNotSourceFolder(path) {

@@ -223,18 +223,25 @@ function repository(t, files, links = {}) {
   return root;
 }
 
-const LINKED = "a symbolic link: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+const LINKED = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
 
-test("a symbolic link in the window's folders or among the helper's Python fails, named; in dependencies and build output it doesn't", (t) => {
-  const root = repository(t, { "src/real.js": "", "scripts/x.mjs": "", "src-tauri/src/agents.py": "", "node_modules/pkg/bin.js": "" }, {
+test("a symbolic link to code or a folder in the window's folders or among the helper's Python fails, named; to a doc, or in dependencies and build output, it doesn't", (t) => {
+  const root = repository(t, { "src/real.js": "", "scripts/x.mjs": "", "src-tauri/src/agents.py": "", "node_modules/pkg/bin.js": "", "AGENTS.md": "", "README.md": "", "src/logo.svg": "" }, {
     "src/linked.js": "../scripts/x.mjs",
     "shared": "src",
     "src-tauri/src/helper.py": "agents.py",
     "node_modules/.bin/pkg": "../pkg/bin.js",
     "dist/latest": "..",
     "scripts/alias.mjs": "x.mjs",
+    // Code by its target, or by its own name when its target isn't there.
+    "src/data.json": "../scripts/x.mjs",
+    "src/gone.ts": "missing.ts",
+    // The round-5 review's case: a link to a doc (an agents' convention) or an image hides no code.
+    "CLAUDE.md": "AGENTS.md",
+    "docs/README.md": "../README.md",
+    "src/icon.svg": "logo.svg",
   });
-  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`, `src/linked.js: ${LINKED}`]);
+  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`, `src/data.json: ${LINKED}`, `src/gone.ts: ${LINKED}`, `src/linked.js: ${LINKED}`]);
 });
 
 const SOURCE_MAP = "a source map comment: the coverage tools remap the file through it, so it could fold the file's lines into a few; remove it";
@@ -265,6 +272,7 @@ test("a .map file outside dependencies and build output fails, named", (t) => {
 });
 
 const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
+const SHIPPED_UNLISTED = "the window's build ships this code, but git doesn't list the file (it is ignored, or in a submodule), so no report counts it: commit it, or generate it where git sees it";
 const SHIPPED_UNSEEN = "the window's build ships this virtual module (code a plugin makes, not a file), which neither suite's coverage can count: put the code in a JS or TS file the window imports";
 const INLINE_SCRIPT = "an inline <script> ships code that neither suite's coverage can count: move it into a JS or TS file and load it with <script src=...>";
 
@@ -277,8 +285,10 @@ test("a module the window's build ships that no report counts fails, named: from
     "/r/scripts/shared.mjs", "/r/src-tauri/x.js", "/r/test/fixtures/data.js", "/elsewhere/lib.js", "/r/eslint.config.js", "\0virtual:plugin-code",
     // A worker runs its file as code: one from scripts/ fails, once, by its file.
     "/r/scripts/w.js?worker", "/r/scripts/w.js", "/r/scripts/sw.js?sharedworker", "/r/scripts/u.js?worker&url",
+    // The round-5 review's cases: a ?url script can run (a worklet, import()); a window file git doesn't list isn't counted.
+    "/r/scripts/worklet.js?url", "/r/src/routeTree.gen.ts", "/r/src/vendor/lib/index.js?url",
   ];
-  assert.deepEqual(uncountedShipped(ids, root), [
+  assert.deepEqual(uncountedShipped(ids, root, new Set(["src/main.tsx"])), [
     `../elsewhere/lib.js: ${SHIPPED_UNCOUNTED}`,
     `\\0virtual:plugin-code: ${SHIPPED_UNSEEN}`,
     `eslint.config.js: ${SHIPPED_UNCOUNTED}`,
@@ -286,20 +296,23 @@ test("a module the window's build ships that no report counts fails, named: from
     `scripts/sw.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/u.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/w.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/worklet.js: ${SHIPPED_UNCOUNTED}`,
     `src-tauri/x.js: ${SHIPPED_UNCOUNTED}`,
+    `src/routeTree.gen.ts: ${SHIPPED_UNLISTED}`,
+    `src/vendor/lib/index.js: ${SHIPPED_UNLISTED}`,
     `test/fixtures/data.js: ${SHIPPED_UNCOUNTED}`,
   ]);
 });
 
-test("honest Vite code passes the shipped-module check: ?url, ?raw and ?inline imports, inline CSS, the bundler's helpers, a counted worker", () => {
-  // The round-4 review's cases: none of these is code a test could count.
+test("honest Vite code passes the shipped-module check: ?url of an asset, ?raw and ?inline imports, inline CSS, the bundler's helpers, a counted worker or worklet", () => {
+  // The round-4 review's cases: none of these is code a test could count, or it is counted.
   const ids = [
     "/r/assets/logo.png?url", "/r/docs/usage.md?raw", "/r/src/p.css?inline", "/r/index.html?html-proxy&inline-css&index=0.css",
-    "/r/scripts/notes.js?raw", "/r/scripts/tool.js?url",
+    "/r/scripts/notes.js?raw",
     "\0rolldown_dynamic_import_helper.js", "\0rolldown/runtime.js", "\0vite/dynamic-import-helper.js", "\0vite/wasm-helper.js",
-    "/r/src/w.js?worker", "/r/src/w.js?worker&url", "/r/src/w.js?worker_file&type=module",
+    "/r/src/w.js?worker", "/r/src/w.js?worker&url", "/r/src/w.js?worker_file&type=module", "/r/src/worklet.js?url",
   ];
-  assert.deepEqual(uncountedShipped(ids, "/r"), []);
+  assert.deepEqual(uncountedShipped(ids, "/r", new Set(["src/w.js", "src/worklet.js"])), []);
 });
 
 test("an inline <script> with content in the window's page fails, named, module or classic; a src script, an empty one and <style> don't", () => {
@@ -314,6 +327,36 @@ test("an inline <script> with content in the window's page fails, named, module 
     "<script> </script>", //                                                      8
   ].join("\n");
   assert.deepEqual(inlinePageCode([{ file: "index.html", text: page }]), [`index.html:3: ${INLINE_SCRIPT}`, `index.html:4: ${INLINE_SCRIPT}`]);
+});
+
+const EVENT_HANDLER = "an inline event handler (an on...= attribute) ships code that neither suite's coverage can count: attach it from a JS or TS file with addEventListener";
+
+test("the page scan skips comments and data scripts, and fails code in an event handler or behind a data-src", () => {
+  // The round-5 review's cases.
+  const page = [
+    "<!doctype html>", //                                                                1
+    "<!-- <script>old()</script> -->", //                                               2: commented out
+    '<script type="application/ld+json">{"@type": "WebApplication"}</script>', //         3: data
+    '<script type="importmap">{"imports": {}}</script>', //                              4: data
+    "<script type='application/json' id=boot>{}</script>", //                           5: data
+    '<script data-src="x.js">run()</script>', //                                        6: code: data-src isn't src
+    '<body onload="start()">', //                                                       7: a handler
+    '<button title="a > b" onclick=\'go()\'>Go</button>', //                            8: a handler past a quoted >
+    '<SCRIPT TYPE="text/javascript">x()</SCRIPT>', //                                   9: code, any case
+    '<script type="module" src="/src/main.tsx" onerror="fallback()"></script>', //       10: a handler on a src script
+    "<!--", //                                                                          11: a comment over lines
+    "<script>old()</script>", //                                                        12
+    "-->", //                                                                           13
+    '<style>/* <script>not()</script> */</style>', //                                    14: style text
+    '<p data-onload="x" class="online">', //                                            15: not handlers
+  ].join("\n");
+  assert.deepEqual(inlinePageCode([{ file: "public/splash.html", text: page }]), [
+    `public/splash.html:6: ${INLINE_SCRIPT}`,
+    `public/splash.html:7: ${EVENT_HANDLER}`,
+    `public/splash.html:8: ${EVENT_HANDLER}`,
+    `public/splash.html:9: ${INLINE_SCRIPT}`,
+    `public/splash.html:10: ${EVENT_HANDLER}`,
+  ]);
 });
 
 test("the window's real build reads imports from scripts/, a worker's too, and the page's inline scripts, and they fail; honest forms pass", async (t) => {
@@ -347,6 +390,39 @@ test("the window's real build reads imports from scripts/, a worker's too, and t
   assert.deepEqual(inlinePageCode(builtPages(modules, root)), [`index.html:2: ${INLINE_SCRIPT}`, `index.html:3: ${INLINE_SCRIPT}`]);
 });
 
+test("the window's build ships code git doesn't list, and it fails, named: a gitignored generated file, a submodule's", async (t) => {
+  // The round-5 review's probe: src/logs/ is ignored by .gitignore's unanchored logs/, and src/vendor/lib is a submodule.
+  const root = repository(t, {
+    ".gitignore": "logs/\n",
+    "index.html": '<!doctype html><script type="module" src="/src/main.js"></script>',
+    "src/main.js": 'import { gen } from "./logs/gen.ts";\nimport { vendor } from "./vendor/lib/index.js";\ngen(vendor);\n',
+    "src/logs/gen.ts": "export const gen = (x: unknown) => console.log(x);\n",
+    "src/vendor/lib/index.js": "export const vendor = 1;\n",
+  });
+  const lib = join(root, "src/vendor/lib");
+  git(lib, "init", "-q");
+  git(lib, "add", "index.js");
+  git(lib, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "lib");
+  git(root, "add", "src/vendor/lib");
+  const modules = await buildModules(root, false);
+  assert.deepEqual(uncountedShipped(modules, root), [`src/logs/gen.ts: ${SHIPPED_UNLISTED}`, `src/vendor/lib/index.js: ${SHIPPED_UNLISTED}`]);
+});
+
+test("the window's build ships its public folder's pages and a ?url script; their code fails, named", async (t) => {
+  // The round-5 review's probes: a splash page vite copies from public/, and a worklet loaded by URL.
+  const root = repository(t, {
+    "index.html": '<!doctype html><script type="module" src="/src/main.js"></script>',
+    "src/main.js": 'import worklet from "../scripts/worklet.js?url";\nimport counted from "./paint.js?url";\nCSS.paintWorklet?.addModule(worklet + counted);\n',
+    "src/paint.js": "registerPaint('x', class {});\n",
+    "scripts/worklet.js": "registerProcessor('x', class {});\n",
+    "public/splash.html": '<!doctype html>\n<script>window.SPLASH = 1;</script>\n',
+    "public/favicon.svg": "<svg/>",
+  });
+  const modules = await buildModules(root, false);
+  assert.deepEqual(uncountedShipped(modules, root), [`scripts/worklet.js: ${SHIPPED_UNCOUNTED}`]);
+  assert.deepEqual(inlinePageCode(builtPages(modules, root)), [`public/splash.html:2: ${INLINE_SCRIPT}`]);
+});
+
 test("today's window build ships only code the window's coverage counts", async () => {
   const modules = await buildModules(ROOT);
   assert.deepEqual(uncountedShipped(modules, ROOT), []);
@@ -363,6 +439,24 @@ test("the repository's files are what git lists: tracked and new files, not igno
   writeFileSync(join(nested, "src/App.tsx"), "");
   git(nested, "init", "-q");
   assert.deepEqual(repositoryFiles(root), [".gitignore", "src/App.tsx", "src/new.js"]);
+});
+
+test("a node_modules, linked or not, and cargo's home inside the checkout aren't the repository's files", (t) => {
+  // The round-5 review's cases: .gitignore's node_modules/ matches folders only, so a linked one was listed;
+  // a project-local CARGO_HOME put every dependency's .rs and .js file in the repository.
+  const deps = mkdtempSync(join(tmpdir(), "sheepy-coverage-deps-"));
+  t.after(() => rmSync(deps, { recursive: true, force: true }));
+  const root = repository(t, {
+    ".gitignore": "node_modules/\n",
+    "src/App.tsx": "",
+    "src/node_modules/x.js": "",
+    ".cargo/registry/src/index.crates.io-1/tauri-2.9.0/scripts/bundle.global.js": "",
+    ".cargo/registry/src/index.crates.io-1/tauri-2.9.0/src/lib.rs": "",
+  }, { node_modules: deps });
+  assert.deepEqual(repositoryFiles(root, { CARGO_HOME: join(root, ".cargo") }), [".gitignore", "src/App.tsx"]);
+  assert.deepEqual(repositoryFiles(root, { HOME: root }), [".gitignore", "src/App.tsx"]);
+  // With cargo's home elsewhere, a .cargo folder here is the repository's.
+  assert.ok(repositoryFiles(root, { CARGO_HOME: deps }).includes(".cargo/registry/src/index.crates.io-1/tauri-2.9.0/src/lib.rs"));
 });
 
 test("the printed share is rounded down, so a part under its floor never prints as the floor", (t) => {
