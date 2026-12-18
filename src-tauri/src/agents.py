@@ -2,9 +2,9 @@
 #
 # Codex: which log a running Codex writes, and the model and effort of its
 # latest turn. Codex records no process id, so a log is found the way a
-# person would: a resumed session's id is on its command line (`codex resume
-# <id>`); a new one is the log in the process's folder that began when the
-# process did.
+# person would: a resumed session's id or name is on its command line (`codex
+# resume <id or name>`); a new one is the log in the process's folder that
+# began when the process did. When which one can't be told, none.
 #
 # Discovery: every Claude Code and Codex session running here, wherever it
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
