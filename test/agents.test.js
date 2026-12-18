@@ -9,7 +9,7 @@
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, copyFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { pythonArgs } from "./python.js";
@@ -59,26 +59,46 @@ for p in picked:
 sys.exit(0 if picked else 1)
 `;
 
-// lsof -a -d cwd -p <pid> -Fn: the process's folder in lsof's field output
-// (p<pid>, f<descriptor>, n<name>), from the same procs.json.
+// lsof in field output (p<pid>, then f<descriptor> and n<name> for each file), from the same
+// procs.json: `-a -d cwd -p <pid> -Fn` gives the process's folder; `-p <pid> -Fn` its folder and
+// the files it has open (`files`). For a process without `files` it can't say, as for another
+// user's process: nothing, and it fails.
 const LSOF = `#!/usr/bin/env python3
 import json, os, sys
 procs = json.load(open(os.path.join(os.path.dirname(sys.argv[0]), "procs.json")))
-pid = int(sys.argv[sys.argv.index("-p") + 1])
+args = sys.argv[1:]
+pid = int(args[args.index("-p") + 1])
+only_cwd = "-d" in args and args[args.index("-d") + 1] == "cwd"
 for p in procs:
-    if p["pid"] == pid and p.get("cwd"):
-        print("p%d\\nfcwd\\nn%s" % (pid, p["cwd"]))
-        sys.exit(0)
+    if p["pid"] != pid or not (p.get("cwd") if only_cwd else "files" in p):
+        continue
+    print("p%d" % pid)
+    if p.get("cwd"):
+        print("fcwd\\nn%s" % p["cwd"])
+    for i, name in enumerate([] if only_cwd else p["files"]):
+        print("f%d\\nn%s" % (i + 3, name))
+    sys.exit(0)
 sys.exit(1)
 `;
 
-/** A machine for agents.py: a home, a bin folder with ps and lsof, and `procs` running; gone when test `t` is done. */
+/** A machine for agents.py: a home, a bin folder with ps and lsof, a stand-in for /proc (empty: the
+ * open files of its processes can't be read there), and `procs` running; gone when test `t` is done.
+ * `holds(pid, paths)` gives a process those open files in the stand-in /proc; `noProc()` makes it a
+ * machine without /proc, as macOS is, where lsof is asked. */
 function machine(t, procs = []) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-agents-")));
   const home = join(root, "home");
   const bin = join(root, "bin");
+  const env = { SHEEPY_PROC: join(root, "proc") };
   mkdirSync(home);
   mkdirSync(bin);
+  mkdirSync(env.SHEEPY_PROC);
+  const holds = (pid, paths) => {
+    const fd = join(env.SHEEPY_PROC, String(pid), "fd");
+    mkdirSync(fd, { recursive: true });
+    paths.forEach((path, i) => symlinkSync(path, join(fd, String(i + 3))));
+  };
+  const noProc = () => { env.SHEEPY_PROC = join(root, "no-proc"); };
   for (const [name, script] of [["ps", PS], ["lsof", LSOF]]) {
     writeFileSync(join(bin, name), script);
     chmodSync(join(bin, name), 0o755);
@@ -95,14 +115,14 @@ function machine(t, procs = []) {
     const done = spawnSync("python3", pythonArgs(AGENTS, args), {
       encoding: "utf8",
       timeout: RUN_LIMIT,
-      env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" },
+      env: { ...process.env, ...env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" },
     });
     assert.equal(done.error?.code, undefined, `agents.py ${args.join(" ")} ended within ${RUN_LIMIT / 1000} s`);
     assert.equal(done.stderr, "", "agents.py said nothing on stderr");
     return { code: done.status, out: done.stdout };
   };
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return { root, home, bin, write, run };
+  return { root, home, bin, write, run, holds, noProc };
 }
 
 const lines = (...records) => records.map((r) => JSON.stringify(r) + "\n").join("");
@@ -119,7 +139,8 @@ const ID = { a: "01a23855-5da6-7f80-8d85-de4997dc944b", b: "01a23855-5da6-7f80-8
   e: "01a23855-5da6-7f80-8d85-de4997dc944f", f: "01a23855-5da6-7f80-8d85-de4997dc9450", g: "01a23855-5da6-7f80-8d85-de4997dc9451",
   h: "01a23855-5da6-7f80-8d85-de4997dc9452", k: "01a23855-5da6-7f80-8d85-de4997dc9453", l: "01a23855-5da6-7f80-8d85-de4997dc9454",
   n: "01a23855-5da6-7f80-8d85-de4997dc9455", p: "01a23855-5da6-7f80-8d85-de4997dc9456", q: "01a23855-5da6-7f80-8d85-de4997dc9457",
-  s: "01a23855-5da6-7f80-8d85-de4997dc9458" };
+  s: "01a23855-5da6-7f80-8d85-de4997dc9458", r: "01a23855-5da6-7f80-8d85-de4997dc9459", x: "01a23855-5da6-7f80-8d85-de4997dc945a",
+  y: "01a23855-5da6-7f80-8d85-de4997dc945b" };
 const iso = (ms) => new Date(ms).toISOString();
 const SECOND = 1000;
 const HOUR = 3600 * SECOND;
@@ -212,32 +233,39 @@ test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a 
 //   n  named "Release prep", with the preview "Draft the release notes"
 //   p  no name; preview "Nightly build fails on arm64" (begins with f's name)
 //   q  no name; preview "Speed up the API tests"
-//   s  named "Shelved", archived
+//   s  named "Shelved", archived; "Parked work" in the index
+//   k  also "Totals check" in the index; its log begins `subagent` s after this Codex, if given
+//   x  named "Nightly report", a `codex exec` session (Codex resumes only its own and VS Code's)
 //   g  the log begun 10 s before the codex-linux-sandbox child started, when `child`
+//   a_ a's log since a prompt of it was edited (rollout-<time>-<a>_<r>.jsonl), when `edited`
+//   late  a new session's log begun 11 minutes after this Codex started, when `late`
 // and damaged index entries: "Weird" (id "*"), "Starred" (an id with more than one), and
 // "Unnumbered" (no id).
 //
-// A machine where a Codex, run for 5 minutes in ~/shop, has `args` on its command line.
-// `fresh`: the keys whose logs have been written since it started (the rest were written two
-// hours ago). `database`: Codex's ("codex"); one from a Codex between migrations 0041 and
-// 0064, with names and previews but not yet the partial index, which an SQLite before 3.8 can
-// read too ("unindexed"); an older Codex's without name, preview or history_mode ("older");
-// one that can't be read ("unreadable"); or none ("none"). A database other than
-// "unreadable" or "none" needs withSqlite first.
-function resumedByLabel(t, args, { fresh = [], started = false, child = false, newer = 0, database = "codex" } = {}) {
+// A machine where a Codex, run for 5 minutes in ~/shop (`etime`, as ps gives it), has `args`
+// on its command line. `fresh`: the keys whose logs have been written since it started;
+// `before`: those written 30 s before it started (the rest were written two hours ago).
+// `database`: Codex's ("codex"); one from a Codex between migrations 0041 and 0064, with names
+// and previews but not yet the partial index, which an SQLite before 3.8 can read too
+// ("unindexed"); an older Codex's without name, preview or history_mode ("older"); one that
+// can't be read ("unreadable"); or none ("none"). A database other than "unreadable" or "none"
+// needs withSqlite first. `others(project, logs)`: more processes running. `holds`: { pid:
+// [keys] }, the logs those processes have open, seen `via` the stand-in /proc ("proc") or lsof
+// ("lsof", on a machine without /proc).
+function resumedByLabel(t, args, { fresh = [], before = [], started = false, child = false, newer = 0, database = "codex",
+  etime = "05:00", subagent = null, edited = false, late = false, others = () => [], holds = {}, via = "proc" } = {}) {
   const began = Date.now() - 300 * SECOND;
   const m = machine(t);
   const project = join(m.root, "shop");
   mkdirSync(project);
-  const procs = codexUnder(5000001, 5000003, args, { etime: "05:00", cwd: project });
+  const procs = codexUnder(5000001, 5000003, args, { etime, cwd: project });
   if (child) {
     procs.push({ pid: 5000004, ppid: 5000003, tty: "ttys003", comm: "codex-linux-sandbox", etime: "00:10", cwd: project,
       args: "/opt/homebrew/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex-linux-sandbox --sandbox-policy-cwd . -- npm test" });
   }
-  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs));
   const day = ".codex/sessions/2026/12";
   const now = Date.now() / 1000;
-  const written = (key) => (fresh.includes(key) ? now - 60 : now - 7200);
+  const written = (key) => (fresh.includes(key) ? now - 60 : before.includes(key) ? now - 330 : now - 7200);
   const log = (key, date, at, mtime = written(key)) =>
     m.write(`${day}/${date.slice(8, 10)}/rollout-${date}T10-00-00-${ID[key]}.jsonl`, lines(sessionMeta(ID[key], project, iso(at))), mtime);
   const a = [log("a", "2026-12-01", began - 400 * HOUR, written("a") - (newer === 0 ? 0 : 60)), log("a", "2026-12-05", began - 300 * HOUR, written("a") - (newer === 1 ? 0 : 60))];
@@ -248,6 +276,15 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
   m.write(`${day}/06/rollout-2026-12-06T10-00-00-${ID.a}.copy.jsonl`, lines(sessionMeta(ID.a, project, iso(began - 200 * HOUR))), now);
   if (started) logs.d = m.write(`${day}/18/rollout-2026-12-18T10-00-00-${ID.d}.jsonl`, lines(sessionMeta(ID.d, project, iso(began + 2 * SECOND))));
   if (child) logs.g = m.write(`${day}/18/rollout-2026-12-18T10-04-40-${ID.g}.jsonl`, lines(sessionMeta(ID.g, project, iso(Date.now() - 20 * SECOND))));
+  if (subagent !== null) {
+    const source = { subagent: { thread_spawn: { parent_thread_id: ID.c } } };
+    logs.k = m.write(`${day}/18/rollout-2026-12-18T10-01-00-${ID.k}.jsonl`, lines(sessionMeta(ID.k, project, iso(began + subagent * SECOND), source)));
+  }
+  if (edited) {
+    logs.a_ = m.write(`${day}/08/rollout-2026-12-08T10-00-00-${ID.a}_${ID.r}.jsonl`, lines(sessionMeta(ID.a, project, iso(began - 400 * HOUR))),
+      fresh.includes("a_") ? now - 30 : written("a") + 30);
+  }
+  if (late) logs.late = m.write(`${day}/18/rollout-2026-12-18T10-11-00-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(began + 660 * SECOND))));
   m.write(".codex/session_index.jsonl", lines(
     { id: ID.a, thread_name: "First try", updated_at: "2026-12-01T10:00:00Z" },
     ["a line that isn't an object"],
@@ -256,6 +293,8 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
     { id: ID.h, thread_name: "Review", updated_at: "2026-12-07T11:00:00Z" },
     { id: ID.f, thread_name: "Nightly  build\t", updated_at: "2026-12-04T11:00:00Z" },
     { id: ID.e, thread_name: "Lost", updated_at: "2026-12-05T11:00:00Z" },
+    { id: ID.s, thread_name: "Parked work", updated_at: "2026-11-24T11:00:00Z" },
+    { id: ID.k, thread_name: "Totals check", updated_at: "2026-12-03T12:00:00Z" },
     { id: "*", thread_name: "Weird", updated_at: "2026-12-06T11:00:00Z" },
     { id: `*${ID.b}`, thread_name: "Starred", updated_at: "2026-12-06T11:30:00Z" },
     { thread_name: "Unnumbered", updated_at: "2026-12-06T12:00:00Z" },
@@ -271,13 +310,22 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
     row("p", { title: "Nightly build fails on arm64", first: "Nightly build fails on arm64" }),
     row("q", { title: "Speed up the API tests", first: "Speed up the API tests" }),
     row("s", { name: "Shelved", archived: 1, first: "park this" }),
+    row("x", { source: "exec", name: "Nightly report", first: "write the nightly report" }),
   ];
   const db = join(m.home, ".codex/state_5.sqlite");
   if (["codex", "unindexed", "older"].includes(database)) {
     codexDatabase(m.home, ".codex/state_5.sqlite", rows, { older: database === "older", indexed: database === "codex" });
   }
   if (database === "unreadable") m.write(".codex/state_5.sqlite", "not a database");
-  return { m, logs, db };
+  procs.push(...others(project, logs));
+  if (via === "lsof") m.noProc();
+  for (const [pid, keys] of Object.entries(holds)) {
+    const paths = keys.map((key) => logs[key]);
+    if (via === "proc") m.holds(pid, paths);
+    else procs.find((p) => p.pid === Number(pid)).files = paths;
+  }
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs));
+  return { m, logs, db, project };
 }
 
 const found = (log) => (log ? { code: 0, out: log + "\n" } : { code: 1, out: "" });
@@ -323,6 +371,8 @@ test("locate: a Codex resumed by a label whose log hasn't been written since it 
     assert.deepEqual(got, cases.map(([args, note]) => [args, note, found(null)]), `${database} database`);
     const both = resumedByLabel(t, "resume Review", { fresh: ["b", "h"], database });
     assert.deepEqual(both.m.run("locate", "5000001"), found(null), `${database} database: two sessions named so, both written since it started`);
+    const closed = resumedByLabel(t, "resume Checkout timeout fix", { before: ["a"], database });
+    assert.deepEqual(closed.m.run("locate", "5000001"), found(null), `${database} database: its log last written 30 s before this Codex started`);
     const prefixed = resumedByLabel(t, "resume Nightly build fails on arm64", { fresh: ["f", "p"], database });
     assert.deepEqual(prefixed.m.run("locate", "5000001"), found(null), `${database} database: a preview that begins with another session's name: either could be meant`);
   }
@@ -358,6 +408,9 @@ test("locate: a new Codex whose prompt begins with \"resume\" and no session's l
     ["resume Draft the release notes", "a named session's preview isn't its label"],
     ["resume Shelved", "an archived session's name: Codex doesn't resume those"],
     ["resume Payments code review", "a session's title isn't its label once it has a name in the database"],
+    ["resume Parked work", "an archived session's name in the index"],
+    ["resume Totals check", "a sub-agent's name in the index"],
+    ["resume Nightly report", "a `codex exec` session's name: Codex resumes only its own and VS Code's (tui/src/lib.rs:769-778)"],
   ];
   for (const database of LABELLED) {
     for (const [args, note] of cases) {
@@ -379,6 +432,8 @@ test("locate: without Codex's database, by its index alone", (t) => {
   assert.deepEqual(prompt.m.run("locate", "5000001"), found(prompt.logs.d), "a prompt: its own log");
   const named = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], database: "none" });
   assert.deepEqual(named.m.run("locate", "5000001"), found(named.logs.a), "a name in the index");
+  const ageless = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], etime: "", database: "none" });
+  assert.deepEqual(ageless.m.run("locate", "5000001"), found(null), "a name, but ps doesn't say when the Codex started (it has just ended)");
 });
 
 test("locate: an older Codex's database, without names or previews, is read for what it has", async (t) => {
@@ -415,6 +470,8 @@ test("locate: an id as Codex takes one, written any of its ways, is that session
     [`resume urn:uuid:${ID.b}`, "b", "after urn:uuid:"],
     [`resume ${simple.toUpperCase()}`, "f", "32 hex digits, in capitals"],
     ["resume checkout-timeout-fix-2", null, "16 or more letters and dashes: a name, and no session has it"],
+    [`exec resume ${ID.a}`, "a", "`codex exec resume <id>`"],
+    [`exec --json resume ${ID.a}`, "a", "`codex exec` with an option, then `resume <id>` (codex-rs/cli/src/main.rs:3218)"],
   ];
   for (const [args, want, note] of cases) {
     const { m, logs } = resumedByLabel(t, args, { database: "none" });
@@ -464,6 +521,7 @@ test("locate: \"resume\" after other words, Codex's options or a prompt's, can't
     ["--profile work resume", [], "options, then Codex's picker"],
     ["-c model=o3 resume Review", ["b"], "options, then a name"],
     ["fix the resume flow", [], "a prompt with the word in it"],
+    [`why does codex resume ${ID.a} pick the wrong log`, ["a"], "a prompt with \"resume <an id>\" in it"],
   ];
   const got = none.map(([args, fresh, note]) => [args, note, resumedByLabel(t, args, { fresh, started: true, database: "none" }).m.run("locate", "5000001")]);
   assert.deepEqual(got, none.map(([args, , note]) => [args, note, found(null)]), "not the log begun as it started, nor the named session's");
@@ -471,6 +529,92 @@ test("locate: \"resume\" after other words, Codex's options or a prompt's, can't
   assert.deepEqual(prompt.m.run("locate", "5000001"), found(prompt.logs.d), "a word that only begins with it: a prompt, its own log");
   const id = resumedByLabel(t, `-m o3 resume ${ID.a}`, { database: "none" });
   assert.deepEqual(id.m.run("locate", "5000001"), found(id.logs.a), "options, then an id: that session's log");
+});
+
+test("locate: the log the outermost Codex has open is its own, whatever its command line", (t) => {
+  // Codex keeps its log open while the session runs (codex-rs/rollout/src/recorder.rs:1741-1743,
+  // opened as a resume starts, :983-985, and as a new session first writes, :1881-1893), in the
+  // process the session runs in: the Codex itself without its shared background server.
+  const cases = [
+    ["resume Checkout timeout fix", { holds: ["a"] }, "a", "a label, before the session has written"],
+    [`resume ${ID.a}`, { holds: ["a_"], edited: true }, "a_", "an id: the log it has open, since a prompt was edited"],
+    ["-m o3 resume Checkout timeout fix", { holds: ["a"] }, "a", "options, then a label"],
+    ["resume Review", { holds: ["h"] }, "h", "a label two sessions have"],
+    ["fix the resume flow", { holds: ["d"], started: true }, "d", "a prompt with the word in it"],
+    ["", { holds: ["late"], late: true }, "late", "a new Codex whose log began 11 minutes after it started"],
+    ["resume Checkout timeout fix", { holds: ["a", "k"], subagent: 20 }, "a", "its log and a sub-agent's: its own"],
+    ["resume Review", { holds: ["b", "h"], fresh: ["b", "h"] }, null, "two sessions' logs: as by its command line, none"],
+    [`resume ${ID.b}`, { holds: ["b", "h"] }, "b", "two sessions' logs: as by its command line, the id's"],
+  ];
+  for (const via of ["proc", "lsof"]) {
+    for (const [args, options, want, note] of cases) {
+      const { m, logs } = resumedByLabel(t, args, { ...options, holds: { 5000003: options.holds }, via, database: "none" });
+      assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${via}, ${args}: ${note}`);
+    }
+  }
+  const unseen = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], via: "lsof", database: "none" });
+  assert.deepEqual(unseen.m.run("locate", "5000001"), found(unseen.logs.a), "lsof can't say what it has open: by its command line");
+});
+
+test("locate: a label's session running in another Codex isn't this one's, though its log was written since this one started", (t) => {
+  // A new Codex whose prompt begins "resume <that label>" looks so in ps. `others`: the other
+  // processes, in another terminal.
+  const elsewhere = (args, more = {}) => () => codexUnder(5000020, 5000022, args, { tty: "ttys009", etime: "01:00:00", cwd: "/srv/other", ...more });
+  const cases = [
+    [elsewhere("resume Checkout timeout fix"), {}, null, "resumed by that label there"],
+    [elsewhere(`resume ${ID.a}`), {}, null, "resumed by its id there"],
+    [(project) => codexUnder(5000020, 5000022, "", { tty: "ttys009", etime: "16-16:05:00", cwd: project }), {}, null,
+      "a new Codex there that became it: its log began as that one started"],
+    [elsewhere(""), { 5000022: ["a"] }, null, "a Codex there with its log open"],
+    [elsewhere("resume --last"), {}, null, "a Codex there resuming one that isn't on its command line"],
+    [() => [{ pid: 5000030, ppid: 1, tty: "??", comm: "codex", etime: "2-00:00:00", cwd: "/srv/codex-daemon",
+      args: "/Users/me/.codex/packages/standalone/current/codex app-server --managed-daemon" }], { 5000030: ["a"] }, "a",
+      "Codex's shared background server, which has every session it runs open: not counted"],
+    [elsewhere("resume Review"), {}, "a", "another session in another terminal"],
+  ];
+  for (const [others, holds, want, note] of cases) {
+    const { m, logs } = resumedByLabel(t, "resume Checkout timeout fix go on with the tests", { fresh: ["a"], others, holds, database: "none" });
+    assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), note);
+  }
+});
+
+test("locate: two new Codex processes in one folder: each has its own log, not the other's", (t) => {
+  // X started 5 minutes ago, Y 30 s after it; the person typed into Y first, and a new
+  // session writes its log only with its first turn (codex-rs/core/src/session/mod.rs:1984-1990).
+  const m = machine(t);
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  const day = ".codex/sessions/2026/12/18";
+  const procs = (yAge) => [...codexUnder(5000001, 5000003, "", { etime: "05:00", cwd: project }),
+    ...codexUnder(5000011, 5000013, "", { tty: "ttys004", etime: yAge, cwd: project })];
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("04:30")));
+  const y = m.write(`${day}/rollout-2026-12-18T10-00-31-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(Date.now() - 269 * SECOND))));
+  assert.deepEqual(m.run("locate", "5000001"), found(null), "X, before its own log: not Y's");
+  assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: its own");
+  const x = m.write(`${day}/rollout-2026-12-18T10-00-02-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(Date.now() - 298 * SECOND))));
+  assert.deepEqual(m.run("locate", "5000001"), found(x), "X, once it has written: its own");
+  assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: still its own");
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("04:59")));
+  rmSync(x);
+  rmSync(y);
+  m.write(`${day}/rollout-2026-12-18T10-00-01-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(Date.now() - 299.5 * SECOND))));
+  assert.deepEqual([m.run("locate", "5000001"), m.run("locate", "5000011")], [found(null), found(null)],
+    "begun a second apart, one log as close to both: neither can be told");
+});
+
+test("locate: a sub-agent's log begun in its folder is no Codex's own, nor keeps a resumed one from its log", (t) => {
+  const fresh = resumedByLabel(t, "", { subagent: 10, database: "none" });
+  assert.deepEqual(fresh.m.run("locate", "5000001"), found(null), "a new Codex before its own log: not a sub-agent's begun 10 s after it");
+  const resumed = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], subagent: 240, database: "none" });
+  assert.deepEqual(resumed.m.run("locate", "5000001"), found(resumed.logs.a), "resumed by a label, a sub-agent begun 4 minutes after: the session's log");
+});
+
+test("locate: since a prompt of it was edited, a session's log is the newer file, rollout-<time>-<id>_<rollout id>.jsonl", (t) => {
+  // codex-rs/rollout/src/rollout_file_name.rs:62-73; recorder.rs:95-101 (thread/revert).
+  const byId = resumedByLabel(t, `resume ${ID.a}`, { edited: true, database: "none" });
+  assert.deepEqual(byId.m.run("locate", "5000001"), found(byId.logs.a_), "by its id");
+  const byLabel = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a_"], edited: true, database: "none" });
+  assert.deepEqual(byLabel.m.run("locate", "5000001"), found(byLabel.logs.a_), "by a label, written since this Codex started");
 });
 
 test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t) => {

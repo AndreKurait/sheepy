@@ -1,11 +1,12 @@
 # Coding-agent sessions on this machine, for Sheepy.
 #
 # Codex: which log a running Codex writes, and the model and effort of its
-# latest turn. Codex records no process id, so a log is found the way a
-# person would: a resumed session's id or label is on its command line
-# (`codex resume <id or label>`); a new one is the log in the process's folder
-# that began when the process did. When which one can't be told, none (for
-# now: Sheepy asks again).
+# latest turn. Codex records no process id. A Codex that runs its session
+# itself has its log open, and that's its log. Otherwise (Codex's shared
+# background server has it open) it's found the way a person would: a resumed
+# session's id or label is on its command line (`codex resume <id or label>`);
+# a new one is the log in the process's folder that began when the process
+# did. When which one can't be told, none (for now: Sheepy asks again).
 #
 # Discovery: every Claude Code and Codex session running here, wherever it
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
@@ -29,6 +30,14 @@ SESSION_ID = re.compile(r"[0-9A-Fa-f]{32}|(?:urn:uuid:)?%s|\{%s\}" % (_DASHED, _
 # ps gives a process's age in whole seconds, and some filesystems keep a file's
 # time in whole seconds: a write as a process started can look up to 2 s older.
 CLOCK_SLACK = 2
+# Where Linux shows each process's folder and open files; macOS has no /proc, so
+# lsof is asked there. The tests point it at a stand-in.
+PROC = os.environ.get("SHEEPY_PROC", "/proc")
+# The sources (threads.source) of the sessions `codex resume` resumes: its own
+# and VS Code's (codex-rs/tui/src/lib.rs:769-778). An older database without the
+# column (None) counts too: a label that counts when Codex's wouldn't only gives
+# none more often.
+RESUMABLE_SOURCES = (None, "cli", "vscode")
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -69,7 +78,7 @@ def seconds(etime):
 
 def cwd_of(pid):
     try:
-        return os.path.realpath(os.readlink("/proc/%d/cwd" % pid))
+        return os.path.realpath(os.readlink(os.path.join(PROC, str(pid), "cwd")))
     except Exception:
         pass
     for line in run("lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn").splitlines():
@@ -109,7 +118,62 @@ def locate(root):
 
 def codex_log(pid, words):
     """The log of Codex process `pid`, whose command line is `words`, or None
-    until which one it is can be told."""
+    until which one it is can be told: the log it has open, else what its
+    command line and the logs' times show."""
+    return held_log(pid) or told_log(pid, words)
+
+
+def held_log(pid):
+    """The log Codex process `pid` has open, or None. Codex keeps a session's
+    log open while it runs (codex-rs/rollout/src/recorder.rs:1741-1743): from
+    the start of a resume (:983-985), and from a new session's first write
+    (:1881-1893). It's open in the process the session runs in, which is this
+    one only without Codex's shared background server: that's on by default
+    (codex-rs/features/src/lib.rs:1277-1281), and holds the logs of every
+    session it runs. Its sub-agents' logs are left out; with two sessions' logs
+    open, which is this one's can't be told from them."""
+    logs = [path for path in open_files(pid) or [] if is_log(path)]
+    sessions = {}
+    for path in logs:
+        meta = meta_of(path) or {}
+        if not isinstance(meta.get("source"), dict):
+            sessions.setdefault(session_id(meta.get("id")), []).append(path)
+    return newest(sessions.popitem()[1]) if len(sessions) == 1 else None
+
+
+def open_files(pid):
+    """The paths process `pid` has open, or None when they can't be read (it
+    has ended, or is another user's): /proc/<pid>/fd on Linux, else lsof."""
+    if os.path.isdir(PROC):
+        fd = os.path.join(PROC, str(pid), "fd")
+        try:
+            names = os.listdir(fd)
+        except OSError:
+            return None
+        paths = []
+        for name in names:
+            try:
+                paths.append(os.readlink(os.path.join(fd, name)))
+            except OSError:
+                pass
+        return paths
+    # lsof's field output: p<pid>, then f<descriptor> and n<name> for each file.
+    # Every process it can see has a folder and a program, so no name means it
+    # can't see this one.
+    names = [line[1:] for line in run("lsof", "-n", "-P", "-p", str(pid), "-Fn").splitlines() if line.startswith("n")]
+    return names or None
+
+
+def is_log(path):
+    """Whether `path` is one of Codex's session logs."""
+    name = os.path.basename(path)
+    return (name.startswith("rollout-") and name.endswith(".jsonl")
+            and os.path.realpath(path).startswith(os.path.realpath(HOME) + os.sep))
+
+
+def told_log(pid, words):
+    """The log of Codex process `pid` by its command line, `words`, and the
+    logs' times, or None until which one it is can be told."""
     session = resumed_id(words)
     if session:
         # `codex resume <id>`: that session's log, or none when it isn't here.
@@ -148,15 +212,30 @@ def session_id(text):
 
 def resumed_id(words):
     """The id of the session a Codex command line resumes by its id, or None."""
-    for word, after in zip(words, words[1:]):
-        if word == "resume":
-            return session_id(after)
-    return None
+    at = resume_at(words)
+    return session_id(words[at + 1]) if at and at + 1 < len(words) else None
+
+
+def resume_at(words):
+    """Where Codex's `resume` command is on a command line: right after the
+    program (or `codex exec`), or after their options, since a prompt can't
+    begin with "-" (codex-rs/cli/src/main.rs:124). None when it isn't there:
+    "resume" anywhere else is a prompt's."""
+    start = 2 if words[1:2] == ["exec"] else 1
+    if "resume" not in words[start:]:
+        return None
+    at = words.index("resume", start)
+    return at if at == start or words[start].startswith("-") else None
 
 
 def session_logs(session):
-    """The log files of the session with id `session`."""
-    return glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % session))
+    """The log files of the session with id `session`: rollout-<time>-<id>.jsonl,
+    and rollout-<time>-<id>_<rollout id>.jsonl, which Codex writes once a prompt
+    of it is edited (codex-rs/rollout/src/rollout_file_name.rs:62-73,
+    recorder.rs:95-101)."""
+    days = os.path.join(HOME, "*", "*", "*")
+    return (glob.glob(os.path.join(days, "rollout-*%s.jsonl" % session))
+            + glob.glob(os.path.join(days, "rollout-*%s_*.jsonl" % session)))
 
 
 def newest(paths):
@@ -173,8 +252,9 @@ def resumed_log(session, pid):
     a new one writes its own instead. A resume writes at its start only when
     the session's settings changed, else with its first turn
     (codex-rs/core/src/session/mod.rs:2045-2060), so until then it's none.
-    It's none too when a log began as `pid` started, in its folder: then
-    which one it is can't be told."""
+    It's none too when a log began as `pid` started, in its folder, or when
+    another Codex could be that session (it wrote the log, then): which one
+    this is can't be told."""
     log = newest(session_logs(session))
     start = started_at(pid)
     if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
@@ -182,7 +262,64 @@ def resumed_log(session, pid):
     new = begun_with(pid)
     if new and new != log:
         return None
+    for other, words in other_codexes(pid):
+        sessions = sessions_of(other, words)
+        if sessions is None or session in sessions:
+            return None
     return log
+
+
+def codex_processes():
+    """{pid: command line words} of every outermost Codex running: not one a
+    Codex started (its sandbox, a command it runs), nor Codex's shared
+    background server (`codex app-server`, started apart from any terminal and
+    running many sessions: codex-rs/app-server-daemon/src/backend/pid_start.rs:130-190)."""
+    procs = {}
+    for line in run("ps", "-e", "-o", "pid=", "-o", "ppid=", "-o", "args=").splitlines():
+        p = line.split(None, 2)
+        if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
+            procs[int(p[0])] = (int(p[1]), p[2].split())
+
+    def is_codex(pid):
+        return pid in procs and os.path.basename(procs[pid][1][0]).startswith("codex")
+    found = {}
+    for pid, (ppid, words) in procs.items():
+        if is_codex(pid) and words[1:2] != ["app-server"] and not any(is_codex(p) for p in above(pid, procs)):
+            found[pid] = words
+    return found
+
+
+def other_codexes(pid):
+    """The outermost Codex processes other than `pid`, and their command lines."""
+    return [(other, words) for other, words in codex_processes().items() if other != pid]
+
+
+def sessions_of(pid, words):
+    """The ids of the sessions Codex process `pid` (command line `words`) could
+    be, from what shows of it: the log it has open, the id or label on its
+    command line, the log begun as it started; None when it could be any."""
+    held = held_log(pid)
+    if held:
+        return {log_session(held)}
+    session = resumed_id(words)
+    if session:
+        return {session}
+    sessions = set()
+    if words[1:2] == ["resume"]:
+        rest = " ".join(words[2:])
+        ids = codex_candidates(rest) if rest and not rest.startswith("-") else None
+        if ids is None:
+            return None
+        sessions |= ids
+    new = begun_with(pid)
+    if new:
+        sessions.add(log_session(new))
+    return sessions
+
+
+def log_session(path):
+    """The id of the session whose log `path` is."""
+    return session_id((meta_of(path) or {}).get("id"))
 
 
 def started_at(pid):
@@ -195,7 +332,10 @@ def started_at(pid):
 
 def begun_with(pid):
     """A new Codex's log: the one in process `pid`'s folder that began closest
-    to when it did, or None."""
+    to when it did, not a sub-agent's (its source is an object), or None. A
+    session's log begins as the session does (codex-rs/rollout/src/recorder.rs:933-941),
+    so another Codex in that folder that began as close to it could be its
+    own: then None."""
     start = started_at(pid)
     if start is None:
         return None
@@ -208,7 +348,7 @@ def begun_with(pid):
         except OSError:
             continue
         meta = meta_of(path)
-        if not meta:
+        if not meta or isinstance(meta.get("source"), dict):
             continue
         if cwd and meta.get("cwd") and os.path.realpath(meta["cwd"]) != cwd:
             continue
@@ -217,8 +357,15 @@ def begun_with(pid):
             continue
         gap = abs(t - start)
         if best is None or gap < best[0]:
-            best = (gap, path)
-    return best[1] if best else None
+            best = (gap, path, t)
+    if not best:
+        return None
+    gap, path, t = best
+    for other, _ in other_codexes(pid):
+        began = started_at(other)
+        if began is not None and abs(t - began) <= gap + CLOCK_SLACK and cwd_of(other) == cwd:
+            return None
+    return path
 
 
 def latest_turn(path):
@@ -373,8 +520,9 @@ def codex_candidates(text):
     """The ids of the sessions `codex resume <text>` could resume, where `text`
     is what follows `resume` on its command line; None when that can't be told.
 
-    Codex resumes the one session, not archived and not one it started itself
-    (a sub-agent), whose label is exactly its session argument: its name, or,
+    Codex resumes the one session, not archived, of its own or VS Code's
+    (RESUMABLE_SOURCES: not `codex exec`'s, nor a sub-agent or review it
+    started itself), whose label is exactly its session argument: its name, or,
     without one, its preview, which is usually its first message
     (codex-rs/tui/src/named_session_lookup.rs:46-53, 129-131; tui/src/lib.rs:863-871).
     ps shows that argument and any prompt after it as one line, so a session
@@ -409,7 +557,7 @@ def codex_candidates(text):
         return None
     unresumable = set()
     for row in rows or []:
-        if row.get("archived") or is_subagent(row.get("source")):
+        if row.get("archived") or row.get("source") not in RESUMABLE_SOURCES:
             unresumable.add(row.get("id"))
             continue
         for label in codex_labels(row):
@@ -438,16 +586,6 @@ def codex_threads():
             con.close()
     except Exception:
         return None
-
-
-def is_subagent(source):
-    """Whether a thread's source (threads.source) is one of Codex's own
-    sub-agents or reviews, which `codex resume` never resumes."""
-    try:
-        source = json.loads(source)
-    except Exception:
-        return False
-    return isinstance(source, dict) and "subagent" in source
 
 
 def codex_labels(row):
