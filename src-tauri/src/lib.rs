@@ -1304,7 +1304,7 @@ async fn resume_in_terminal(
         "--keep".into(),
     ];
     if !project.is_empty() {
-        args.extend(["--cwd".into(), project]);
+        args.extend(["--cwd".into(), project.clone()]);
     }
     if let Some(m) = &machine {
         args.extend(["--on".into(), m.clone()]);
@@ -1314,7 +1314,11 @@ async fn resume_in_terminal(
     args.extend(agent.resume_args(&session));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
-    started(&out, machine.as_deref(), None)
+    started(
+        &out,
+        machine.as_deref(),
+        (!project.is_empty()).then_some(project.as_str()),
+    )
 }
 
 /// Puts a session in a group of the person's (its `sheepy.group` label), or
@@ -1682,7 +1686,10 @@ async fn start_helper(
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = hc::run(&refs).await?;
-    Ok((started(&out, machine, None)?, key))
+    Ok((
+        started(&out, machine, (!cwd.is_empty()).then_some(cwd))?,
+        key,
+    ))
 }
 
 /// The extension a pasted image is saved with: only pictures' own.

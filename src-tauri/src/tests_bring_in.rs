@@ -734,3 +734,31 @@ async fn a_machine_that_drops_as_the_chat_starts_is_given_up_on_at_once() {
         "{err}"
     );
 }
+
+// ------------------------------------------------------------ resuming
+
+/// Reopening a session after a restart whose folder is gone: it says the
+/// folder isn't there, not that the agent isn't installed.
+#[tokio::test]
+async fn a_resume_whose_folder_is_gone_says_so() {
+    let home = Home::new();
+    agents_in(&home);
+    let _herdr = Herdr::with_terminals("");
+    let gone = home.join("gone");
+    let r = resume_timed(
+        &mut timing::Clock::new(),
+        None,
+        gone.to_str().unwrap().into(),
+        SID.into(),
+        Some("API work".into()),
+        Some("claude".into()),
+    )
+    .await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "There's no folder {} on this computer (or Claude Code isn't installed there).",
+            gone.display()
+        ))
+    );
+}
