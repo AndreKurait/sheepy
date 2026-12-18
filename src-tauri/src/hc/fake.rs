@@ -493,10 +493,15 @@ impl Herdr {
     }
 
     /// A stand-in that plays herdr-core with terminals, on this computer and
-    /// on machines: `exec` as `machine` does, and `run`, `get`, `kill`, `rm`,
-    /// `keep` and `label` keep terminals as herdr-core does (answers in its
-    /// shapes: the terminal's record, its errors `spawn_failed`, `not_found`
-    /// and `live`). `run` starts its program for real, in its own process
+    /// on machines: `exec` as `machine` does, and `run`, `ls`, `get`, `kill`,
+    /// `rm`, `keep` and `label` keep terminals as herdr-core does (answers in
+    /// its shapes: the terminal's record, the list, its errors
+    /// `spawn_failed`, `not_found` and `live`). A terminal started with
+    /// `--keep` gets a shell (`sh`, its foreground) in place of a program
+    /// that ends, as herdr-core gives the person one, so it stays live and
+    /// can't be removed until keep goes off and it's killed. `ls` lists only
+    /// the machines that have terminals, by name and state (`unreachable`
+    /// while dropped, without their terminals). `run` starts its program for real, in its own process
     /// group, with no terminal: on a machine (`--on m`, address `m/t<n>`) in
     /// the stand-in's home (`herdr.home()`), on this computer (address
     /// `t<n>`) in the fake home this thread had when the stand-in was made,
@@ -511,12 +516,12 @@ impl Herdr {
     /// \"python3\": No such file or directory (os error 2)"). Terminals
     /// still running when the stand-in is dropped are killed, by their
     /// recorded process group. Not played: a pty (the program's output is a
-    /// file), `--keep`'s shell, templates, waits. Any other call runs
-    /// `others`, as `machine`'s do.
+    /// file), a real shell for `--keep` (its stand-in reads nothing),
+    /// templates, waits. Any other call runs `others`, as `machine`'s do.
     pub fn with_terminals(others: &str) -> Herdr {
         let mut herdr = Herdr::machine_script(
             others,
-            r#"case $1 in run|get|kill|rm|keep|label) HERDR_CALL=$n exec python3 -I "$d/terminals.py" "$@" ;; esac
+            r#"case $1 in run|ls|get|kill|rm|keep|label) HERDR_CALL=$n exec python3 -I "$d/terminals.py" "$@" ;; esac
 "#,
         );
         let dir = herdr.folder.path().to_path_buf();
@@ -577,13 +582,14 @@ impl Herdr {
             .replace("MACHINE", "'\"$on\"'");
         Herdr::new(&format!(
             r#"if [ -f "$d/drop-on" ] && [ ! -f "$d/drop-at" ]; then read -r drop_cmd drop_after < "$d/drop-on"; [ "$1" = "$drop_cmd" ] && echo $((n + drop_after)) > "$d/drop-at"; fi
+if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "$d/drop-on-argument"); for a in "$@"; do case $a in *"$drop_text"*) echo "$n" > "$d/drop-at"; break ;; esac; done; fi
 {before}if [ "$1" = exec ]; then
   shift; json=0; on=
   while [ $# -gt 0 ]; do
     case $1 in --) shift; break ;; --json) json=1 ;; --on) on=$2; shift ;; --timeout|--cwd|--env) shift ;; esac
     shift
   done
-  if [ -n "$on" ] && [ -f "$d/drop-at" ] && [ "$n" -ge "$(cat "$d/drop-at")" ]; then {unreachable}; fi
+  if [ -n "$on" ] && [ -f "$d/drop-at" ] && [ "$n" -ge "$(cat "$d/drop-at")" ] && {{ [ ! -f "$d/drop-for" ] || [ "$n" -lt $(( $(cat "$d/drop-at") + $(cat "$d/drop-for") )) ]; }}; then {unreachable}; fi
   cd "$HOME" || exit 1
   if [ $# = 1 ]; then case $1 in *[[:space:]\;\|\&\<\>\$\`\*\?\(\)\{{\}}~\'\"]*) set -- sh -c "$1" ;; esac; fi
   command -v -- "$1" > /dev/null 2>&1 || {{ {missing}; }}
@@ -613,6 +619,26 @@ fi
     /// before it.
     pub fn drop_on(&self, command: &str, after: usize) {
         std::fs::write(self.dir().join("drop-on"), format!("{command} {after}\n")).unwrap();
+    }
+
+    /// The machine drops (as `drop_at`) at the first call from now on one of
+    /// whose arguments has `text` in it (a script Sheepy sends there), that
+    /// call included: it never runs.
+    pub fn drop_on_argument(&self, text: &str) {
+        std::fs::write(self.dir().join("drop-on-argument"), text).unwrap();
+    }
+
+    /// Once it has dropped, the machine is back after `calls` calls (of
+    /// anything, this computer's too): a blip.
+    pub fn drop_for(&self, calls: usize) {
+        std::fs::write(self.dir().join("drop-for"), calls.to_string()).unwrap();
+    }
+
+    /// The machine is back, for good: no drop is set any more.
+    pub fn reconnect(&self) {
+        for name in ["drop-at", "drop-on", "drop-on-argument", "drop-for"] {
+            let _ = std::fs::remove_file(self.dir().join(name));
+        }
     }
 
     /// The PATH of the programs `run` starts from now on (`with_terminals`),
@@ -694,7 +720,8 @@ impl Drop for Herdr {
 
 /// Kills the process group of every terminal a stand-in in `dir` started
 /// that hasn't ended (each recorded its program's pid, its group's leader),
-/// and waits for each to end, so no test leaves a program running.
+/// and waits for each to end, so no test leaves a program running. Keep goes
+/// off first, so no shell takes a killed program's place.
 fn end_terminals(dir: &Path) {
     let Ok(all) = std::fs::read_dir(dir.join("terminals")) else {
         return;
@@ -703,6 +730,9 @@ fn end_terminals(dir: &Path) {
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|t| !t.join("exit").exists())
         .collect();
+    for t in &running {
+        let _ = std::fs::remove_file(t.join("keep"));
+    }
     for t in &running {
         if let Some(pid) = std::fs::read_to_string(t.join("pid"))
             .ok()
@@ -731,13 +761,15 @@ pub fn unreachable_answer() -> answer::Answer {
     )
 }
 
-/// The terminals of `Herdr::with_terminals`: `run`, `get`, `kill`, `rm`,
-/// `keep` and `label` as herdr-core answers them (crates/herdr-core/src/api.rs
-/// terminal_rm, terminals.rs resolve, api/run.rs, holder.rs; the record is
-/// its `Terminal`, schema/hc.openrpc.json). Python 3.7, standard library.
+/// The terminals of `Herdr::with_terminals`: `run`, `ls`, `get`, `kill`,
+/// `rm`, `keep` and `label` as herdr-core answers them
+/// (crates/herdr-core/src/api.rs terminal_rm, terminals.rs resolve,
+/// api/run.rs, holder.rs; the record is its `Terminal`, the list its
+/// `ListResult`, schema/hc.openrpc.json). Python 3.7, standard library.
 /// Each terminal is a folder in `terminals/`: its address, argv, cwd, env,
-/// labels, `start` once the holder may start it, the program's pid once it
-/// runs, its exit (a negative number: the signal that ended it) once it
+/// labels, `keep` while it's kept, `start` once the holder may start it,
+/// the program's pid once it runs (the shell's, once a shell took its place:
+/// `shell`), its exit (a negative number: the signal that ended it) once it
 /// ended, and its screen (what it wrote). `hold` is the holder, which the
 /// stand-in starts itself: it starts each program and waits for it.
 const TERMINALS: &str = r#"
@@ -745,6 +777,10 @@ import json, os, signal, subprocess, sys, threading, time
 d = os.environ["HERDR_STAND_IN"]
 args = sys.argv[1:]
 cmd = args.pop(0)
+# What takes the place of a kept terminal's program once it ends, as
+# herdr-core's --keep gives the person a shell there: it runs until it's
+# killed (or the holder, its parent, is gone). Python, so it needs no PATH.
+KEEP_SHELL = [sys.executable, "-I", "-c", "import os, time\np = os.getppid()\nwhile os.getppid() == p: time.sleep(0.2)"]
 
 def compact(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -765,9 +801,16 @@ def write(path, text):
         f.write(text)
     os.replace(path + ".part", path)
 
+def is_dropped():
+    # The machines are away from call drop-at on, for drop-for calls when given.
+    start = read(os.path.join(d, "drop-at"))
+    if start is None:
+        return False
+    n, start, span = int(os.environ["HERDR_CALL"]), int(start), read(os.path.join(d, "drop-for"))
+    return n >= start and (span is None or n < start + int(span))
+
 def dropped(machine):
-    at = read(os.path.join(d, "drop-at"))
-    if machine and at is not None and int(os.environ["HERDR_CALL"]) >= int(at):
+    if machine and is_dropped():
         fail("unreachable", "cannot reach %s: ssh: connect to host %s port 22: Connection refused" % (machine, machine),
              "check that `ssh %s` logs in without a password prompt (keys or an agent)" % machine, 1)
 
@@ -791,19 +834,24 @@ def record(t):
     argv = json.loads(read(os.path.join(t, "argv")))
     cwd = read(os.path.join(t, "cwd"))
     reason = None if live else ("killed" if os.path.exists(os.path.join(t, "killed")) else "exited")
+    running = ["sh"] if os.path.exists(os.path.join(t, "shell")) else argv
     return {"address": read(os.path.join(t, "address")), "argv": argv, "cols": 80, "rows": 24,
             "created_ms": int(read(os.path.join(t, "created_ms"))), "cwd": cwd,
             "exit_code": code, "signal": signal_, "state": "live" if live else "finished", "reason": reason,
             "finished_ms": None if live else int(os.path.getmtime(os.path.join(t, "exit")) * 1000),
-            "foreground": {"argv": argv, "cwd": cwd, "name": os.path.basename(argv[0]), "pid": int(pid)} if live and pid else None,
+            "foreground": {"argv": running, "cwd": cwd, "name": os.path.basename(running[0]), "pid": int(pid)} if live and pid else None,
             "keep": os.path.exists(os.path.join(t, "keep")), "labels": json.loads(read(os.path.join(t, "labels"))),
             "name": None, "pid": int(pid) if pid else None, "screen": "exact"}
 
-def ended(t, secs):
+def ended(t, pid, secs):
+    # The program that had `pid` ended: the terminal finished, or a shell
+    # took its place (--keep).
+    def over():
+        return os.path.exists(os.path.join(t, "exit")) or read(os.path.join(t, "pid")) != pid
     until = time.time() + secs
-    while not os.path.exists(os.path.join(t, "exit")) and time.time() < until:
+    while not over() and time.time() < until:
         time.sleep(0.01)
-    return os.path.exists(os.path.join(t, "exit"))
+    return over()
 
 def found(program, path):
     if "/" in program:
@@ -862,18 +910,48 @@ def run():
     print(compact(record(t)))
 
 def kill():
+    # What runs there now; a shell that took its place as it ended (kept)
+    # is killed too once keep is off, so the terminal finishes.
     t = find(args[0])
     pid = read(os.path.join(t, "pid"))
-    if pid and not os.path.exists(os.path.join(t, "exit")):
+    while pid and not os.path.exists(os.path.join(t, "exit")):
         write(os.path.join(t, "killed"), "")
         for sig, wait in ((signal.SIGHUP, 1), (signal.SIGTERM, 2), (signal.SIGKILL, 5)):
             try:
                 os.killpg(int(pid), sig)
             except OSError:
                 pass
-            if ended(t, wait):
+            if ended(t, pid, wait):
                 break
+        now = read(os.path.join(t, "pid"))
+        if now == pid or os.path.exists(os.path.join(t, "keep")):
+            break
+        pid = now
     print(compact(record(t)))
+
+def ls():
+    # Live terminals (all with --all), this computer's, then each machine's;
+    # a machine that dropped is listed as unreachable, without its terminals.
+    # Machines are those with a terminal, and only their name and state.
+    listed, hidden, machines = [], 0, {}
+    for name in sorted(os.listdir(os.path.join(d, "terminals")), key=int):
+        t = os.path.join(d, "terminals", name)
+        address = read(os.path.join(t, "address"))
+        if address is None or os.path.exists(os.path.join(t, "removed")):
+            continue
+        machine = address.rpartition("/")[0]
+        if machine:
+            machines[machine] = "unreachable" if is_dropped() else "connected"
+            if is_dropped():
+                continue
+        r = record(t)
+        if r["state"] == "live" or "--all" in args:
+            listed.append(r)
+        else:
+            hidden += 1
+    listed.sort(key=lambda r: "/" in r["address"])
+    print(compact({"hidden_finished": hidden, "machines": [{"name": m, "state": s} for m, s in sorted(machines.items())],
+                   "terminals": listed}))
 
 def rm():
     t = find(args[0])
@@ -909,15 +987,21 @@ def label():
     print(compact(record(t)))
 
 def keep_running(t):
-    # One terminal's program, in its own process group, until it ends.
+    # One terminal's program, in its own process group, until it ends; then,
+    # while the terminal is kept, a shell in its place until that ends too.
     code = 127
     try:
         with open(os.path.join(t, "screen"), "wb") as screen:
-            p = subprocess.Popen(json.loads(read(os.path.join(t, "argv"))), cwd=read(os.path.join(t, "cwd")),
-                                 env=json.loads(read(os.path.join(t, "env"))), stdin=subprocess.DEVNULL,
-                                 stdout=screen, stderr=subprocess.STDOUT, start_new_session=True)
-            write(os.path.join(t, "pid"), str(p.pid))
-            code = p.wait()
+            def start(argv):
+                p = subprocess.Popen(argv, cwd=read(os.path.join(t, "cwd")), env=json.loads(read(os.path.join(t, "env"))),
+                                     stdin=subprocess.DEVNULL, stdout=screen, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+                write(os.path.join(t, "pid"), str(p.pid))
+                return p.wait()
+            code = start(json.loads(read(os.path.join(t, "argv"))))
+            if os.path.exists(os.path.join(t, "keep")):
+                write(os.path.join(t, "shell"), "")
+                code = start(KEEP_SHELL)
     finally:
         write(os.path.join(t, "exit"), str(code))
 
@@ -933,8 +1017,8 @@ def hold():
                 threading.Thread(target=keep_running, args=(t,), daemon=True).start()
         time.sleep(0.005)
 
-{"run": run, "get": lambda: print(compact(record(find(args[0])))), "kill": kill, "rm": rm, "keep": keep, "label": label,
- "hold": hold}[cmd]()
+{"run": run, "ls": ls, "get": lambda: print(compact(record(find(args[0])))), "kill": kill, "rm": rm, "keep": keep,
+ "label": label, "hold": hold}[cmd]()
 "#;
 
 /// What every call of a stand-in in `dir` does before its script: start
@@ -1819,6 +1903,96 @@ mod tests {
         assert!(
             gone(pid),
             "killed with its group, though it ignores hangup and terminate"
+        );
+    }
+
+    /// A kept terminal (`--keep`) gets a shell in place of a program that
+    /// ends, as herdr-core gives the person one: it stays live, and can't be
+    /// removed until keep goes off and it's killed. `ls` lists what runs,
+    /// and a machine that dropped as unreachable, without its terminals.
+    #[tokio::test]
+    async fn a_kept_terminal_gets_a_shell_and_ls_lists_what_runs() {
+        use crate::hc::run;
+        use serde_json::json;
+        let _home = Home::new();
+        let herdr = Herdr::with_terminals("");
+        let ok = |out: crate::hc::Out| -> serde_json::Value {
+            assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
+            serde_json::from_str(out.stdout.trim()).unwrap()
+        };
+        // Its program runs until the test lets it end (`go` in its folder).
+        let gate = "until [ -e go ]; do sleep 0.05; done";
+        let t = ok(
+            run(&["run", "--bg", "--json", "--keep", "--", "sh", "-c", gate])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(t["foreground"]["argv"], json!(["sh", "-c", gate]));
+        let program = t["pid"].as_u64().unwrap();
+        std::fs::write(home().join("go"), "").unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut got = ok(run(&["get", "t1", "--json"]).await.unwrap());
+        while got["foreground"]["argv"] != json!(["sh"]) && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            got = ok(run(&["get", "t1", "--json"]).await.unwrap());
+        }
+        assert_eq!(
+            (&got["state"], &got["foreground"]["argv"], &got["keep"]),
+            (&json!("live"), &json!(["sh"]), &json!(true))
+        );
+        let shell = got["foreground"]["pid"].as_u64().unwrap();
+        assert_ne!(shell, program);
+        assert!(!gone(shell), "the shell runs, as the test's own process");
+        let rm = run(&["rm", "t1"]).await.unwrap();
+        let live = Answer::error(
+            Kind::Live,
+            "t1 is still running",
+            "kill it first: hc kill t1",
+        );
+        assert_eq!((rm.code, rm.stderr), (1, live.stderr));
+
+        let on_vps = ok(
+            run(&["run", "--bg", "--json", "--on", "vps", "--", "sleep", "30"])
+                .await
+                .unwrap(),
+        );
+        assert_eq!(on_vps["address"], "vps/t2");
+        let addresses = |list: &serde_json::Value| -> Vec<String> {
+            let all = list["terminals"].as_array().unwrap();
+            all.iter()
+                .map(|t| t["address"].as_str().unwrap().to_string())
+                .collect()
+        };
+        let listed = ok(run(&["ls", "--json"]).await.unwrap());
+        assert_eq!(addresses(&listed), ["t1", "vps/t2"]);
+        assert_eq!(
+            (&listed["machines"], &listed["hidden_finished"]),
+            (&json!([{"name": "vps", "state": "connected"}]), &json!(0))
+        );
+        herdr.drop_at(herdr.calls().len());
+        let away = ok(run(&["ls", "--json"]).await.unwrap());
+        assert_eq!(addresses(&away), ["t1"]);
+        assert_eq!(
+            away["machines"],
+            json!([{"name": "vps", "state": "unreachable"}])
+        );
+        herdr.reconnect();
+
+        // Keep off, then killed: finished, then removed.
+        assert_eq!(
+            ok(run(&["keep", "t1", "--off"]).await.unwrap())["keep"],
+            false
+        );
+        let killed = ok(run(&["kill", "t1"]).await.unwrap());
+        assert_eq!(killed["state"], "finished");
+        assert!(gone(shell));
+        assert_eq!(
+            ok(run(&["rm", "t1"]).await.unwrap()),
+            json!({"removed": "t1"})
+        );
+        assert_eq!(
+            addresses(&ok(run(&["ls", "--json"]).await.unwrap())),
+            ["vps/t2"]
         );
     }
 
