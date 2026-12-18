@@ -222,6 +222,7 @@ function resumedByName(t, args, { started = false, child = false, newer = 0 } = 
     { id: ID.f, thread_name: "Nightly  build\t", updated_at: "2026-12-04T11:00:00Z" },
     { id: ID.e, thread_name: "Lost", updated_at: "2026-12-05T11:00:00Z" },
     { id: "*", thread_name: "Weird", updated_at: "2026-12-06T11:00:00Z" },
+    { id: `*${ID.b}`, thread_name: "Starred", updated_at: "2026-12-06T11:30:00Z" },
     { thread_name: "Unnumbered", updated_at: "2026-12-06T12:00:00Z" },
     { id: ID.d, thread_name: "Review", updated_at: "2026-12-18T10:00:05Z" },
   ) + "not json\n");
@@ -271,14 +272,21 @@ test("locate: a Codex resumed by a name that can't be told has no log, not one b
   rmSync(db);
   rmSync(db + "-wal");
   assert.deepEqual(m.run("locate", "5000001"), found(logs.d), "a prompt that begins with a name's first word isn't that name: its own log");
+  const starred = resumedByName(t, "resume Starred");
+  assert.deepEqual(starred.m.run("locate", "5000001"), found(null), "an entry whose id has more than a session's id: none, with no other log either");
 });
 
-test("locate: when Codex's database can't be read, a name only it could hold can't be told: no log", (t) => {
-  for (const [args, note] of [["resume Payments review", "a name in the database"], ["resume Reviewer notes", "a prompt, which can't be told from a name there"]]) {
-    const { m, db } = resumedByName(t, args, { started: true });
+test("locate: when Codex's database can't be read, its index still names sessions, and a name only the database could hold can't be told", (t) => {
+  const cases = [
+    ["resume Payments review", true, null, "a name in the database: not the log begun as it started"],
+    ["resume Reviewer notes", true, null, "a prompt, which can't be told from a name there: not the log begun as it started"],
+    ["resume Checkout timeout fix", false, "a", "a name in the index: still that session's log"],
+  ];
+  for (const [args, started, want, note] of cases) {
+    const { m, logs, db } = resumedByName(t, args, { started });
     writeFileSync(db, "not a database");
     rmSync(db + "-wal");
-    assert.deepEqual(m.run("locate", "5000001"), found(null), `${args}: ${note}, not the log begun as it started`);
+    assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${args}: ${note}`);
   }
 });
 
