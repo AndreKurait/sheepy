@@ -688,47 +688,34 @@ const FINISH_CHECK_GAP: std::time::Duration = std::time::Duration::from_millis(2
 /// has ended once this is Ok (a terminal that's gone already counts). Else
 /// why not, and it may still run.
 ///
-/// A terminal started with --keep (as Sheepy starts sessions) gets a shell
-/// in place of a program that ends, and only a finished terminal can be
-/// removed: so keep goes off first, and removing waits for it to finish.
+/// As herdr-core does it (crates/herdr-core/src): only a finished terminal
+/// can be removed (api.rs:405-420); `kill` finishes one, kept or not
+/// (api.rs:393-403, runtime.rs:371-372). A kept terminal lost to a signal
+/// gets a shell in its place (runtime.rs:373-374, terminals.rs:351-356,
+/// kept.rs:122), so keep goes off first; `keep` refuses a terminal that
+/// isn't live (api.rs:427-429), which has nothing left to keep or kill.
 async fn remove_terminal(address: &str) -> Result<(), String> {
-    // Each answers with the terminal's record (Ok(true): it's finished),
-    // or there's none (Err(None): gone already).
-    let finished = |out: hc::Out| -> Result<bool, Option<String>> {
-        if is_not_found(&out) {
-            return Err(None);
-        }
-        if !out.ok() {
-            return Err(Some(core_error(&out)));
-        }
-        let state = serde_json::from_str::<Value>(out.stdout.trim())
-            .ok()
-            .and_then(|v| v.get("state").and_then(Value::as_str).map(String::from));
-        Ok(state.is_some_and(|s| s != "live"))
+    let keep = hc::run(&["keep", address, "--off"]).await?;
+    let mut now = if error_kind(&keep).as_deref() == Some("invalid_params") {
+        TerminalNow::Finished
+    } else {
+        terminal_now(&keep)?
     };
-    let mut done = false;
-    let steps: [&[&str]; 2] = [&["keep", address, "--off"], &["kill", address]];
-    for step in steps {
-        done = match finished(hc::run(step).await?) {
-            Ok(f) => f,
-            Err(None) => return Ok(()),
-            Err(Some(e)) => return Err(e),
-        };
+    if now == TerminalNow::Live {
+        now = terminal_now(&hc::run(&["kill", address]).await?)?;
     }
     // The kill may answer before the terminal has finished.
     for _ in 0..FINISH_CHECKS {
-        if done {
+        if now != TerminalNow::Live {
             break;
         }
         tokio::time::sleep(FINISH_CHECK_GAP).await;
-        done = match finished(hc::run(&["get", address, "--json"]).await?) {
-            Ok(f) => f,
-            Err(None) => return Ok(()),
-            Err(Some(e)) => return Err(e),
-        };
+        now = terminal_now(&hc::run(&["get", address, "--json"]).await?)?;
     }
-    if !done {
-        return Err(format!("{address} is still running"));
+    match now {
+        TerminalNow::Gone => return Ok(()),
+        TerminalNow::Live => return Err(format!("{address} is still running")),
+        TerminalNow::Finished => {}
     }
     let rm = hc::run(&["rm", address]).await?;
     log::info!("removed {address}: rm {}", rm.code);
@@ -739,17 +726,62 @@ async fn remove_terminal(address: &str) -> Result<(), String> {
     }
 }
 
-/// Whether herdr-core answered that there's no such terminal.
-fn is_not_found(out: &hc::Out) -> bool {
-    hc::CoreError::parse(&out.stderr).is_some_and(|e| e.kind == "not_found")
+/// What herdr-core's answer with a terminal's record says of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TerminalNow {
+    /// Running, or not known to have ended.
+    Live,
+    Finished,
+    /// There's no such terminal.
+    Gone,
 }
 
-/// Why nothing else was started: the terminal `address` (whose agent may
-/// still run there) couldn't be closed (`e`).
+fn terminal_now(out: &hc::Out) -> Result<TerminalNow, String> {
+    if is_not_found(out) {
+        return Ok(TerminalNow::Gone);
+    }
+    if !out.ok() {
+        return Err(core_error(out));
+    }
+    let state = serde_json::from_str::<Value>(out.stdout.trim())
+        .ok()
+        .and_then(|v| v.get("state").and_then(Value::as_str).map(String::from));
+    Ok(match state {
+        Some(s) if s != "live" => TerminalNow::Finished,
+        _ => TerminalNow::Live,
+    })
+}
+
+/// The kind of herdr-core's error in `out`, if it answered one.
+fn error_kind(out: &hc::Out) -> Option<String> {
+    hc::CoreError::parse(&out.stderr).map(|e| e.kind)
+}
+
+/// Whether herdr-core answered that there's no such terminal.
+fn is_not_found(out: &hc::Out) -> bool {
+    error_kind(out).as_deref() == Some("not_found")
+}
+
+/// Why nothing else was started: the agent in terminal `address` ended,
+/// but the terminal couldn't be closed (`e`).
 fn not_closed(address: &str, e: &str) -> String {
     format!(
-        "Sheepy couldn't close {address} ({e}), so nothing else was started: quit it there, then try again"
+        "It ended in {address}, but Sheepy couldn't close that terminal ({e}), so nothing else \
+         was started: resume it from Archived (⌘⇧F) once that terminal is gone."
     )
+}
+
+/// What the person reads when a conversation that ended where it ran (a
+/// session ended there, a chat stopped) couldn't go on (`e`).
+fn after_it_ended(e: NotStarted) -> String {
+    match e {
+        NotStarted::Failed(e) => format!(
+            "It ended there, but couldn't start here. {} The conversation is kept: \
+             resume it from Archived (⌘⇧F).",
+            sentence(&e)
+        ),
+        NotStarted::MayRun(e) => format!("It ended there. {e}"),
+    }
 }
 
 /// `text` as a sentence of its own: a capital first, a full stop last.
@@ -838,6 +870,7 @@ async fn restart_timed(
     for l in labels {
         args.extend(["--label".into(), l]);
     }
+    args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
     args.push("--".into());
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
@@ -1179,14 +1212,7 @@ async fn take_over_timed(
         title,
     )
     .await
-    .map_err(|e| match e {
-        NotStarted::Failed(e) => format!(
-            "It ended there, but couldn't start here. {} The conversation is kept: \
-             resume it from Archived (⌘⇧F).",
-            sentence(&e)
-        ),
-        NotStarted::MayRun(e) => format!("It ended there. {e}"),
-    })
+    .map_err(after_it_ended)
 }
 
 /// Whether conversation `session` of `agent`, running outside Sheepy in
@@ -1236,20 +1262,33 @@ async fn can_take_over(
     Ok(())
 }
 
-/// Where conversation `session` is open in Sheepy on `machine`, if it is:
-/// in a live terminal there whose program resumes it (a helper, starting or
-/// not, or the agent itself: herdr-core's list), else in a chat whose
+/// The label Sheepy puts on every terminal it starts on a conversation
+/// (a chat's helper, or the agent's own screen): the conversation's id.
+/// herdr-core keeps labels for a terminal's life, also once a shell took
+/// its program's place, which changes its argv (kept.rs:122).
+const SESSION_LABEL: &str = "sheepy.session";
+
+/// Where conversation `session` is open on `machine`, if it is: a live
+/// terminal there that Sheepy started on it (`SESSION_LABEL`), or whose
+/// program (as started, or in front now) resumes it, or else a chat whose
 /// helper's state says it runs it. `except`: a process being taken over,
-/// whose own terminal doesn't count. An error when that can't be told.
+/// whose own terminal doesn't count. An error when that can't be told:
+/// the machine's list, or a terminal's record, didn't come.
+///
+/// A machine is asked alone (`ls --on`), which answers its own list or an
+/// error; the list of every machine leaves out one that's slow to answer
+/// (api.rs:359-368). `ls` sums each terminal up without its labels or argv
+/// (cli/output.rs:147-160), so each live one's record is read (`get`).
 async fn open_in(
     machine: Option<&str>,
     session: &str,
     except: Option<u64>,
 ) -> Result<Option<String>, String> {
-    let (helper, list) = tokio::join!(
-        agentd::running_with(machine, session),
-        hc::run(&["ls", "--json"])
-    );
+    let mut ls = vec!["ls", "--json"];
+    if let Some(m) = machine {
+        ls.extend(["--on", m]);
+    }
+    let (helper, list) = tokio::join!(agentd::running_with(machine, session), hc::run(&ls));
     let helper = helper?;
     let list = list?;
     if !list.ok() {
@@ -1257,36 +1296,44 @@ async fn open_in(
     }
     let list: Value = serde_json::from_str(list.stdout.trim())
         .map_err(|_| "herdr-core's list of terminals couldn't be read".to_string())?;
-    let all = |field: &str| list[field].as_array().cloned().unwrap_or_default();
-    if let Some(m) = machine
-        && let Some(state) = all("machines")
-            .iter()
-            .find(|v| v["name"] == m)
-            .and_then(|v| v["state"].as_str())
-        && state != "connected"
-    {
-        return Err(format!(
-            "Sheepy can't tell what runs on {m}: it's {}",
-            state.replace('_', " ")
-        ));
+    let live: Vec<String> = list["terminals"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["state"] == "live")
+        .filter_map(|t| t["address"].as_str())
+        .filter(|a| hc::machine_of(a) == machine)
+        .map(String::from)
+        .collect();
+    let mut records = tokio::task::JoinSet::new();
+    for (i, address) in live.iter().cloned().enumerate() {
+        records.spawn(async move { (i, hc::run(&["get", &address, "--json"]).await) });
     }
-    let terminal = all("terminals").into_iter().find(|t| {
-        t["state"] == "live"
-            && t["address"]
-                .as_str()
-                .is_some_and(|a| hc::machine_of(a) == machine)
-            && !except.is_some_and(|p| {
-                t["pid"].as_u64() == Some(p) || t["foreground"]["pid"].as_u64() == Some(p)
-            })
-            && t["argv"]
-                .as_array()
-                .is_some_and(|argv| resumes(argv, session))
-    });
-    Ok(match (terminal, helper) {
-        (Some(t), _) => Some(format!(
-            "in {}",
-            t["address"].as_str().unwrap_or("a terminal")
-        )),
+    let mut open = None;
+    while let Some(got) = records.join_next().await {
+        let (i, got) = got.map_err(|e| e.to_string())?;
+        let got = got?;
+        match terminal_now(&got)? {
+            TerminalNow::Live => {}
+            // It ended since the list.
+            TerminalNow::Finished | TerminalNow::Gone => continue,
+        }
+        let t: Value = serde_json::from_str(got.stdout.trim()).unwrap_or(Value::Null);
+        let theirs = except.is_some_and(|p| {
+            t["pid"].as_u64() == Some(p) || t["foreground"]["pid"].as_u64() == Some(p)
+        });
+        let runs_it = t["labels"][SESSION_LABEL] == session
+            || [&t["argv"], &t["foreground"]["argv"]]
+                .into_iter()
+                .filter_map(Value::as_array)
+                .any(|argv| resumes(argv, session));
+        if runs_it && !theirs {
+            // The first listed, whichever answered first.
+            open = Some(open.map_or(i, |o: usize| o.min(i)));
+        }
+    }
+    Ok(match (open, helper) {
+        (Some(i), _) => Some(format!("in {}", live[i])),
         (None, Some(_)) => Some("in a chat".into()),
         (None, None) => None,
     })
@@ -1395,6 +1442,9 @@ async fn resume_timed(
     agent: Option<String>,
 ) -> Result<String, String> {
     let kind = Agent::parse(agent.as_deref())?;
+    // One move of it at a time: two resumes at once (a reopen after a
+    // restart and a click, two windows) would both find it not open.
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     if let Some(at) = open_in(machine.as_deref(), &session, None).await? {
         return Err(format!("It's open in Sheepy already ({at})."));
     }
@@ -1441,7 +1491,9 @@ enum Chat {
 /// or agent stops as it starts), in a terminal of its own, its agent's own
 /// screen, titled `title`: its address. So a conversation that was running
 /// somewhere is never left with nothing, and never runs twice: the terminal
-/// starts only once the chat's is confirmed gone.
+/// starts only once the chat's is confirmed gone, and nothing runs the
+/// conversation there (herdr-core's list): a start whose reply was lost
+/// may have started (remote.rs:165-170, remote/run.rs:9).
 #[allow(clippy::too_many_arguments)] // what places the conversation, each one
 async fn chat_else_terminal(
     clock: &mut timing::Clock,
@@ -1475,6 +1527,22 @@ async fn chat_else_terminal(
                 }
             }
             Err(e) => log::warn!("the chat couldn't start ({e}); resuming in a terminal"),
+        }
+    }
+    let place = machine.unwrap_or("this computer");
+    match open_in(machine, session, None).await {
+        Ok(None) => {}
+        Ok(Some(at)) => {
+            return Err(NotStarted::MayRun(format!(
+                "Its chat may still be starting on {place} ({at}), so nothing else was started: \
+                 look for it in the sidebar."
+            )));
+        }
+        Err(e) => {
+            return Err(NotStarted::MayRun(format!(
+                "Sheepy can't tell whether its chat started on {place} ({e}), so nothing else \
+                 was started: look for it in the sidebar before starting it again."
+            )));
         }
     }
     let r = resume_in_terminal(
@@ -1537,7 +1605,13 @@ async fn resume_in_terminal(
     if let Some(m) = &machine {
         args.extend(["--on".into(), m.clone()]);
     }
-    args.extend(["--label".into(), where_label, "--".into()]);
+    args.extend([
+        "--label".into(),
+        where_label,
+        "--label".into(),
+        format!("{SESSION_LABEL}={session}"),
+        "--".into(),
+    ]);
     args.extend(agent_argv(machine.as_deref(), agent).await);
     args.extend(agent.resume_args(&session));
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1848,21 +1922,46 @@ fn helper_labels(key: &str, agent: Agent) -> Vec<String> {
     ]
 }
 
-/// Waits for a helper (in terminal `address`) to take messages (20 s at
-/// most), timing it: "ready", of which "agent" was its agent getting going,
-/// as the helper saw it.
+/// How long a chat's helper has to take messages before Sheepy gives up
+/// on it. (Tests set their own: `ready_watch`.)
+#[cfg_attr(test, allow(dead_code))]
+const READY_SECS: u64 = 20;
+
+/// Waits for a helper (in terminal `address`) to take messages
+/// (`READY_SECS` at most), timing it: "ready", of which "agent" was its
+/// agent getting going, as the helper saw it.
 async fn ready(
     clock: &mut timing::Clock,
     machine: Option<&str>,
     key: &str,
     address: &str,
 ) -> Result<(), String> {
-    let r = agentd::wait_ready(machine, key, address, 20).await;
+    #[cfg(not(test))]
+    let secs = READY_SECS;
+    #[cfg(test)]
+    let secs = ready_watch::SECS.with(std::cell::Cell::get);
+    let r = agentd::wait_ready(machine, key, address, secs).await;
     clock.step("ready");
     if let Ok(Some(ms)) = r {
         clock.add("agent", ms);
     }
+    #[cfg(test)]
+    if let Err(e) = &r {
+        ready_watch::GAVE_UP.with(|g| g.borrow_mut().push(e.clone()));
+    }
     r.map(|_| ())
+}
+
+/// For tests, on the test's thread: how long `ready` waits, and why it gave
+/// up each time. The wait is long unless a test says, so a test that
+/// expects Sheepy to give up on a chat at once checks why it did (an
+/// event), never how long it took: no load can make that fail.
+#[cfg(test)]
+mod ready_watch {
+    thread_local! {
+        pub static SECS: std::cell::Cell<u64> = const { std::cell::Cell::new(120) };
+        pub static GAVE_UP: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
 }
 
 /// Starts a helper resuming `session` in `cwd` on `machine` (in `group`
@@ -1904,6 +2003,10 @@ async fn start_helper(
         ]);
     }
     args.extend(helper_labels(&key, agent));
+    // A fork is a conversation of its own.
+    if fork.is_none() {
+        args.extend(["--label".into(), format!("{SESSION_LABEL}={session}")]);
+    }
     args.push("--".into());
     args.extend(agentd::helper_argv(
         &key,
@@ -2013,6 +2116,7 @@ async fn agent_restart(
         return Err("not a session".into());
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     agentd::stop(machine.as_deref(), &key).await?;
     remove_terminal(&address)
         .await
@@ -2027,7 +2131,8 @@ async fn agent_restart(
         Chat::Named,
         title,
     )
-    .await?;
+    .await
+    .map_err(after_it_ended)?;
     log::info!("restarted {address}'s helper on this Sheepy's: {new}");
     Ok(new)
 }
@@ -2053,6 +2158,7 @@ async fn agent_to_terminal(
 ) -> Result<String, String> {
     let kind = Agent::parse(Some(&agent))?;
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     agentd::stop(machine.as_deref(), &key).await?;
     remove_terminal(&address)
         .await
@@ -2089,6 +2195,7 @@ async fn agent_from_terminal(
         return Err("not a session".into());
     }
     let machine = address.split_once('/').map(|(m, _)| m.to_string());
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     // The window's pid is from when it last looked: the person may have
     // quit that agent there and started another since.
     let got = hc::run(&["get", &address, "--json"]).await?;
@@ -2123,7 +2230,8 @@ async fn agent_from_terminal(
         Chat::Named,
         title,
     )
-    .await?;
+    .await
+    .map_err(after_it_ended)?;
     log::info!(
         "moved {address} ({}) to Sheepy's chat: {new}",
         kind.program()

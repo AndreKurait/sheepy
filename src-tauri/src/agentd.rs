@@ -458,16 +458,14 @@ mod tests {
     }
 
     /// A helper whose terminal is gone (removed as it started) has nothing
-    /// to wait for: that's known at once, not after the whole wait.
+    /// to wait for: that's known at once, by its own reason, not after the
+    /// whole wait (long enough here that its end would fail the test).
     #[tokio::test]
     async fn a_helper_whose_terminal_is_gone_is_given_up_on_at_once() {
         let _home = hc::fake::Home::new();
         let _herdr = hc::fake::Herdr::with_terminals("");
-        let began = std::time::Instant::now();
-        let r = wait_ready(None, &new_key(), "t9", 5).await;
-        let took = began.elapsed();
+        let r = wait_ready(None, &new_key(), "t9", 600).await;
         assert_eq!(r, Err("the chat's helper's terminal is gone".into()));
-        assert!(took < std::time::Duration::from_secs(2), "took {took:?}");
     }
 
     /// A conversation is open in a helper only while that helper runs: a
