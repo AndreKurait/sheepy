@@ -52,8 +52,10 @@ jobs:
       # Pinned, here only: rustc decides what llvm-cov measures (which code
       # gets line counts), so a new release could move the Rust share with
       # no code change. Bump it on purpose. Contributors and the release
-      # build keep their own toolchain.
-      - uses: dtolnay/rust-toolchain@master
+      # build keep their own toolchain. The action is pinned to a commit
+      # too (its master branch on 2026-12-10, "Add 1.100.1 patch release"),
+      # so a push to it can't change what this gate runs.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master, 2026-12-10; installs rust 1.100.1
         with:
           toolchain: 1.100.1
           components: rustfmt, clippy, llvm-tools-preview

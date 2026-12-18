@@ -39,8 +39,8 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   for (const step of ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]) assert.ok(rust.includes(`run: ${step}`), step);
   assert.match(rust, /components: .*llvm-tools-preview/);
   // Pinned, so a new rustc can't move the Rust share with no code change: an exact version, in this job only.
-  assert.match(rust, /uses: dtolnay\/rust-toolchain@master\n {8}with:\n {10}toolchain: \d+\.\d+\.\d+\n/);
-  assert.doesNotMatch(rust, /rust-toolchain@stable/);
+  // The action too, at a full commit (a branch such as master or stable moves), with its version in a comment.
+  assert.match(rust, /uses: dtolnay\/rust-toolchain@[0-9a-f]{40} # .*\d+\.\d+\.\d+\n {8}with:\n {10}toolchain: \d+\.\d+\.\d+\n/);
   assert.ok(!existsSync(new URL("../rust-toolchain.toml", import.meta.url)) && !existsSync(new URL("../src-tauri/rust-toolchain.toml", import.meta.url)), "no repo-wide pin: contributors and the release build keep their toolchain");
   // Pinned, so a new release can't drop the flag's name below or change llvm-cov's default filter.
   assert.match(rust, /tool: cargo-llvm-cov@0\.9\.4\n/);
