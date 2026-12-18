@@ -812,8 +812,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if "error" in m:
                     text = (m["error"] or {}).get("message") or "Codex refused %s" % what
                     h.emit("error", text=text)
-                    if what == "turn/start":
-                        h.set(state="idle")
+                    if what in ("turn/start", "thread/compact/start"):
+                        # A turn it won't start: what it's doing without it.
+                        with asks_lock:
+                            h.set(state=now())
                     # Without these there's no conversation: this helper is done.
                     if what in ("initialize", "thread"):
                         refused[0] = text

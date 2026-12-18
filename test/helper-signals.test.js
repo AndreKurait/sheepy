@@ -884,6 +884,22 @@ test("Codex: a sub-agent's turn end withdraws its questions too: idle once the m
   for (const { states } of [afterMain, duringMain]) assert.deepEqual(settled(states.at(-1)), idle(1));
 });
 
+test("Codex: a refused turn says why and still waits while a sub-agent's question is listed; a refused /compact isn't working for good", async () => {
+  // Its name, said after the refusal, says the helper has read it.
+  const refused = ["refuse", note("thread/name/updated", { threadId: "main", threadName: "Refused" })];
+  const [message, compact] = await Promise.all([
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")], refused],
+      [send(), { ...send("again"), when: (s) => s.state === "waiting" }, { c: "answer", id: 5, behavior: "allow", when: (s) => s.title === "Refused" }]),
+    run("codex", [refused], [send("/compact")]),
+  ]);
+  assert.deepEqual(settled(message.states.find((s) => s.title === "Refused")),
+    { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] }, "never idle while it lists a question");
+  assert.deepEqual(trail(message.events), ["status idle", "status working", "status idle", "ask 5", "status waiting", `error ${REFUSED}`, "asked 5", "status idle"]);
+  assert.deepEqual(settled(message.states.at(-1)), idle(1, { background: ["agent"] }));
+  assert.deepEqual(trail(compact.events), ["status idle", "status working", `error ${REFUSED}`, "status idle"]);
+  assert.deepEqual(settled(compact.states.at(-1)), idle(0));
+});
+
 test("Codex: /compact while a sub-agent's question is listed still waits on the person", async () => {
   const { states, events, requests } = await run("codex", [
     [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],
