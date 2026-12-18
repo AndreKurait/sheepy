@@ -1082,7 +1082,15 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             pace
         ));
         let waits = || WAITS.with(|w| w.borrow().clone());
-        until(reading, || waits().len() >= 5).await;
+        // Until encontra is asked past its 7 answers (then nothing new,
+        // without a wait): each answer's wait has been noted by then.
+        let answered = || {
+            std::fs::read_to_string(herdr.home().join("answered"))
+                .ok()
+                .and_then(|n| n.trim().parse::<u32>().ok())
+                .unwrap_or(0)
+        };
+        until(reading, || answered() > 7).await;
         // Doubling from 3 s, and from 3 s again after the first page and
         // after a follow that worked.
         assert_eq!(waits(), [3, 6, 3, 6, 3]);
