@@ -2,21 +2,25 @@
 // the floor CI holds it to. CI's rust job runs the tests once under
 // `cargo llvm-cov --lcov`, then this on the lcov file it writes.
 //
-// Only production lines count: those outside `#[cfg(test)]` modules (an
-// inline `mod tests { ... }`, or a whole file such as `#[cfg(test)] mod fake;`).
+// Every .rs file under src-tauri/src counts, except test-only ones: a file
+// whose parent declares it under `#[cfg(test)]` (such as `#[cfg(test)] mod
+// fake;`, or `mod support;` inside an inline `#[cfg(test)] mod tests { }`).
+// A file missing from the lcov file (CI's build didn't compile it, or it has
+// no functions) counts as 0 of its lines of code, and is named.
+//
+// Only production lines count: those outside inline `#[cfg(test)]` modules.
 // llvm-cov's own total (and --fail-under-lines) counts the tests' lines too,
 // and nearly all of those run, which raises the share.
 //
-// It also fails, naming file:line, on code the measurement can't see or
-// would misplace (rustProblems): production code under a cfg CI's build
-// doesn't compile, coverage(off), and module declarations whose file this
-// script can't find by name.
+// It also fails, naming file:line, inside the files CI compiles, on a cfg
+// whose code CI's build doesn't compile, on coverage(off), and on a `path`
+// attribute, which would break finding test-only files by name.
 //
 // Usage: node scripts/rust-coverage.mjs <lcov file>
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
-import { print, summary } from "./coverage.mjs";
+import { filesUnder, print, summary } from "./coverage.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** The crate's sources, under the repository and inside lcov's file paths. */
@@ -24,24 +28,17 @@ const RUST_SRC = "src-tauri/src/";
 /** Files whose modules live in their own folder, not in one named after them. */
 const ROOT_MODULE_FILES = new Set(["lib.rs", "main.rs", "mod.rs"]);
 
-/**
- * The cfg predicates (whitespace removed) whose code CI's measured build
- * compiles. That build is a Linux debug build (ci.yml's rust job), and
- * cargo llvm-cov builds the library both with and without cfg(test), so
- * `not(test)` code is measured too. Any other predicate, such as
- * target_os = "macos", windows or not(debug_assertions), may leave code out.
- */
-const MEASURED_CFGS = new Set(["test", "not(test)", "debug_assertions"]);
-/** A cfg(...) attribute's predicate opening, also inside cfg_attr; not cfg!(...), whose branches all compile. */
+/** A cfg(...) predicate's opening, also inside cfg_attr; not cfg!(...), whose branches all compile. */
 const CFG = /(?<![\w.:])cfg\s*\(/g;
 const COVERAGE_OFF = /coverage\s*\(\s*off\s*\)/g;
-const PATH_ATTRIBUTE = /#!?\[\s*path\b/g;
-/** `#[cfg(test)]`, any other attributes after it, then a module's head: its name and `;` or `{`. */
-const TEST_MODULE = /#\[cfg\(test\)\](?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])/g;
+/** An attribute that sets a module's file: `#[path = ...]`, also inside cfg_attr. */
+const PATH_ATTRIBUTE = /#!?\[[^\]]*\bpath\s*=/g;
+/** A module's head, after any attributes (group 1): its name (2), then `;` (its own file) or `{` (inline). */
+const MODULE = /((?:#\[[^\]]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?\bmod\s+([A-Za-z_][A-Za-z0-9_]*)\s*([;{])/g;
+const CFG_TEST = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
 const NOT_COMPILED = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
 const HIDDEN = "coverage(off) leaves this code out of the measurement";
-const PATH_REFUSED = "#[path] isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
-const NESTED_TEST_FILE = "a #[cfg(test)] module in a file of its own must be declared at the top level of its parent file: this script finds the file by the module's name";
+const PATH_REFUSED = "a path attribute isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
 
 /** A raw string's start (`r"`, `r#"`, `br##"`...), with its #s; not the end of a name. */
 const RAW_STRING = /(?<![A-Za-z0-9_])[bc]?r(#*)"/y;
@@ -94,9 +91,9 @@ function literalEnd(source, at) {
 /**
  * The source with comments, strings and character literals blanked out
  * (newlines kept), so the braces left are the code's own and every index
- * and line stays where it was.
+ * and line stays where it was. With `commentsOnly`, strings stay.
  */
-export function maskCode(source) {
+export function maskCode(source, { commentsOnly = false } = {}) {
   const out = source.split("");
   for (let i = 0; i < source.length; ) {
     const end = literalEnd(source, i);
@@ -104,7 +101,8 @@ export function maskCode(source) {
       i++;
       continue;
     }
-    for (let k = i; k < end; k++) if (out[k] !== "\n") out[k] = " ";
+    const isComment = source.startsWith("//", i) || source.startsWith("/*", i);
+    if (isComment || !commentsOnly) for (let k = i; k < end; k++) if (out[k] !== "\n") out[k] = " ";
     i = end;
   }
   return out.join("");
@@ -127,20 +125,32 @@ function bracketEnd(masked, open) {
 const lineAt = (text, index) => text.slice(0, index).split("\n").length;
 
 /**
- * A Rust file's `#[cfg(test)]` modules: `lines`, the 1-based lines of those
- * written inline (attribute to closing brace), and `files`, the names of
- * those in a file of their own (`#[cfg(test)] mod fake;`). `#[cfg(test)]` on
- * anything else (a function, a statement, a block) leaves it counted.
+ * A Rust file's test code: `lines`, the 1-based lines of its inline
+ * `#[cfg(test)]` modules (attributes to closing brace), and `files`, the
+ * modules in a file of their own it declares under `#[cfg(test)]`, as paths
+ * from its module folder ("fake" for `#[cfg(test)] mod fake;`,
+ * "tests/support" for `mod support;` inside `#[cfg(test)] mod tests { }`).
+ * `#[cfg(test)]` on anything else (a function, a statement, a block) leaves
+ * it counted.
  */
 export function testModules(source) {
   const masked = maskCode(source);
   const lines = new Set();
   const files = [];
-  for (const match of masked.matchAll(TEST_MODULE)) {
-    const [whole, name, opener] = match;
-    const end = opener === "{" ? bracketEnd(masked, match.index + whole.length - 1) : match.index + whole.length;
-    for (let line = lineAt(masked, match.index); line <= lineAt(masked, end - 1); line++) lines.add(line);
-    if (opener === ";") files.push(name);
+  // The inline modules the current declaration is inside, outermost first.
+  const enclosing = [];
+  for (const match of masked.matchAll(MODULE)) {
+    const [whole, attributes, name, opener] = match;
+    while (enclosing.length && enclosing.at(-1).end <= match.index) enclosing.pop();
+    const isTest = CFG_TEST.test(attributes) || enclosing.some((module) => module.isTest);
+    if (opener === "{") {
+      const end = bracketEnd(masked, match.index + whole.length - 1);
+      enclosing.push({ name, end, isTest });
+      if (isTest) for (let line = lineAt(masked, match.index); line <= lineAt(masked, end - 1); line++) lines.add(line);
+    } else if (isTest) {
+      files.push([...enclosing.map((module) => module.name), name].join("/"));
+      for (let line = lineAt(masked, match.index); line <= lineAt(masked, match.index + whole.length - 1); line++) lines.add(line);
+    }
   }
   return { lines, files };
 }
@@ -174,31 +184,101 @@ function moduleFolder(file) {
 }
 
 /**
- * The crate's files in the lcov that aren't a `#[cfg(test)]` module (or
- * inside one), each as { file, hits, source, testLines }: testLines are the
- * lines of its inline `#[cfg(test)]` modules. `readSource(file)` reads a
- * file under src-tauri/src.
+ * The crate's production files, each as { file, source, hits, testLines }:
+ * every file in `sources` ({ path under src-tauri/src: its text }, all the
+ * crate's .rs files) that isn't test-only. `hits` is its lcov line counts,
+ * or null when the lcov file doesn't have it.
  */
-function productionFiles(lcov, readSource) {
+function productionFiles(lcov, sources) {
   const hits = parseLcov(lcov);
-  const sources = new Map([...hits.keys()].map((file) => [file, readSource(file)]));
-  const modules = new Map([...sources].map(([file, source]) => [file, testModules(source)]));
-  const testOnly = [...modules].flatMap(([file, { files }]) => files.map((name) => posix.join(moduleFolder(file), name)));
+  const unknown = [...hits.keys()].filter((file) => !(file in sources));
+  if (unknown.length) throw new Error(`the lcov file has files that aren't in ${RUST_SRC}: ${unknown.join(", ")}`);
+  const modules = new Map(Object.entries(sources).map(([file, source]) => [file, testModules(source)]));
+  const testOnly = [...modules].flatMap(([file, { files }]) => files.map((path) => posix.join(moduleFolder(file), path)));
   const isTestOnly = (file) => testOnly.some((module) => file === `${module}.rs` || file.startsWith(`${module}/`));
-  return [...hits]
+  return Object.entries(sources)
     .filter(([file]) => !isTestOnly(file))
-    .map(([file, lines]) => ({ file, hits: lines, source: sources.get(file), testLines: modules.get(file).lines }));
+    .map(([file, source]) => ({ file, source, hits: hits.get(file) ?? null, testLines: modules.get(file).lines }));
 }
 
-/** Each of the crate's production files as { file, tested, total } lines: the lcov's, less its test modules'. */
-export function rustFiles(lcov, readSource) {
-  return productionFiles(lcov, readSource).map(({ file, hits, testLines }) => {
+/** How many of a file's production lines hold code (neither blank nor only comments), for one the lcov file doesn't have. */
+function unmeasuredLines(source, testLines) {
+  return maskCode(source, { commentsOnly: true })
+    .split("\n")
+    .filter((line, i) => line.trim() !== "" && !testLines.has(i + 1)).length;
+}
+
+/**
+ * Each of the crate's production files as { file, tested, total } lines:
+ * the lcov's, less its test modules'; for a file the lcov doesn't have, 0
+ * of its lines of code.
+ */
+export function rustFiles(lcov, sources) {
+  return productionFiles(lcov, sources).map(({ file, source, hits, testLines }) => {
+    if (!hits) return { file, tested: 0, total: unmeasuredLines(source, testLines) };
     const counted = [...hits].filter(([line]) => !testLines.has(line));
     return { file, tested: counted.filter(([, count]) => count > 0).length, total: counted.length };
   });
 }
 
-/** The cfg(...) predicates in production lines that CI's measured build may not compile: [{ index, predicate }]. */
+/** "src-tauri/src/<file>: ..." for each production file the lcov file doesn't have. */
+export function unmeasuredFiles(lcov, sources) {
+  return productionFiles(lcov, sources)
+    .filter(({ hits }) => !hits)
+    .map(({ file, source, testLines }) => `${RUST_SRC}${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so it counts as 0 of its ${unmeasuredLines(source, testLines)} lines`);
+}
+
+/**
+ * A cfg atom's value in CI's measured build, a Linux debug build that
+ * cargo llvm-cov compiles both with and without cfg(test): true, false,
+ * or null when it isn't known there (such as feature = "x" or coverage).
+ */
+function atomValue(name, value, isTestBuild) {
+  if (name === "test" && value === null) return isTestBuild;
+  if (name === "unix" && value === null) return true;
+  if (name === "windows" && value === null) return false;
+  if (name === "debug_assertions" && value === null) return true;
+  if (name === "target_os" && value !== null) return value === "linux";
+  if (name === "target_family" && value !== null) return value === "unix";
+  return null;
+}
+
+/** A cfg predicate's value (true, false or null for not known) in one of CI's two builds. */
+export function cfgValue(predicate, isTestBuild) {
+  const tokens = [...predicate.matchAll(/[A-Za-z_]\w*|"(?:[^"\\]|\\.)*"|\S/g)].map((match) => match[0]);
+  let at = 0;
+  const parse = () => {
+    const name = tokens[at++];
+    if (tokens[at] === "=") {
+      at++;
+      const literal = tokens[at++] ?? "";
+      return atomValue(name, literal.startsWith('"') ? JSON.parse(literal) : literal, isTestBuild);
+    }
+    if (tokens[at] !== "(") return atomValue(name, null, isTestBuild);
+    at++;
+    const values = [];
+    while (at < tokens.length && tokens[at] !== ")") {
+      values.push(parse());
+      if (tokens[at] === ",") at++;
+    }
+    at++;
+    if (name === "not" && values.length === 1) return values[0] === null ? null : !values[0];
+    if (name === "any") return values.includes(true) ? true : values.includes(null) ? null : false;
+    if (name === "all") return values.includes(false) ? false : values.includes(null) ? null : true;
+    return null;
+  };
+  try {
+    const value = parse();
+    return at === tokens.length ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Whether CI's coverage build compiles the code under this cfg predicate: true in its test build or the other. */
+const isMeasured = (predicate) => cfgValue(predicate, true) === true || cfgValue(predicate, false) === true;
+
+/** The cfg(...) predicates in production lines CI's build doesn't compile: [{ index, predicate }]. */
 function unmeasuredCfgs(source, masked, isProduction) {
   return [...masked.matchAll(CFG)]
     .map((match) => {
@@ -206,51 +286,58 @@ function unmeasuredCfgs(source, masked, isProduction) {
       // From the source, not the masked code, which blanks a predicate's strings.
       return { index: match.index, predicate: source.slice(open + 1, bracketEnd(masked, open) - 1) };
     })
-    .filter(({ index, predicate }) => isProduction(index) && !MEASURED_CFGS.has(predicate.replace(/\s/g, "")));
+    .filter(({ index, predicate }) => isProduction(index) && !isMeasured(predicate));
 }
 
-/** The `#[cfg(test)] mod name;` declarations inside braces (an inline module, a function): their indexes. */
-function nestedTestFiles(masked) {
-  const depthAt = (index) => [...masked.slice(0, index)].reduce((depth, c) => depth + (c === "{") - (c === "}"), 0);
-  return [...masked.matchAll(TEST_MODULE)].filter((match) => match[2] === ";" && depthAt(match.index) > 0).map((match) => match.index);
-}
-
-/** One production file's problems, as [{ line, why }]. */
-function problemsIn({ source, testLines }) {
+/** One file's problems, as [{ line, why }]; the cfg and coverage(off) ones only when CI compiles the file. */
+function problemsIn({ source, hits, testLines }) {
   const masked = maskCode(source);
   const isProduction = (index) => !testLines.has(lineAt(masked, index));
   const indexes = (pattern) => [...masked.matchAll(pattern)].map((match) => match.index);
-  return [
-    ...unmeasuredCfgs(source, masked, isProduction).map(({ index, predicate }) => ({ index, why: `#[cfg(${predicate.replace(/\s+/g, " ")})]: ${NOT_COMPILED}` })),
-    ...indexes(COVERAGE_OFF).filter(isProduction).map((index) => ({ index, why: HIDDEN })),
-    // In test code too: there a moved file could still take a production file's name.
-    ...indexes(PATH_ATTRIBUTE).map((index) => ({ index, why: PATH_REFUSED })),
-    ...nestedTestFiles(masked).map((index) => ({ index, why: NESTED_TEST_FILE })),
-  ].map(({ index, why }) => ({ line: lineAt(masked, index), why }));
+  const compiled = hits
+    ? [
+        ...unmeasuredCfgs(source, masked, isProduction).map(({ index, predicate }) => ({ index, why: `#[cfg(${predicate.replace(/\s+/g, " ")})]: ${NOT_COMPILED}` })),
+        ...indexes(COVERAGE_OFF).filter(isProduction).map((index) => ({ index, why: HIDDEN })),
+      ]
+    : [];
+  // In test code too: there a moved file could still take a production file's name.
+  const paths = indexes(PATH_ATTRIBUTE).map((index) => ({ index, why: PATH_REFUSED }));
+  return [...compiled, ...paths].map(({ index, why }) => ({ line: lineAt(masked, index), why }));
 }
 
 /**
  * Production code the measurement can't see or would misplace, as
  * "src-tauri/src/<file>:<line>: <why>", in file and line order.
  */
-export function rustProblems(lcov, readSource) {
-  return productionFiles(lcov, readSource).flatMap((production) =>
+export function rustProblems(lcov, sources) {
+  return productionFiles(lcov, sources).flatMap((production) =>
     problemsIn(production)
       .sort((a, b) => a.line - b.line)
       .map(({ line, why }) => `${RUST_SRC}${production.file}:${line}: ${why}`),
   );
 }
 
-/** Prints the crate's lines against the floor, then its problems: 0 when both pass, else 1. `src` holds the crate's sources. */
+/** The crate's .rs files under `src`: { path under it: its text }, in path order. */
+function crateSources(src) {
+  const files = filesUnder(src).filter((file) => file.endsWith(".rs")).sort();
+  return Object.fromEntries(files.map((file) => [posix.relative(src, file), readFileSync(file, "utf8")]));
+}
+
+/**
+ * Prints the crate's lines against the floor, the files the lcov file
+ * doesn't have, then its problems: 0 when the floor and the problems pass,
+ * else 1. `src` holds the crate's sources.
+ */
 export function main(lcovPath, src = join(ROOT, RUST_SRC)) {
   if (!lcovPath) throw new Error("usage: node scripts/rust-coverage.mjs <lcov file>");
   const lcov = readFileSync(lcovPath, "utf8");
-  const readSource = (file) => readFileSync(join(src, file), "utf8");
-  const files = rustFiles(lcov, readSource);
-  // An lcov of nothing here would pass as 100%.
-  if (files.length === 0) throw new Error(`${lcovPath} has no files under ${RUST_SRC}`);
+  // An lcov of nothing here would pass every file at 0, with no sign the path was wrong.
+  if (parseLcov(lcov).size === 0) throw new Error(`${lcovPath} has no files under ${RUST_SRC}`);
+  const sources = crateSources(src);
+  const files = rustFiles(lcov, sources);
   const passes = print("rust", summary(files.map((f) => ({ ...f, file: join(src, f.file) }))));
-  const problems = rustProblems(lcov, readSource);
+  for (const note of unmeasuredFiles(lcov, sources)) console.error(note);
+  const problems = rustProblems(lcov, sources);
   for (const problem of problems) console.error(problem);
   return passes && problems.length === 0 ? 0 : 1;
 }

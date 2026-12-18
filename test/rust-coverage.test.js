@@ -2,10 +2,12 @@
 // llvm-cov's lcov adds up over them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { maskCode, testModules, parseLcov, rustFiles, rustProblems, main } from "../scripts/rust-coverage.mjs";
+
+const NOT_COMPILED = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
 
 /** Source from lines, so tests can name lines by number (1-based). */
 const rust = (...lines) => lines.join("\n");
@@ -153,7 +155,7 @@ test("each file counts its production lines only, and test-only files are left o
     ...record("helpers.rs", [1, 1]),
     ...record("helpers/deep.rs", [1, 1]),
   );
-  assert.deepEqual(rustFiles(lcov, (file) => sources[file]), [
+  assert.deepEqual(rustFiles(lcov, sources), [
     { file: "lib.rs", tested: 1, total: 2 },
     { file: "hc.rs", tested: 0, total: 1 },
   ]);
@@ -181,17 +183,28 @@ test("production code under a cfg that CI's Linux debug build doesn't compile fa
     "    windows", //                           12
     "))]", //                                   13
     "fn spread() {}", //                        14
-    "#[cfg_attr(not(debug_assertions), cfg(unix))]", // 15
+    "#[cfg_attr(not(debug_assertions), cfg(not(unix)))]", // 15
     "fn inner_cfg() {}", //                     16
   );
-  const why = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
-  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), () => source), [
-    `src-tauri/src/lib.rs:1: #[cfg(target_os = "macos")]: ${why}`,
-    `src-tauri/src/lib.rs:3: #[cfg(not(debug_assertions))]: ${why}`,
-    `src-tauri/src/lib.rs:6: #[cfg(windows)]: ${why}`,
-    `src-tauri/src/lib.rs:10: #[cfg(any( target_os = "macos", windows ))]: ${why}`,
-    `src-tauri/src/lib.rs:15: #[cfg(unix)]: ${why}`,
+  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), { "lib.rs": source }), [
+    `src-tauri/src/lib.rs:1: #[cfg(target_os = "macos")]: ${NOT_COMPILED}`,
+    `src-tauri/src/lib.rs:3: #[cfg(not(debug_assertions))]: ${NOT_COMPILED}`,
+    `src-tauri/src/lib.rs:6: #[cfg(windows)]: ${NOT_COMPILED}`,
+    `src-tauri/src/lib.rs:10: #[cfg(any( target_os = "macos", windows ))]: ${NOT_COMPILED}`,
+    `src-tauri/src/lib.rs:15: #[cfg(not(unix))]: ${NOT_COMPILED}`,
   ]);
+});
+
+test("a cfg passes when CI's build compiles its code, in its test build or the other; one it may not compile fails", () => {
+  const compiled = ["unix", 'target_os = "linux"', "test", "not(test)", "debug_assertions", "any(test, debug_assertions)", "all(test, unix)",
+    'not(target_os = "macos")', "not(windows)", 'target_family = "unix"', 'any(windows, target_os = "linux")'];
+  const notCompiled = ['not(target_os = "linux")', 'target_os = "macos"', 'feature = "dock"', "coverage", "not(coverage)", "not(unix)",
+    "not(debug_assertions)", 'all(test, target_os = "macos")', 'any(windows, target_os = "macos")', "all(test, not(test))", "$meta", "not(test, unix)"];
+  const source = rust(...[...compiled, ...notCompiled].map((predicate) => `#[cfg(${predicate})] fn f() {}`));
+  assert.deepEqual(
+    rustProblems(lcovOf({ "lib.rs": source }), { "lib.rs": source }),
+    notCompiled.map((predicate, i) => `src-tauri/src/lib.rs:${compiled.length + i + 1}: #[cfg(${predicate})]: ${NOT_COMPILED}`),
+  );
 });
 
 test("the cfgs CI's coverage build compiles pass: test, not(test), debug_assertions, and any cfg in test code or comments", () => {
@@ -211,7 +224,7 @@ test("the cfgs CI's coverage build compiles pass: test, not(test), debug_asserti
     "    fn release_test() {}",
     "}",
   );
-  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), () => source), []);
+  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), { "lib.rs": source }), []);
 });
 
 test("coverage(off) in production code fails, as an attribute or under cfg_attr; in a test module it doesn't", () => {
@@ -227,66 +240,126 @@ test("coverage(off) in production code fails, as an attribute or under cfg_attr;
     "}", //                                                    9
   );
   const why = "coverage(off) leaves this code out of the measurement";
-  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), () => source), [
+  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), { "lib.rs": source }), [
     `src-tauri/src/lib.rs:1: ${why}`,
     `src-tauri/src/lib.rs:3: ${why}`,
   ]);
 });
 
-test("#[path] fails anywhere in the crate, so a production file can't take a test-only module's name", () => {
+test("a path attribute fails anywhere in the crate, also under cfg_attr, so a production file can't take a test-only module's name", () => {
   // The review's case: shared.rs is compiled into the app through prod_shared,
-  // but `#[cfg(test)] mod shared;` would have this script drop it as test-only.
+  // but `#[cfg(test)] mod shared;` makes it test-only to this script.
   const sources = {
     "lib.rs": rust(
-      "#[cfg(test)]", //                       1
-      "mod shared;", //                        2
-      '#[path = "shared.rs"]', //              3
-      "mod prod_shared;", //                   4
-      "#[cfg(test)]", //                       5
-      '#[path = "fake_impl.rs"]', //           6
-      "mod fake;", //                          7
+      "#[cfg(test)]", //                                              1
+      "mod shared;", //                                               2
+      '#[path = "shared.rs"]', //                                     3
+      "mod prod_shared;", //                                          4
+      "#[cfg(test)]", //                                              5
+      '#[path = "fake_impl.rs"]', //                                  6
+      "mod fake;", //                                                 7
+      '#[cfg_attr(target_os = "macos", path = "plat_mac.rs")]', //    8
+      "mod plat;", //                                                 9
     ),
     "shared.rs": "fn shipped() {}",
+    "plat.rs": "fn stub() {}",
   };
-  const why = "#[path] isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
-  assert.deepEqual(rustProblems(lcovOf(sources), (file) => sources[file]), [
+  const why = "a path attribute isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
+  assert.deepEqual(rustProblems(lcovOf(sources), sources), [
     `src-tauri/src/lib.rs:3: ${why}`,
     `src-tauri/src/lib.rs:6: ${why}`,
+    `src-tauri/src/lib.rs:8: ${why}`,
   ]);
 });
 
-test("a test-only module file declared inside an inline module or a function fails: its file isn't where this script looks", () => {
-  const source = rust(
-    "mod outer {", //            1
-    "    #[cfg(test)]", //       2
-    "    mod helpers;", //       3
-    "}", //                      4
-    "#[cfg(test)]", //           5
-    "mod fake;", //              6: the top of the file, so fake.rs; fine
+test("a file is test-only when its parent declares it under #[cfg(test)], inside inline modules too; a production file of the same name still counts", () => {
+  const lib = rust(
+    "#[cfg(test)]", //          1
+    "mod tests {", //           2
+    "    mod support;", //      3: tests/support.rs, test-only
+    "}", //                     4
+    "mod outer {", //           5
+    "    #[cfg(test)]", //      6
+    "    mod helpers;", //      7: outer/helpers.rs, test-only
+    "    pub mod real;", //     8: outer/real.rs
+    "}", //                     9
+    "mod helpers;", //         10: helpers.rs, production
   );
-  assert.deepEqual(rustProblems(lcovOf({ "lib.rs": source }), () => source), [
-    "src-tauri/src/lib.rs:2: a #[cfg(test)] module in a file of its own must be declared at the top level of its parent file: this script finds the file by the module's name",
+  const sources = { "lib.rs": lib, "tests/support.rs": "fn s() {}", "outer/helpers.rs": "fn h() {}", "outer/real.rs": "fn r() {}", "helpers.rs": "fn p() {}" };
+  assert.deepEqual(testModules(lib).files, ["tests/support", "outer/helpers"]);
+  assert.deepEqual(rustFiles(lcovOf(sources), sources), [
+    { file: "lib.rs", tested: 4, total: 4 },
+    { file: "outer/real.rs", tested: 1, total: 1 },
+    { file: "helpers.rs", tested: 1, total: 1 },
   ]);
+  assert.deepEqual(rustProblems(lcovOf(sources), sources), []);
 });
 
-test("the check exits 1 and names the problem when production code isn't measured, even above the floor", (t) => {
+/** Runs the check on a crate of `sources` ({ path: text }) with an lcov of `measured` (paths), its console output kept. */
+function check(t, sources, measured) {
   const crate = mkdtempSync(join(tmpdir(), "sheepy-rust-coverage-"));
   t.after(() => rmSync(crate, { recursive: true, force: true }));
-  const lib = rust("fn shipped() {}", '#[cfg(target_os = "macos")]', "mod mac;");
-  writeFileSync(join(crate, "lib.rs"), lib);
+  for (const [file, source] of Object.entries(sources)) {
+    mkdirSync(dirname(join(crate, file)), { recursive: true });
+    writeFileSync(join(crate, file), source);
+  }
   const lcov = join(crate, "rust.lcov");
-  writeFileSync(lcov, lcovOf({ "lib.rs": lib }));
+  writeFileSync(lcov, lcovOf(Object.fromEntries(measured.map((file) => [file, sources[file]]))));
   const errors = t.mock.method(console, "error", () => {});
   const logs = t.mock.method(console, "log", () => {});
-  assert.equal(main(lcov, crate), 1);
-  assert.deepEqual(
-    errors.mock.calls.map((c) => c.arguments[0]),
-    [`src-tauri/src/lib.rs:2: #[cfg(target_os = "macos")]: CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it`],
-  );
-  assert.match(logs.mock.calls.at(-1).arguments[0], /^rust lines tested: 100\.00% \(3 of 3\); the floor is 90%\.$/);
+  const exitCode = main(lcov, crate);
+  const out = { exitCode, errors: errors.mock.calls.map((c) => c.arguments[0]), logs: logs.mock.calls.map((c) => c.arguments[0]) };
+  errors.mock.restore();
+  logs.mock.restore();
+  return out;
+}
+const unmeasured = (file, lines) => `src-tauri/src/${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so it counts as 0 of its ${lines} lines`;
 
-  writeFileSync(join(crate, "lib.rs"), rust("fn shipped() {}", "fn more() {}", "fn last() {}"));
-  errors.mock.resetCalls();
-  assert.equal(main(lcov, crate), 0);
-  assert.equal(errors.mock.callCount(), 0);
+test("the check exits 1 and names the problem when production code isn't measured, even above the floor", (t) => {
+  const lib = rust("fn shipped() {}", '#[cfg(target_os = "macos")]', "mod mac;");
+  const failing = check(t, { "lib.rs": lib }, ["lib.rs"]);
+  assert.equal(failing.exitCode, 1);
+  assert.deepEqual(failing.errors, [`src-tauri/src/lib.rs:2: #[cfg(target_os = "macos")]: ${NOT_COMPILED}`]);
+  assert.equal(failing.logs.at(-1), "rust lines tested: 100.00% (3 of 3); the floor is 90%.");
+
+  const passing = check(t, { "lib.rs": rust("fn shipped() {}", "fn more() {}", "fn last() {}") }, ["lib.rs"]);
+  assert.equal(passing.exitCode, 0);
+  assert.deepEqual(passing.errors, []);
+});
+
+test("a file with an inner #![cfg] CI doesn't compile isn't in the lcov, so it counts as 0 of its lines of code, named", (t) => {
+  const lib = rust(...Array.from({ length: 40 }, (_, i) => `fn shipped_${i}() {}`), "pub mod dock;");
+  const dock = rust(
+    '#![cfg(target_os = "macos")]', // code
+    "", //                              blank
+    "/// The Dock's badge.", //          comment
+    "pub fn badge() -> u32 {", //        code
+    "    // seven", //                   comment
+    "    7", //                          code
+    "}", //                              code
+  );
+  const out = check(t, { "lib.rs": lib, "dock.rs": dock }, ["lib.rs"]);
+  assert.deepEqual(out.errors, [unmeasured("dock.rs", 4)]);
+  assert.ok(out.logs.some((line) => /^\s+0\.0%\s+0\/4\s+\S*dock\.rs$/.test(line)), out.logs.join("\n"));
+  assert.equal(out.logs.at(-1), "rust lines tested: 91.11% (41 of 45); the floor is 90%.");
+  assert.equal(out.exitCode, 0);
+});
+
+test("Mac-only module files a facade with no functions declares, or a cfg_attr path picks, count as 0, named", (t) => {
+  const sources = {
+    "lib.rs": rust("pub mod platform;", '#[cfg_attr(target_os = "macos", path = "plat_mac.rs")]', "mod plat;", "fn shipped() {}"),
+    "platform.rs": rust('#[cfg(target_os = "macos")]', "pub mod mac;", 'pub const NAME: &str = "x";'),
+    "platform/mac.rs": rust("pub fn mac() -> u32 {", "    1", "}"),
+    "plat.rs": "fn stub() {}",
+    "plat_mac.rs": rust("fn real() {", "    let _a = 1;", "}"),
+  };
+  const out = check(t, sources, ["lib.rs", "plat.rs"]);
+  assert.deepEqual(out.errors, [
+    unmeasured("plat_mac.rs", 3),
+    unmeasured("platform.rs", 3),
+    unmeasured("platform/mac.rs", 3),
+    "src-tauri/src/lib.rs:2: a path attribute isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count",
+  ]);
+  assert.equal(out.logs.at(-1), "rust lines tested: 35.71% (5 of 14); the floor is 90%.");
+  assert.equal(out.exitCode, 1);
 });
