@@ -34,8 +34,28 @@ CLOCK_SLACK = 2
 # the run: telling one Codex's log asks about every other Codex running.
 once_per_run = functools.lru_cache(maxsize=None)
 # Where Linux shows each process's folder and open files; macOS has no /proc, so
-# lsof is asked there. The tests point it at a stand-in.
+# lsof is asked there. SHEEPY_PROC is a seam for the tests, which point it at a
+# stand-in. It trusts no more than PATH does: whoever can set it in Sheepy's
+# environment can as well put their own ps and lsof first on PATH, and a log
+# still has to be a rollout file under ~/.codex/sessions (is_log).
 PROC = os.environ.get("SHEEPY_PROC", "/proc")
+# How long lsof may take for every Codex process at once. When it takes longer,
+# what they have open can't be read (not "nothing"). Sheepy waits 30 s for all of
+# discovery (src-tauri/src/logs.rs:99).
+LSOF_LIMIT = 5
+# A new session's log begins as its thread does, while the terminal program
+# starts (codex-rs/rollout/src/recorder.rs:933-941), and long before its first
+# write: one begun more than this many seconds after a Codex process started is
+# another's. Its cost: a Codex whose sign-in or folder-trust screen (shown
+# before the thread starts, tui/src/lib.rs:1472, 2043) waits longer has none.
+NEW_SESSION_START = 30
+# Codex's options that take a value: codex-rs/utils/cli/src/shared_options.rs,
+# config_override.rs:26-33, tui/src/cli.rs:87, cli/src/main.rs:345, 956-970.
+# --image (-i) takes any number of files, so it isn't here: its first file is
+# taken for the word after the options, and the answer is none.
+VALUED_OPTIONS = ("-c", "--config", "--enable", "--disable", "-m", "--model", "--local-provider", "-p",
+                  "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "--add-dir",
+                  "--env", "--remote", "--remote-auth-token-env")
 # The sources (threads.source) of the sessions `codex resume` resumes: its own
 # and VS Code's (codex-rs/tui/src/lib.rs:769-778). An older database without the
 # column (None) counts too: a label that counts when Codex's wouldn't only gives
@@ -45,9 +65,9 @@ RESUMABLE_SOURCES = (None, "cli", "vscode")
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
 # column with the rest as its heading).
-def run(*a):
+def run(*a, limit=10):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=10).stdout
+        return subprocess.run(a, capture_output=True, text=True, timeout=limit).stdout
     except Exception:
         return ""
 
@@ -81,14 +101,12 @@ def seconds(etime):
 
 @once_per_run
 def cwd_of(pid):
+    """The folder Codex process `pid` runs in, or None."""
     try:
         return os.path.realpath(os.readlink(os.path.join(PROC, str(pid), "cwd")))
     except Exception:
         pass
-    for line in run("lsof", "-a", "-d", "cwd", "-p", str(pid), "-Fn").splitlines():
-        if line.startswith("n"):
-            return os.path.realpath(line[1:])
-    return None
+    return lsof_codex().get(pid, (None, None))[0]
 
 
 def when(ts):
@@ -122,51 +140,107 @@ def locate(root):
 
 def codex_log(pid, words):
     """The log of Codex process `pid`, whose command line is `words`, or None
-    until which one it is can be told: the log it has open, else what its
-    command line and the logs' times show."""
-    return held_log(pid) or told_log(pid, words)
+    until which one it is can be told: the log it has open, when that could be
+    its session's, else what its command line and the logs' times show."""
+    return held_log(pid, words) or told_log(pid, words)
 
 
-@once_per_run
-def held_log(pid):
-    """The log Codex process `pid` has open, or None. Codex keeps a session's
-    log open while it runs (codex-rs/rollout/src/recorder.rs:1741-1743): from
-    the start of a resume (:983-985), and from a new session's first write
-    (:1881-1893). It's open in the process the session runs in, which is this
-    one only without Codex's shared background server: that's on by default
+def held_log(pid, words):
+    """The log Codex process `pid` (command line `words`) has open, when it
+    could be its session's; else None. Codex keeps a session's log open while
+    it runs (codex-rs/rollout/src/recorder.rs:1741-1743): from the start of a
+    resume (:983-985), and from a new session's first write (:1881-1893). It's
+    open in the process the session runs in, which is this one only without
+    Codex's shared background server: that's on by default
     (codex-rs/features/src/lib.rs:1277-1281), and holds the logs of every
-    session it runs. Its sub-agents' logs are left out; with two sessions' logs
-    open, which is this one's can't be told from them."""
-    logs = [path for path in open_files(pid) or [] if is_log(path)]
+    session it runs. Codex also opens other sessions' logs for a moment, to
+    list them (its resume picker: rollout/src/recorder.rs:406-437), so a log
+    counts only when it's the session its command line names, or a terminal
+    session begun in its folder since it started (a `/new` too). With two
+    sessions' logs that count, which is this one's can't be told from them."""
+    named = named_sessions(words) or set()
+    start, cwd = started_at(pid), cwd_of(pid)
     sessions = {}
-    for path in logs:
+    for path in open_logs(pid) or []:
         meta = meta_of(path) or {}
-        if not isinstance(meta.get("source"), dict):
-            sessions.setdefault(session_id(meta.get("id")), []).append(path)
+        session = session_id(meta.get("id"))
+        if session in named or begun_here(meta, start, cwd):
+            sessions.setdefault(session, []).append(path)
     return newest(sessions.popitem()[1]) if len(sessions) == 1 else None
 
 
+def begun_here(meta, start, cwd):
+    """Whether the log whose first line is `meta` is a terminal session begun
+    in folder `cwd` since `start` (each may be None: then no)."""
+    began = when(meta.get("timestamp"))
+    return (terminal_session(meta) and start is not None and began is not None and began >= start - CLOCK_SLACK
+            and cwd is not None and bool(meta.get("cwd")) and os.path.realpath(meta["cwd"]) == cwd)
+
+
+def terminal_session(meta):
+    """Whether a log's first line says it's a session of Codex's terminal
+    program: `cli` when the program runs it itself (codex-rs/tui/src/lib.rs:713),
+    else `vscode`, which Codex's shared background server, an app-server, writes
+    for every session (cli/src/main.rs:1406), with the "user" thread source the
+    terminal program asks for (tui/src/app_server_session.rs:3342; written in the
+    first line, rollout/src/recorder.rs:964). Not Sheepy's own chats (an
+    app-server too, asked for no thread source: sheepy_agent.py's thread/start),
+    `codex exec` or MCP jobs, or a sub-agent (its source is an object)."""
+    source = meta.get("source")
+    return source == "cli" or (source == "vscode" and meta.get("thread_source") == "user")
+
+
+@once_per_run
 def open_files(pid):
     """The paths process `pid` has open, or None when they can't be read (it
     has ended, or is another user's): /proc/<pid>/fd on Linux, else lsof."""
-    if os.path.isdir(PROC):
-        fd = os.path.join(PROC, str(pid), "fd")
+    if not os.path.isdir(PROC):
+        return lsof_codex().get(pid, (None, None))[1]
+    fd = os.path.join(PROC, str(pid), "fd")
+    try:
+        names = os.listdir(fd)
+    except OSError:
+        return None
+    paths = []
+    for name in names:
         try:
-            names = os.listdir(fd)
+            paths.append(os.readlink(os.path.join(fd, name)))
         except OSError:
-            return None
-        paths = []
-        for name in names:
-            try:
-                paths.append(os.readlink(os.path.join(fd, name)))
-            except OSError:
-                pass
-        return paths
-    # lsof's field output: p<pid>, then f<descriptor> and n<name> for each file.
-    # Every process it can see has a folder and a program, so no name means it
-    # can't see this one.
-    names = [line[1:] for line in run("lsof", "-n", "-P", "-p", str(pid), "-Fn").splitlines() if line.startswith("n")]
-    return names or None
+            pass
+    return paths
+
+
+def open_logs(pid):
+    """The session logs process `pid` has open, or None when what it has open
+    can't be read."""
+    paths = open_files(pid)
+    return None if paths is None else [path for path in paths if is_log(path)]
+
+
+@once_per_run
+def lsof_codex():
+    """{pid: (folder, [paths open])} of every Codex process lsof shows, asked
+    once for them all, within LSOF_LIMIT. One it doesn't show (it has ended,
+    is another user's, or lsof took too long) isn't there. lsof's field output
+    is p<pid>, then f<descriptor> and n<name> for each file; -b and -w keep it
+    from waiting on a network mount (lsof's manual)."""
+    pids = [str(pid) for pid, (_, words) in all_processes().items() if is_codex(words)]
+    shown = {}
+    pid = fd = None
+    out = run("lsof", "-n", "-P", "-b", "-w", "-Fpfn", "-p", ",".join(pids), limit=LSOF_LIMIT) if pids else ""
+    for line in out.splitlines():
+        kind, value = line[:1], line[1:]
+        if kind == "p" and value.isdigit():
+            pid = int(value)
+            shown[pid] = (None, [])
+        elif kind == "f":
+            fd = value
+        elif kind == "n" and pid in shown:
+            if fd == "cwd":
+                shown[pid] = (os.path.realpath(value), shown[pid][1])
+            else:
+                shown[pid][1].append(value)
+    return shown
 
 
 def is_log(path):
@@ -187,14 +261,11 @@ def told_log(pid, words):
         # `codex resume <label>`, or a new Codex's prompt that begins with
         # "resume" (ps shows both the same way): a log only once it's shown
         # which session it is.
-        rest = " ".join(words[2:])
-        if not rest or rest.startswith("-"):
-            return None  # --last or the picker: which one isn't on its command line
-        ids = codex_candidates(rest)
+        ids = named_sessions(words)
         if ids is None or len(ids) > 1:
-            return None
+            return None  # --last, the picker, or a label more than one session could be
         if ids:
-            return resumed_log(ids.pop(), pid)
+            return resumed_log(next(iter(ids)), pid)
         # No session has that label, so Codex wouldn't be resuming one: a
         # prompt that begins with "resume".
     elif "resume" in words[2:]:
@@ -203,6 +274,21 @@ def told_log(pid, words):
         # resume <label>` or a prompt with the word in it: which can't be told.
         return None
     return begun_with(pid)
+
+
+def named_sessions(words):
+    """The ids of the sessions Codex command line `words` names: the one it
+    resumes by its id, or those its label could be (codex_candidates); none
+    when it names none; None when it resumes one that isn't on it (--last,
+    the picker) or that can't be told."""
+    session = resumed_id(words)
+    if session:
+        return {session}
+    at = resume_at(words)
+    if at is None:
+        return set()
+    rest = " ".join(words[at + 1:])
+    return None if not rest or rest.startswith("-") else codex_candidates(rest)
 
 
 def session_id(text):
@@ -222,15 +308,16 @@ def resumed_id(words):
 
 
 def resume_at(words):
-    """Where Codex's `resume` command is on a command line: right after the
-    program (or `codex exec`), or after their options, since a prompt can't
-    begin with "-" (codex-rs/cli/src/main.rs:124). None when it isn't there:
-    "resume" anywhere else is a prompt's."""
-    start = 2 if words[1:2] == ["exec"] else 1
-    if "resume" not in words[start:]:
-        return None
-    at = words.index("resume", start)
-    return at if at == start or words[start].startswith("-") else None
+    """Where Codex's `resume` command is on a command line: the first word
+    after the program (or `codex exec`) that isn't an option or an option's
+    value, since a prompt can't begin with "-" (codex-rs/cli/src/main.rs:124).
+    None when that word isn't "resume": anywhere else it's a prompt's. An
+    option not in VALUED_OPTIONS is taken to have no value; were it to have
+    one, its value would be that word, and the answer none."""
+    at = 2 if words[1:2] == ["exec"] else 1
+    while at < len(words) and words[at].startswith("-"):
+        at += 2 if words[at] in VALUED_OPTIONS else 1
+    return at if words[at:at + 1] == ["resume"] else None
 
 
 def session_logs(session):
@@ -275,22 +362,50 @@ def resumed_log(session, pid):
 
 
 @once_per_run
-def codex_processes():
-    """{pid: command line words} of every outermost Codex running: not one a
-    Codex started (its sandbox, a command it runs), nor Codex's shared
-    background server (`codex app-server`, started apart from any terminal and
-    running many sessions: codex-rs/app-server-daemon/src/backend/pid_start.rs:130-190)."""
+def all_processes():
+    """{pid: (ppid, command line words)} of every process running."""
     procs = {}
     for line in run("ps", "-e", "-o", "pid=", "-o", "ppid=", "-o", "args=").splitlines():
         p = line.split(None, 2)
         if len(p) == 3 and p[0].isdigit() and p[1].isdigit():
             procs[int(p[0])] = (int(p[1]), p[2].split())
+    return procs
 
-    def is_codex(pid):
-        return pid in procs and os.path.basename(procs[pid][1][0]).startswith("codex")
+
+def is_codex(words):
+    """Whether a command line runs Codex: its program is codex-named."""
+    return bool(words) and os.path.basename(words[0]).startswith("codex")
+
+
+def is_app_server(words):
+    """Whether a Codex command line is an app-server."""
+    return words[1:2] == ["app-server"]
+
+
+def shared_server(words):
+    """Whether a Codex command line is its shared background server: an
+    app-server started with --managed-daemon, or by an older Codex, listening
+    on a socket (codex-rs/app-server-daemon/src/backend/pid_start.rs:146-165).
+    Not one a program talks to over stdin and stdout, as Sheepy's chats and
+    editors do (cli/src/main.rs:589-600: --listen stdio://, the default)."""
+    if not is_app_server(words):
+        return False
+    listens = [word.split("=", 1)[1] for word in words if word.startswith("--listen=")]
+    listens += [after for word, after in zip(words, words[1:]) if word == "--listen"]
+    return "--managed-daemon" in words or any(not listen.startswith("stdio") for listen in listens)
+
+
+@once_per_run
+def codex_processes():
+    """{pid: command line words} of every outermost Codex running, app-servers
+    that serve one program over stdin and stdout among them: not one a Codex
+    started (its sandbox, a command it runs), nor Codex's shared background
+    server (started apart from any terminal and running every terminal's
+    sessions: codex-rs/app-server-daemon/src/backend/pid_start.rs:130-190)."""
+    procs = all_processes()
     found = {}
     for pid, (ppid, words) in procs.items():
-        if is_codex(pid) and words[1:2] != ["app-server"] and not any(is_codex(p) for p in above(pid, procs)):
+        if is_codex(words) and not shared_server(words) and not any(is_codex(procs[p][1]) for p in above(pid, procs) if p in procs):
             found[pid] = words
     return found
 
@@ -302,25 +417,18 @@ def other_codexes(pid):
 
 def sessions_of(pid, words):
     """The ids of the sessions Codex process `pid` (command line `words`) could
-    be, from what shows of it: the log it has open, the id or label on its
-    command line, the log begun as it started; None when it could be any."""
-    held = held_log(pid)
-    if held:
-        return {log_session(held)}
-    session = resumed_id(words)
-    if session:
-        return {session}
-    sessions = set()
-    if words[1:2] == ["resume"]:
-        rest = " ".join(words[2:])
-        ids = codex_candidates(rest) if rest and not rest.startswith("-") else None
-        if ids is None:
-            return None
-        sessions |= ids
+    be running, from what shows of it: the logs it has open, the id or label on
+    its command line, the log begun as it started; None when it could be any.
+    An app-server shows its sessions only by their logs open."""
+    logs = open_logs(pid)
+    sessions = {log_session(path) for path in logs or []}
+    if is_app_server(words):
+        return sessions if logs is not None else None
+    named = named_sessions(words)
+    if named is None:
+        return None
     new = begun_with(pid)
-    if new:
-        sessions.add(log_session(new))
-    return sessions
+    return sessions | named | ({log_session(new)} if new else set())
 
 
 def log_session(path):
@@ -338,30 +446,43 @@ def started_at(pid):
 
 
 @once_per_run
+def log_holders():
+    """{real path: pids} of the session logs Codex processes have open."""
+    holders = {}
+    for pid, (_, words) in all_processes().items():
+        if is_codex(words):
+            for path in open_logs(pid) or []:
+                holders.setdefault(os.path.realpath(path), set()).add(pid)
+    return holders
+
+
+@once_per_run
 def begun_with(pid):
-    """A new Codex's log: the one in process `pid`'s folder that began closest
-    to when it did, not a sub-agent's (its source is an object), or None. A
-    session's log begins as the session does (codex-rs/rollout/src/recorder.rs:933-941),
-    so another Codex in that folder that began as close to it could be its
-    own: then None."""
-    start = started_at(pid)
+    """A new Codex's log: the terminal session's (terminal_session) in process
+    `pid`'s folder that began closest to when it did, at most NEW_SESSION_START
+    s after, or None. A session's log begins as the session does
+    (codex-rs/rollout/src/recorder.rs:933-941), so another Codex in that folder
+    that began as close to it could be its own: then None. When what Codex
+    processes have open can be read, one no Codex has open has ended, and one
+    another Codex has open (not the shared background server, which holds every
+    terminal's) is that one's: neither is this one's."""
+    start, cwd = started_at(pid), cwd_of(pid)
     if start is None:
         return None
-    cwd = cwd_of(pid)
+    seen = open_files(pid) is not None
     best = None
     for path in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
         try:
-            if os.path.getmtime(path) < start - 120:
+            if os.path.getmtime(path) < start - CLOCK_SLACK:
                 continue
         except OSError:
             continue
-        meta = meta_of(path)
-        if not meta or isinstance(meta.get("source"), dict):
-            continue
-        if cwd and meta.get("cwd") and os.path.realpath(meta["cwd"]) != cwd:
-            continue
+        meta = meta_of(path) or {}
         t = when(meta.get("timestamp"))
-        if t is None or t < start - 60 or t > start + 600:
+        if not begun_here(meta, start, cwd) or t > start + NEW_SESSION_START:
+            continue
+        holders = log_holders().get(os.path.realpath(path), set())
+        if seen and (not holders or any(not shared_server(all_processes()[h][1]) for h in holders - {pid})):
             continue
         gap = abs(t - start)
         if best is None or gap < best[0]:
@@ -524,6 +645,7 @@ def codex_tasks_from_files(limit=200):
     return out
 
 
+@once_per_run
 def codex_candidates(text):
     """The ids of the sessions `codex resume <text>` could resume, where `text`
     is what follows `resume` on its command line; None when that can't be told.
@@ -573,7 +695,7 @@ def codex_candidates(text):
     ids = [session_id(sid) for sid, _ in found if sid not in unresumable]
     if not all(ids):
         return None
-    return set(ids)
+    return frozenset(ids)
 
 
 @once_per_run

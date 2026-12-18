@@ -44,7 +44,10 @@ const READS_CODEX_DATABASE = spawnSync("python3", ["-I", "-c", "import sqlite3, 
 // that isn't there prints nothing and fails, as ps does.
 const PS = `#!/usr/bin/env python3
 import json, os, sys
-procs = json.load(open(os.path.join(os.path.dirname(sys.argv[0]), "procs.json")))
+here = os.path.dirname(sys.argv[0])
+with open(os.path.join(here, "calls.log"), "a") as log:
+    log.write(" ".join(["ps"] + sys.argv[1:]) + "\\n")
+procs = json.load(open(os.path.join(here, "procs.json")))
 cols, only, args = [], None, sys.argv[1:]
 for i, a in enumerate(args):
     if a == "-o":
@@ -60,25 +63,28 @@ sys.exit(0 if picked else 1)
 `;
 
 // lsof in field output (p<pid>, then f<descriptor> and n<name> for each file), from the same
-// procs.json: `-a -d cwd -p <pid> -Fn` gives the process's folder; `-p <pid> -Fn` its folder and
-// the files it has open (`files`). For a process without `files` it can't say, as for another
-// user's process: nothing, and it fails.
+// procs.json: `-p <pid>,<pid>... -Fpfn` gives each process's folder and the files it has open
+// (`files`, none if not given). A process with `lsof: false` it can't see, as another user's:
+// nothing for it, and it fails, as for a process that isn't there. With a file `lsof-hangs`
+// beside it, it hangs. Both stand-ins add each command line they're given to calls.log.
 const LSOF = `#!/usr/bin/env python3
-import json, os, sys
-procs = json.load(open(os.path.join(os.path.dirname(sys.argv[0]), "procs.json")))
+import json, os, sys, time
+here = os.path.dirname(sys.argv[0])
+with open(os.path.join(here, "calls.log"), "a") as log:
+    log.write(" ".join(["lsof"] + sys.argv[1:]) + "\\n")
+if os.path.exists(os.path.join(here, "lsof-hangs")):
+    time.sleep(120)
+procs = json.load(open(os.path.join(here, "procs.json")))
 args = sys.argv[1:]
-pid = int(args[args.index("-p") + 1])
-only_cwd = "-d" in args and args[args.index("-d") + 1] == "cwd"
-for p in procs:
-    if p["pid"] != pid or not (p.get("cwd") if only_cwd else "files" in p):
-        continue
-    print("p%d" % pid)
+pids = [int(pid) for pid in args[args.index("-p") + 1].split(",")]
+shown = [p for p in procs if p["pid"] in pids and p.get("lsof", True)]
+for p in shown:
+    print("p%d" % p["pid"])
     if p.get("cwd"):
         print("fcwd\\nn%s" % p["cwd"])
-    for i, name in enumerate([] if only_cwd else p["files"]):
+    for i, name in enumerate(p.get("files", [])):
         print("f%d\\nn%s" % (i + 3, name))
-    sys.exit(0)
-sys.exit(1)
+sys.exit(0 if len(shown) == len(pids) else 1)
 `;
 
 /** A machine for agents.py: a home, a bin folder with ps and lsof, a stand-in for /proc (empty: the
@@ -127,8 +133,10 @@ function machine(t, procs = []) {
 
 const lines = (...records) => records.map((r) => JSON.stringify(r) + "\n").join("");
 // A rollout's first line, as Codex writes it (keys from a real rollout).
-const sessionMeta = (id, cwd, timestamp, source = "cli") =>
-  ({ timestamp, type: "session_meta", payload: { id, timestamp, cwd, originator: "codex_cli_rs", cli_version: "0.178.0", source } });
+// `threadSource`: what the program that asked for the session called it, if anything.
+const sessionMeta = (id, cwd, timestamp, source = "cli", threadSource = undefined) =>
+  ({ timestamp, type: "session_meta", payload: { id, timestamp, cwd, originator: "codex_cli_rs", cli_version: "0.178.0", source,
+    ...(threadSource ? { thread_source: threadSource } : {}) } });
 // A turn's context, as Codex writes one before each turn.
 const turnContext = (timestamp, model, effort, collaborationEffort) => ({
   timestamp, type: "turn_context",
@@ -186,7 +194,7 @@ test("locate: a new Codex's log is the one in its folder that began closest to w
   }
 });
 
-test("locate: a log begun over a minute before the Codex, or over ten minutes after, isn't its own", (t) => {
+test("locate: a log begun well before the Codex, or well after, isn't its own", (t) => {
   const began = Date.now() - 1200 * SECOND; // ps says it has run for 20 minutes
   for (const [offset, note] of [[-90, "90 s before"], [630, "630 s after"]]) {
     const m = machine(t);
@@ -569,7 +577,7 @@ test("locate: the log the outermost Codex has open is its own, whatever its comm
     comm: "codex-code-mode-host", etime: "04:58", cwd: project, args: "/opt/homebrew/lib/node_modules/@openai/codex/vendor/codex/codex-code-mode-host" }] });
   assert.deepEqual(host.m.run("locate", "5000001"), found(host.logs.d), "a process of its own begun as its log did: not another Codex");
   const unseen = resumedByLabel(t, "resume Checkout timeout fix", { fresh: ["a"], via: "lsof", database: "none" });
-  assert.deepEqual(unseen.m.run("locate", "5000001"), found(unseen.logs.a), "lsof can't say what it has open: by its command line");
+  assert.deepEqual(unseen.m.run("locate", "5000001"), found(unseen.logs.a), "lsof shows it has no log open: by its command line");
 });
 
 test("locate: a label's session running in another Codex isn't this one's, though its log was written since this one started", (t) => {
@@ -622,6 +630,173 @@ test("locate: two new Codex processes in one folder: each has its own log, not t
   m.write(`${day}/rollout-2026-12-18T10-00-01-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(Date.now() - 299.5 * SECOND))));
   assert.deepEqual([m.run("locate", "5000001"), m.run("locate", "5000011")], [found(null), found(null)],
     "begun a second apart, one log as close to both: neither can be told");
+});
+
+// Codex's shared background server, which runs every terminal's sessions (codex-rs/tui/src/
+// startup_orchestration.rs:439-451), and a Sheepy chat: Sheepy's helper and the app-server it
+// talks to over stdin and stdout (src-tauri/src/sheepy_agent.py: `[program, "app-server"]`).
+const DAEMON = 5000030;
+const daemon = (args = "app-server --managed-daemon") => ({ pid: DAEMON, ppid: 1, tty: "??", comm: "codex", etime: "2-00:00:00",
+  cwd: "/srv/codex-daemon", args: `/Users/me/.codex/packages/standalone/current/codex ${args}` });
+const CHAT = 5000041;
+// The chat has run for an hour: its log here is of a session it began later.
+const sheepyChat = (cwd, server = "/opt/homebrew/bin/codex app-server") => [
+  { pid: CHAT - 1, ppid: 1, tty: "??", comm: "python3", etime: "01:00:00", args: "python3 -I -c <sheepy_agent.py> codex" },
+  { pid: CHAT, ppid: CHAT - 1, tty: "??", comm: "codex", etime: "01:00:00", cwd, args: server },
+];
+
+/** A new terminal Codex (5000003, under shell 5000001), run for 5 minutes in ~/shop, beside
+ * `others(project)`, with `logs`: [key, seconds after it began, source, thread source]. `seen`:
+ * what Codex processes have open can be read ("proc", or "lsof" on a machine without /proc), and
+ * `holds` { pid: [keys] } is what they have; else it can't be. */
+function newCodex(t, { args = "", logs = [], others = () => [], seen = null, holds = {} } = {}) {
+  const began = Date.now() - 300 * SECOND;
+  const m = machine(t);
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  const procs = [...codexUnder(5000001, 5000003, args, { etime: "05:00", cwd: project }), ...others(project)];
+  const paths = {};
+  for (const [key, after, source = "cli", threadSource] of logs) {
+    paths[key] = m.write(`.codex/sessions/2026/12/18/rollout-2026-12-18T10-00-00-${ID[key]}.jsonl`,
+      lines(sessionMeta(ID[key], project, iso(began + after * SECOND), source, threadSource)));
+  }
+  if (seen === "lsof") m.noProc();
+  const held = { 5000003: [], ...holds };
+  for (const [pid, keys] of Object.entries(seen ? held : {})) {
+    const files = keys.map((key) => paths[key]);
+    if (seen === "proc") m.holds(pid, files);
+    else procs.find((p) => p.pid === Number(pid)).files = files;
+  }
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs));
+  return { m, paths, project };
+}
+
+test("locate: a new terminal Codex's log is a terminal session's: not a Sheepy chat's, a job's or one that has ended", (t) => {
+  // In its own process a terminal Codex's sessions are `cli` (codex-rs/tui/src/lib.rs:713). Run by
+  // the shared server they're `vscode`, as every app-server's are (cli/src/main.rs:1406), with the
+  // thread source "user" the terminal asks for (tui/src/app_server_session.rs:3342).
+  const daemonMode = ["vscode", "user"];
+  const cases = [
+    [{ logs: [["a", 3]] }, "a", "its own, in its own process"],
+    [{ logs: [["a", 3, ...daemonMode]], others: () => [daemon()] }, "a", "its own, run by the shared server"],
+    [{ logs: [["c", 10, "vscode"]], others: sheepyChat }, null, "a Sheepy chat's begun in its folder 10 s after it"],
+    [{ logs: [["c", 10, "vscode"]], others: sheepyChat, seen: "proc", holds: { [CHAT]: ["c"] } }, null, "the same, the chat's log open in its app-server"],
+    [{ logs: [["x", 5, "exec", "user"]] }, null, "a `codex exec` job's"],
+    [{ logs: [["n", 5, "mcp"]] }, null, "an MCP job's"],
+    [{ logs: [["a", 3, "vscode", "user"]], others: sheepyChat, seen: "proc", holds: { [CHAT]: ["a"] } }, null,
+      "a terminal-like session another Codex (an editor's app-server) has open"],
+    [{ logs: [["y", 120]] }, null, "one begun 2 minutes after it: another Codex's, since ended"],
+    [{ logs: [["y", 31]] }, null, "one begun 31 s after it"],
+    [{ logs: [["y", -3]] }, null, "one begun 3 s before it"],
+    [{ logs: [["y", 10]], seen: "proc" }, null, "begun 10 s after it, and no Codex has it open: one that has ended"],
+    [{ logs: [["y", 10]], seen: "lsof" }, null, "the same, seen by lsof"],
+    [{ logs: [["a", 3, ...daemonMode]], others: () => [daemon()], seen: "proc", holds: { [DAEMON]: ["a"] } }, "a", "its own, open in the shared server"],
+    [{ logs: [["a", 3, ...daemonMode]], others: () => [daemon()], seen: "lsof", holds: { [DAEMON]: ["a"] } }, "a", "the same, seen by lsof"],
+  ];
+  for (const [options, want, note] of cases) {
+    const { m, paths } = newCodex(t, options);
+    assert.deepEqual(m.run("locate", "5000001"), found(paths[want]), note);
+  }
+});
+
+test("locate: a log a Codex has open is its own only when it could be its session", (t) => {
+  // Codex opens other sessions' logs for a moment to list them (its resume picker:
+  // codex-rs/rollout/src/recorder.rs:406-437); `b` here is an old session's.
+  const old = (key) => [key, -100 * 3600];
+  const cases = [
+    ["--no-daemon resume", { logs: [old("b")], holds: { 5000003: ["b"] } }, null, "the picker, reading another session's log"],
+    ["--no-daemon", { logs: [old("b")], holds: { 5000003: ["b"] } }, null, "a new Codex, reading another session's log"],
+    [`--no-daemon resume ${ID.a}`, { logs: [old("a"), old("b")], holds: { 5000003: ["b"] } }, "a",
+      "an id, another session's log open: the id wins"],
+    [`--no-daemon resume ${ID.a}`, { logs: [old("a"), ["y", 400]], holds: { 5000003: ["y"] } }, "y",
+      "an id, and a terminal session begun in its folder since (a /new): the open log wins"],
+    ["--no-daemon", { logs: [["y", 400, "exec"]], holds: { 5000003: ["y"] } }, null, "a new Codex with a job's log open"],
+  ];
+  for (const seen of ["proc", "lsof"]) {
+    for (const [args, options, want, note] of cases) {
+      const { m, paths } = newCodex(t, { args, seen, ...options });
+      assert.deepEqual(m.run("locate", "5000001"), found(paths[want]), `${seen}, ${args}: ${note}`);
+    }
+  }
+});
+
+test("locate: a label's session open in an app-server a program talks to (a Sheepy chat, an editor) isn't this one's", (t) => {
+  const prompt = "resume Checkout timeout fix go on with the tests";
+  const editor = (cwd) => [{ pid: CHAT, ppid: 5000040, tty: "??", comm: "codex", etime: "01:00:00", cwd,
+    args: "/Users/me/.vscode/extensions/openai.chatgpt-26.5.0-darwin-arm64/bin/macos-aarch64/codex app-server" }];
+  const cases = [
+    [(cwd) => sheepyChat(cwd), { [CHAT]: ["a"] }, "proc", null, "a Sheepy chat's app-server has its log open"],
+    [(cwd) => sheepyChat(cwd), { [CHAT]: ["a"] }, "lsof", null, "the same, seen by lsof"],
+    [editor, { [CHAT]: ["a"] }, "proc", null, "an editor's app-server has it open"],
+    [(cwd) => sheepyChat(cwd).map((p) => (p.pid === CHAT ? { ...p, lsof: false } : p)), {}, "lsof", null,
+      "an app-server whose open files lsof can't see: it could be running it"],
+    [(cwd) => sheepyChat(cwd), { [CHAT]: ["b"] }, "proc", "a", "a Sheepy chat running another session"],
+    [() => [daemon("app-server --listen unix:///Users/me/.codex/app-server.sock")], { [DAEMON]: ["a"] }, "proc", "a",
+      "an older Codex's shared server (a socket, not stdin): not counted"],
+  ];
+  for (const [others, holds, via, want, note] of cases) {
+    const { m, logs } = resumedByLabel(t, prompt, { fresh: ["a"], others, holds, via, database: "none" });
+    assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), note);
+  }
+});
+
+test("locate: an id in a prompt after an option without a value isn't resumed", (t) => {
+  const cases = [
+    [`--no-daemon why does resume ${ID.b} pick the wrong log`, null, "a prompt with \"resume <an id>\" after a flag"],
+    [`--no-daemon resume ${ID.a}`, "a", "a flag, then `resume <id>`"],
+    [`--search -m o3 resume ${ID.a}`, "a", "a flag and an option with its value, then `resume <id>`"],
+    [`-m o3 why does resume ${ID.b} pick`, null, "an option with its value, then a prompt"],
+    [`-i shot.png resume ${ID.a}`, null, "--image takes any number of files: which word ends them can't be told"],
+  ];
+  for (const [args, want, note] of cases) {
+    const { m, logs } = resumedByLabel(t, args, { database: "none" });
+    assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${args}: ${note}`);
+  }
+});
+
+test("locate: when a Codex's folder can't be told, no log begun as it started is its own", (t) => {
+  const { m } = newCodex(t, { others: () => [] });
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(codexUnder(5000001, 5000003, "", { etime: "05:00", lsof: false })));
+  m.write(".codex/sessions/2026/12/18/rollout-2026-12-18T10-00-00-elsewhere.jsonl",
+    lines(sessionMeta(ID.g, join(m.root, "other"), iso(Date.now() - 297 * SECOND))));
+  assert.deepEqual(m.run("locate", "5000001"), found(null), "a log in another folder begun as it started");
+});
+
+test("discover: lsof is asked once a run, for every Codex, and each process's start once; one that hangs costs its limit once", (t) => {
+  const m = machine(t);
+  m.noProc();
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  const procs = [];
+  for (let i = 0; i < 16; i++) {
+    procs.push(...codexUnder(5000100 + 10 * i, 5000103 + 10 * i, i % 2 ? `resume ${ID.a}` : "resume Checkout timeout fix",
+      { tty: `ttys${100 + i}`, etime: `0${i % 10}:00`, cwd: project, files: [] }));
+  }
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs));
+  m.write(".codex/session_index.jsonl", lines({ id: ID.a, thread_name: "Checkout timeout fix", updated_at: "2026-12-01T11:00:00Z" }));
+  const a = m.write(`.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(Date.now() - HOUR))));
+  const calls = () => readFileSync(join(m.bin, "calls.log"), "utf8").trim().split("\n");
+  const timed = () => {
+    const began = Date.now();
+    return [m.run("discover"), (Date.now() - began) / SECOND];
+  };
+  const [out, normal] = timed();
+  assert.equal(out.code, 0);
+  const codex = JSON.parse(out.out).sessions.filter((s) => s.agent === "codex");
+  assert.equal(codex.length, 16, "every Codex found");
+  assert.deepEqual(codex.filter((s) => s.log === a).length, 8, "the 8 resumed by its id have its log");
+  const made = calls();
+  assert.equal(made.filter((c) => c.startsWith("lsof")).length, 1, "one lsof");
+  const starts = made.filter((c) => c.startsWith("ps -o etime="));
+  assert.deepEqual(starts, [...new Set(starts)], "each process's start asked once");
+  writeFileSync(join(m.bin, "calls.log"), "");
+  writeFileSync(join(m.bin, "lsof-hangs"), "");
+  const [hung, took] = timed();
+  assert.equal(hung.code, 0);
+  assert.ok(took - normal < 10, `with lsof hanging, discover took ${took} s, ${normal} s without: one 5 s limit, not one for each Codex`);
+  assert.equal(calls().filter((c) => c.startsWith("lsof")).length, 1, "one lsof, though it hung");
+  assert.equal(JSON.parse(hung.out).sessions.filter((s) => s.agent === "codex" && s.log === a).length, 8,
+    "by their ids still: what they have open can't be read, not \"nothing\"");
 });
 
 test("locate: a sub-agent's log begun in its folder is no Codex's own, nor keeps a resumed one from its log", (t) => {
