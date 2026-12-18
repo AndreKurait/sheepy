@@ -2,10 +2,13 @@
 // llvm-cov's lcov adds up over them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { maskCode, testModules, parseLcov, rustFiles, rustProblems, main } from "../scripts/rust-coverage.mjs";
+import { fileURLToPath } from "node:url";
+import { maskCode, testModules, parseLcov, rustFiles, rustProblems, otherRust, main } from "../scripts/rust-coverage.mjs";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const NOT_COMPILED = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
 
@@ -295,25 +298,32 @@ test("a file is test-only when its parent declares it under #[cfg(test)], inside
   assert.deepEqual(rustProblems(lcovOf(sources), sources), []);
 });
 
-/** Runs the check on a crate of `sources` ({ path: text }) with an lcov of `measured` (paths), its console output kept. */
-function check(t, sources, measured) {
-  const crate = mkdtempSync(join(tmpdir(), "sheepy-rust-coverage-"));
-  t.after(() => rmSync(crate, { recursive: true, force: true }));
-  for (const [file, source] of Object.entries(sources)) {
-    mkdirSync(dirname(join(crate, file)), { recursive: true });
-    writeFileSync(join(crate, file), source);
+/**
+ * Runs the check on a repository whose crate is `sources` ({ path under
+ * src-tauri/src: text }), with an lcov of `measured` (paths) and the lcov
+ * `records` after them, the repository's other `files` ({ path: text }) and
+ * symbolic `links` ({ path: target }); its console output kept.
+ */
+function check(t, sources, measured, { records = [], files = {}, links = {} } = {}) {
+  const root = mkdtempSync(join(tmpdir(), "sheepy-rust-coverage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const crateFiles = Object.fromEntries(Object.entries(sources).map(([file, source]) => [`src-tauri/src/${file}`, source]));
+  for (const [file, text] of Object.entries({ ...crateFiles, ...files })) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
   }
-  const lcov = join(crate, "rust.lcov");
-  writeFileSync(lcov, lcovOf(Object.fromEntries(measured.map((file) => [file, sources[file]]))));
+  for (const [file, target] of Object.entries(links)) symlinkSync(target, join(root, file));
+  const lcov = join(root, "rust.lcov");
+  writeFileSync(lcov, [lcovOf(Object.fromEntries(measured.map((file) => [file, sources[file]]))), ...records].join("\n"));
   const errors = t.mock.method(console, "error", () => {});
   const logs = t.mock.method(console, "log", () => {});
-  const exitCode = main(lcov, crate);
+  const exitCode = main(lcov, root);
   const out = { exitCode, errors: errors.mock.calls.map((c) => c.arguments[0]), logs: logs.mock.calls.map((c) => c.arguments[0]) };
   errors.mock.restore();
   logs.mock.restore();
   return out;
 }
-const unmeasured = (file, lines) => `src-tauri/src/${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so it counts as 0 of its ${lines} lines`;
+const unmeasured = (file, lines) => `src-tauri/src/${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so the ${lines} lines of code in its functions count as untested`;
 
 test("the check exits 1 and names the problem when production code isn't measured, even above the floor", (t) => {
   const lib = rust("fn shipped() {}", '#[cfg(target_os = "macos")]', "mod mac;");
@@ -327,10 +337,10 @@ test("the check exits 1 and names the problem when production code isn't measure
   assert.deepEqual(passing.errors, []);
 });
 
-test("a file with an inner #![cfg] CI doesn't compile isn't in the lcov, so it counts as 0 of its lines of code, named", (t) => {
+test("a file with an inner #![cfg] CI doesn't compile isn't in the lcov, so it counts as 0 of its functions' lines of code, named", (t) => {
   const lib = rust(...Array.from({ length: 40 }, (_, i) => `fn shipped_${i}() {}`), "pub mod dock;");
   const dock = rust(
-    '#![cfg(target_os = "macos")]', // code
+    '#![cfg(target_os = "macos")]', // code, outside a function
     "", //                              blank
     "/// The Dock's badge.", //          comment
     "pub fn badge() -> u32 {", //        code
@@ -339,9 +349,9 @@ test("a file with an inner #![cfg] CI doesn't compile isn't in the lcov, so it c
     "}", //                              code
   );
   const out = check(t, { "lib.rs": lib, "dock.rs": dock }, ["lib.rs"]);
-  assert.deepEqual(out.errors, [unmeasured("dock.rs", 4)]);
-  assert.ok(out.logs.some((line) => /^\s+0\.0%\s+0\/4\s+\S*dock\.rs$/.test(line)), out.logs.join("\n"));
-  assert.equal(out.logs.at(-1), "rust lines tested: 91.11% (41 of 45); the floor is 90%.");
+  assert.deepEqual(out.errors, [unmeasured("dock.rs", 3)]);
+  assert.ok(out.logs.some((line) => /^\s+0\.0%\s+0\/3\s+\S*dock\.rs$/.test(line)), out.logs.join("\n"));
+  assert.equal(out.logs.at(-1), "rust lines tested: 93.18% (41 of 44); the floor is 90%.");
   assert.equal(out.exitCode, 0);
 });
 
@@ -356,10 +366,140 @@ test("Mac-only module files a facade with no functions declares, or a cfg_attr p
   const out = check(t, sources, ["lib.rs", "plat.rs"]);
   assert.deepEqual(out.errors, [
     unmeasured("plat_mac.rs", 3),
-    unmeasured("platform.rs", 3),
+    unmeasured("platform.rs", 0),
     unmeasured("platform/mac.rs", 3),
     "src-tauri/src/lib.rs:2: a path attribute isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count",
   ]);
-  assert.equal(out.logs.at(-1), "rust lines tested: 35.71% (5 of 14); the floor is 90%.");
+  assert.equal(out.logs.at(-1), "rust lines tested: 45.45% (5 of 11); the floor is 90%.");
   assert.equal(out.exitCode, 1);
+});
+
+test("a file of data types (no functions), which llvm-cov doesn't list, counts 0 of 0 lines; a missing file counts its function bodies' lines only", () => {
+  // The review's case: serde structs, an enum and a const have no line counts anywhere, so no test could raise them.
+  const types = rust(
+    "use serde::Serialize;", //            1
+    "/// A message.", //                    2
+    "#[derive(Serialize)]", //              3
+    "pub struct Message {", //              4
+    "    pub text: String,", //             5
+    "}", //                                 6
+    "pub const LIMIT: usize = 3;", //       7
+    "pub enum Kind { A, B }", //            8
+  );
+  const mac = rust(
+    '#![cfg(target_os = "macos")]', //      1
+    "pub struct Badge(u32);", //            2
+    "impl Badge {", //                      3
+    "    pub fn new(", //                   4
+    "        n: u32,", //                   5
+    "    ) -> [u8; 2] {", //                6: the body opens here, past the return type's `;`
+    "        // two", //                    7: a comment
+    "        [n as u8, 0]", //              8
+    "    }", //                             9
+    "}", //                                10
+    "pub trait Show { fn show(&self); }", // 11: no body
+    "fn helper() -> u8 { 1 }", //          12
+    "#[cfg(test)]", //                     13
+    "mod tests {", //                      14
+    "    fn t() {}", //                    15: test code
+    "}", //                                16
+  );
+  const sources = { "lib.rs": "fn shipped() {}", "types.rs": types, "mac.rs": mac };
+  assert.deepEqual(rustFiles(lcovOf({ "lib.rs": sources["lib.rs"] }), sources), [
+    { file: "lib.rs", tested: 1, total: 1 },
+    { file: "types.rs", tested: 0, total: 0 },
+    { file: "mac.rs", tested: 0, total: 4 },
+  ]);
+});
+
+const UNEXPECTED_RECORD = "llvm-cov measured this file, but it isn't one of the crate's files under src-tauri/src (an include! from elsewhere, build.rs output, or a file behind a symbolic link), so it can't be counted: keep the code in src-tauri/src";
+
+test("every lcov record outside the crate's files fails, named, not a crash; dependencies' and the toolchain's are left out", (t) => {
+  const record = (path) => [`SF:${path}`, "DA:1,0", "end_of_record"].join("\n");
+  const records = [
+    // The review's probes: include! of an absolute path, of build.rs output, of a relative path, and a linked folder's file.
+    "/work/src-tauri/extra/included.rs",
+    "/target/llvm-cov-target/debug/build/sheepy/13f1a1e6e3100249/out/gen.rs",
+    "/work/src-tauri/src/../extra/relative.rs",
+    "/work/src-tauri/src/plat/linux.rs",
+    // Not ours: left out.
+    "/root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.1/src/macros/select.rs",
+    "/home/runner/.cargo/git/checkouts/dep-0a1b/src/lib.rs",
+    "/rustc/20ddd01716a87c0fcf06ae4752d85a4abc15bcdf/library/std/src/thread/local.rs",
+  ].map(record);
+  const lib = rust("fn shipped() {}", "fn more() {}", "fn last() {}");
+  const out = check(t, { "lib.rs": lib }, ["lib.rs"], { records });
+  assert.deepEqual(out.errors, [
+    `/work/src-tauri/extra/included.rs: ${UNEXPECTED_RECORD}`,
+    `/target/llvm-cov-target/debug/build/sheepy/13f1a1e6e3100249/out/gen.rs: ${UNEXPECTED_RECORD}`,
+    `src-tauri/src/../extra/relative.rs: ${UNEXPECTED_RECORD}`,
+    `src-tauri/src/plat/linux.rs: ${UNEXPECTED_RECORD}`,
+  ]);
+  assert.equal(out.logs.at(-1), "rust lines tested: 100.00% (3 of 3); the floor is 90%.");
+  assert.equal(out.exitCode, 1);
+});
+
+const OTHER_CRATE = "a path dependency or workspace brings in another crate, which would ship unmeasured: this gate measures the sheepy crate in src-tauri/src only; keep the code there";
+const RUST_OUTSIDE = "Rust outside src-tauri/src isn't measured: this gate counts the sheepy crate in src-tauri/src only; keep the code there";
+
+test("another crate fails, named: a path dependency or workspace in any Cargo.toml, or a .rs file outside src-tauri/src (build.rs aside)", (t) => {
+  // The review's case: a common Tauri refactor moves logic into src-tauri/core, a crate llvm-cov's report doesn't list.
+  const files = {
+    "src-tauri/Cargo.toml": rust(
+      "[package]", //                           1
+      'name = "sheepy"', //                     2
+      "# a comment: path = \"x\"", //            3
+      "[dependencies]", //                      4
+      'sheepy-core = { path = "core" }', //     5
+      'serde = { version = "1" } # path = no', // 6
+    ),
+    "src-tauri/core/Cargo.toml": rust("[package]", 'name = "sheepy-core"', "[dependencies]", "log.workspace = true"),
+    "src-tauri/core/src/lib.rs": "pub fn core() {}",
+    "Cargo.toml": rust("[workspace]", 'members = ["src-tauri"]'),
+    "tools/gen.rs": "fn main() {}",
+    "src-tauri/build.rs": "fn main() {}",
+    // Dependencies and build output: not looked in.
+    "src-tauri/target/debug/build/sheepy-1/out/gen.rs": "fn g() {}",
+    "node_modules/pkg/native/lib.rs": "fn n() {}",
+    "node_modules/pkg/Cargo.toml": rust("[workspace]"),
+  };
+  const lib = rust("fn shipped() {}", "fn more() {}", "fn last() {}");
+  const out = check(t, { "lib.rs": lib }, ["lib.rs"], { files });
+  assert.deepEqual(out.errors, [
+    `src-tauri/core/src/lib.rs: ${RUST_OUTSIDE}`,
+    `tools/gen.rs: ${RUST_OUTSIDE}`,
+    `Cargo.toml:1: ${OTHER_CRATE}`,
+    `src-tauri/Cargo.toml:5: ${OTHER_CRATE}`,
+    `src-tauri/core/Cargo.toml:4: ${OTHER_CRATE}`,
+  ]);
+  assert.equal(out.exitCode, 1);
+});
+
+test("today's repository has no other crate and no Rust outside src-tauri/src", () => {
+  assert.deepEqual(otherRust(ROOT), []);
+});
+
+test("a symbolic link under src-tauri/src fails, named: rustc follows it, so its code could ship unmeasured", (t) => {
+  const why = "a symbolic link: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+  const sources = { "lib.rs": rust("fn shipped() {}", "fn more() {}", "fn last() {}"), "real.rs": "fn r() {}", "mac/mod.rs": "fn m() {}" };
+  const out = check(t, sources, ["lib.rs", "real.rs", "mac/mod.rs"], { links: { "src-tauri/src/alias.rs": "real.rs", "src-tauri/src/plat": "mac" } });
+  assert.deepEqual(out.errors, [`src-tauri/src/alias.rs: ${why}`, `src-tauri/src/plat: ${why}`]);
+  assert.equal(out.exitCode, 1);
+});
+
+test("embedding Python from outside src-tauri/src fails, named: coverage.py measures src-tauri/src only", () => {
+  const why = "embeds Python from outside src-tauri/src, or from a path this script can't read, and coverage.py measures src-tauri/src only: keep the helper's Python in src-tauri/src and include it by a plain relative path";
+  const lib = rust(
+    'pub const A: &str = include_str!("agents.py");', //                                       1: in src-tauri/src
+    'pub const B: &str = include_str!("../python/discover.py");', //                           2: outside
+    'pub const C: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/py/x.py"));', // 3: not a plain path
+    'pub const D: &str = include_str!("../src/agents.py");', //                                4: back inside
+    'pub const E: &str = include_str!("stats.sh");', //                                        5: not Python
+    "#[cfg(test)]", //                                                                         6
+    "mod tests {", //                                                                          7
+    '    const F: &str = include_str!("../../test/fixture.py");', //                           8: test code
+    "}", //                                                                                    9
+  );
+  const sources = { "lib.rs": lib, "hc.rs": 'const G: &str = include_str!("hc/../../tools/x.py");' };
+  assert.deepEqual(rustProblems(lcovOf(sources), sources), [`src-tauri/src/lib.rs:2: ${why}`, `src-tauri/src/lib.rs:3: ${why}`, `src-tauri/src/hc.rs:1: ${why}`]);
 });

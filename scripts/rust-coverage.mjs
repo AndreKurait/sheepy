@@ -6,7 +6,8 @@
 // whose parent declares it under `#[cfg(test)]` (such as `#[cfg(test)] mod
 // fake;`, or `mod support;` inside an inline `#[cfg(test)] mod tests { }`).
 // A file missing from the lcov file (CI's build didn't compile it, or it has
-// no functions) counts as 0 of its lines of code, and is named.
+// no functions) counts as 0 of the lines in its functions' bodies, roughly
+// what llvm-cov would count, and is named.
 //
 // Only production lines count: those outside inline `#[cfg(test)]` modules.
 // llvm-cov's own total (and --fail-under-lines) counts the tests' lines too,
@@ -14,17 +15,28 @@
 //
 // It also fails, naming file:line, inside the files CI compiles, on a cfg
 // whose code CI's build doesn't compile, on coverage(off), and on a `path`
-// attribute, which would break finding test-only files by name.
+// attribute, which would break finding test-only files by name; and in
+// production code, on embedding Python from outside src-tauri/src, which
+// coverage.py doesn't measure. And it fails on Rust this script can't
+// count: an lcov record outside src-tauri/src (other than dependencies'
+// and the toolchain's), another crate (a path dependency or workspace in a
+// Cargo.toml, or a .rs file outside src-tauri/src other than
+// src-tauri/build.rs), and a symbolic link under src-tauri/src.
 //
 // Usage: node scripts/rust-coverage.mjs <lcov file>
 import { readFileSync } from "node:fs";
-import { join, posix } from "node:path";
+import { join, posix, relative } from "node:path";
 import { fileURLToPath } from "node:url";
-import { filesUnder, print, summary } from "./coverage.mjs";
+import { filesUnder, print, summary, symlinkProblems } from "./coverage.mjs";
+import { isNotSourceFolder } from "./window-files.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 /** The crate's sources, under the repository and inside lcov's file paths. */
 const RUST_SRC = "src-tauri/src/";
+/** The build script, the one .rs file outside RUST_SRC; it runs at build time and doesn't ship. */
+const BUILD_SCRIPT = "src-tauri/build.rs";
+/** lcov records of code that isn't ours: crates from cargo's registry or git, and the Rust toolchain's own library (/rustc/<commit>/). */
+const DEPENDENCY = /\/\.cargo\/(?:registry|git)\/|^\/rustc\/[0-9a-f]+\//;
 /** Files whose modules live in their own folder, not in one named after them. */
 const ROOT_MODULE_FILES = new Set(["lib.rs", "main.rs", "mod.rs"]);
 
@@ -39,6 +51,16 @@ const CFG_TEST = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/;
 const NOT_COMPILED = "CI's coverage build (Linux, debug) doesn't compile this code, so its lines are never measured; code like this needs a coverage job that compiles it";
 const HIDDEN = "coverage(off) leaves this code out of the measurement";
 const PATH_REFUSED = "a path attribute isn't allowed: this script finds a test-only module's file by the module's name, so a moved file could be dropped from the count";
+/** An include_str!(...) or include_bytes!(...) opening. */
+const INCLUDE = /\binclude_(?:str|bytes)\s*!\s*\(/g;
+/** A plain string literal, the whole of an include's argument: its path (group 1). */
+const PLAIN_PATH = /^\s*"([^"\\]*)"\s*$/;
+const PYTHON_OUTSIDE = "embeds Python from outside src-tauri/src, or from a path this script can't read, and coverage.py measures src-tauri/src only: keep the helper's Python in src-tauri/src and include it by a plain relative path";
+const UNEXPECTED_RECORD = "llvm-cov measured this file, but it isn't one of the crate's files under src-tauri/src (an include! from elsewhere, build.rs output, or a file behind a symbolic link), so it can't be counted: keep the code in src-tauri/src";
+const OTHER_CRATE = "a path dependency or workspace brings in another crate, which would ship unmeasured: this gate measures the sheepy crate in src-tauri/src only; keep the code there";
+const RUST_OUTSIDE = "Rust outside src-tauri/src isn't measured: this gate counts the sheepy crate in src-tauri/src only; keep the code there";
+/** In a Cargo.toml line: a [workspace...] table, or a path or workspace key (a path dependency, a crate's moved root, a workspace's member). */
+const CRATE_LINK = /\[\s*workspace\b|\b(?:path|workspace)\s*=/;
 
 /** A raw string's start (`r"`, `r#"`, `br##"`...), with its #s; not the end of a name. */
 const RAW_STRING = /(?<![A-Za-z0-9_])[bc]?r(#*)"/y;
@@ -155,16 +177,29 @@ export function testModules(source) {
   return { lines, files };
 }
 
-/** lcov's line counts for the crate's files: Map(path under src-tauri/src → Map(line → hits)). */
+/**
+ * The key parseLcov gives a record's file (llvm-cov writes absolute paths):
+ * its path under src-tauri/src, else its whole path, which starts with /;
+ * null for a dependency's or the toolchain's.
+ */
+function recordFile(path) {
+  if (DEPENDENCY.test(path)) return null;
+  const at = `/${path}`.lastIndexOf(`/${RUST_SRC}`);
+  return at < 0 ? path : path.slice(at + RUST_SRC.length);
+}
+
+/**
+ * lcov's line counts: Map(file → Map(line → hits)), each of the crate's
+ * files by its path under src-tauri/src, any other file by its whole path.
+ * Dependencies' and the toolchain's records are left out.
+ */
 export function parseLcov(text) {
   const files = new Map();
   let hits = null;
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (line.startsWith("SF:")) {
-      const path = `/${line.slice(3)}`;
-      const at = path.lastIndexOf(`/${RUST_SRC}`);
-      const file = at < 0 ? null : path.slice(at + RUST_SRC.length + 1);
+      const file = recordFile(line.slice(3));
       hits = file === null ? null : files.get(file) ?? new Map();
       if (hits) files.set(file, hits);
     } else if (line.startsWith("DA:") && hits) {
@@ -191,8 +226,6 @@ function moduleFolder(file) {
  */
 function productionFiles(lcov, sources) {
   const hits = parseLcov(lcov);
-  const unknown = [...hits.keys()].filter((file) => !(file in sources));
-  if (unknown.length) throw new Error(`the lcov file has files that aren't in ${RUST_SRC}: ${unknown.join(", ")}`);
   const modules = new Map(Object.entries(sources).map(([file, source]) => [file, testModules(source)]));
   const testOnly = [...modules].flatMap(([file, { files }]) => files.map((path) => posix.join(moduleFolder(file), path)));
   const isTestOnly = (file) => testOnly.some((module) => file === `${module}.rs` || file.startsWith(`${module}/`));
@@ -201,17 +234,44 @@ function productionFiles(lcov, sources) {
     .map(([file, source]) => ({ file, source, hits: hits.get(file) ?? null, testLines: modules.get(file).lines }));
 }
 
-/** How many of a file's production lines hold code (neither blank nor only comments), for one the lcov file doesn't have. */
+/** A function's head: `fn` and its name (not an `fn(...)` pointer type). */
+const FUNCTION = /\bfn\s+[A-Za-z_]\w*/g;
+
+/**
+ * The 1-based lines of a file's function bodies, from the opening brace's
+ * line to the closing one's: the lines llvm-cov gives line counts, roughly.
+ * A struct, enum, const or trait method without a body has none.
+ */
+function functionBodyLines(masked) {
+  const lines = new Set();
+  for (const match of masked.matchAll(FUNCTION)) {
+    // The body's `{`, or the `;` of a declaration without one, outside the
+    // signature's brackets (a `-> [u8; 4]` return type has a `;`).
+    let depth = 0;
+    let at = match.index + match[0].length;
+    for (; at < masked.length; at++) {
+      if ("([".includes(masked[at])) depth++;
+      else if (")]".includes(masked[at])) depth--;
+      else if (depth === 0 && "{;".includes(masked[at])) break;
+    }
+    if (masked[at] !== "{") continue;
+    for (let line = lineAt(masked, at); line <= lineAt(masked, bracketEnd(masked, at) - 1); line++) lines.add(line);
+  }
+  return lines;
+}
+
+/** How many of a file's production lines in function bodies hold code (neither blank nor only comments), for one the lcov file doesn't have. */
 function unmeasuredLines(source, testLines) {
+  const bodies = functionBodyLines(maskCode(source));
   return maskCode(source, { commentsOnly: true })
     .split("\n")
-    .filter((line, i) => line.trim() !== "" && !testLines.has(i + 1)).length;
+    .filter((line, i) => line.trim() !== "" && bodies.has(i + 1) && !testLines.has(i + 1)).length;
 }
 
 /**
  * Each of the crate's production files as { file, tested, total } lines:
  * the lcov's, less its test modules'; for a file the lcov doesn't have, 0
- * of its lines of code.
+ * of the lines of code in its function bodies.
  */
 export function rustFiles(lcov, sources) {
   return productionFiles(lcov, sources).map(({ file, source, hits, testLines }) => {
@@ -225,7 +285,7 @@ export function rustFiles(lcov, sources) {
 export function unmeasuredFiles(lcov, sources) {
   return productionFiles(lcov, sources)
     .filter(({ hits }) => !hits)
-    .map(({ file, source, testLines }) => `${RUST_SRC}${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so it counts as 0 of its ${unmeasuredLines(source, testLines)} lines`);
+    .map(({ file, source, testLines }) => `${RUST_SRC}${file}: not in llvm-cov's report (CI's build didn't compile it, or it has no functions), so the ${unmeasuredLines(source, testLines)} lines of code in its functions count as untested`);
 }
 
 /**
@@ -289,8 +349,30 @@ function unmeasuredCfgs(source, masked, isProduction) {
     .filter(({ index, predicate }) => isProduction(index) && !isMeasured(predicate));
 }
 
+/**
+ * Whether an include's `argument`, in `file` (its path under src-tauri/src),
+ * names Python outside src-tauri/src, or names Python in a form that isn't a
+ * plain path (concat!, env!...), so where it points can't be told.
+ */
+function isPythonOutside(file, argument) {
+  if (!argument.includes(".py")) return false;
+  const path = argument.match(PLAIN_PATH)?.[1];
+  return path === undefined || !posix.join(RUST_SRC, posix.dirname(file), path).startsWith(RUST_SRC);
+}
+
+/** The include_str!/include_bytes! calls in `file` (its path under src-tauri/src) that embed Python from outside src-tauri/src: [{ index }]. */
+function pythonOutside(file, source, masked) {
+  return [...masked.matchAll(INCLUDE)]
+    .map((match) => {
+      const open = match.index + match[0].length - 1;
+      // From the source, not the masked code, which blanks the path's string.
+      return { index: match.index, argument: source.slice(open + 1, bracketEnd(masked, open) - 1) };
+    })
+    .filter(({ argument }) => isPythonOutside(file, argument));
+}
+
 /** One file's problems, as [{ line, why }]; the cfg and coverage(off) ones only when CI compiles the file. */
-function problemsIn({ source, hits, testLines }) {
+function problemsIn({ file, source, hits, testLines }) {
   const masked = maskCode(source);
   const isProduction = (index) => !testLines.has(lineAt(masked, index));
   const indexes = (pattern) => [...masked.matchAll(pattern)].map((match) => match.index);
@@ -302,19 +384,59 @@ function problemsIn({ source, hits, testLines }) {
     : [];
   // In test code too: there a moved file could still take a production file's name.
   const paths = indexes(PATH_ATTRIBUTE).map((index) => ({ index, why: PATH_REFUSED }));
-  return [...compiled, ...paths].map(({ index, why }) => ({ line: lineAt(masked, index), why }));
+  const python = pythonOutside(file, source, masked)
+    .filter(({ index }) => isProduction(index))
+    .map(({ index }) => ({ index, why: PYTHON_OUTSIDE }));
+  return [...compiled, ...paths, ...python].map(({ index, why }) => ({ line: lineAt(masked, index), why }));
+}
+
+/** "file: why" for each lcov record that isn't one of the crate's `sources`, nor a dependency's or the toolchain's. */
+function unexpectedRecords(lcov, sources) {
+  return [...parseLcov(lcov).keys()]
+    .filter((file) => !(file in sources))
+    .map((file) => `${file.startsWith("/") ? file : RUST_SRC + file}: ${UNEXPECTED_RECORD}`);
 }
 
 /**
- * Production code the measurement can't see or would misplace, as
- * "src-tauri/src/<file>:<line>: <why>", in file and line order.
+ * Code the measurement can't see or would misplace: lcov records it can't
+ * count, then production code, as "src-tauri/src/<file>:<line>: <why>",
+ * in file and line order.
  */
 export function rustProblems(lcov, sources) {
-  return productionFiles(lcov, sources).flatMap((production) =>
-    problemsIn(production)
-      .sort((a, b) => a.line - b.line)
-      .map(({ line, why }) => `${RUST_SRC}${production.file}:${line}: ${why}`),
-  );
+  return [
+    ...unexpectedRecords(lcov, sources),
+    ...productionFiles(lcov, sources).flatMap((production) =>
+      problemsIn(production)
+        .sort((a, b) => a.line - b.line)
+        .map(({ line, why }) => `${RUST_SRC}${production.file}:${line}: ${why}`),
+    ),
+  ];
+}
+
+/**
+ * Rust in the repository at `root` that this script doesn't measure:
+ * "path: why" for each .rs file outside src-tauri/src (the build script
+ * aside), and "path:line: why" for each Cargo.toml line that brings in
+ * another crate. Dependencies and build output aren't looked in.
+ */
+export function otherRust(root = ROOT) {
+  const files = filesUnder(root, (path) => isNotSourceFolder(relative(root, path)))
+    .map((file) => relative(root, file))
+    .sort();
+  const outside = files
+    .filter((file) => file.endsWith(".rs") && !file.startsWith(RUST_SRC) && file !== BUILD_SCRIPT)
+    .map((file) => `${file}: ${RUST_OUTSIDE}`);
+  const links = files
+    .filter((file) => posix.basename(file) === "Cargo.toml")
+    .flatMap((file) =>
+      readFileSync(join(root, file), "utf8")
+        .split("\n")
+        // Each line without its comment.
+        .map((line, i) => ({ line: i + 1, code: line.replace(/#.*/, "") }))
+        .filter(({ code }) => CRATE_LINK.test(code))
+        .map(({ line }) => `${file}:${line}: ${OTHER_CRATE}`),
+    );
+  return [...outside, ...links];
 }
 
 /** The crate's .rs files under `src`: { path under it: its text }, in path order. */
@@ -326,18 +448,19 @@ function crateSources(src) {
 /**
  * Prints the crate's lines against the floor, the files the lcov file
  * doesn't have, then its problems: 0 when the floor and the problems pass,
- * else 1. `src` holds the crate's sources.
+ * else 1. `root` is the repository.
  */
-export function main(lcovPath, src = join(ROOT, RUST_SRC)) {
+export function main(lcovPath, root = ROOT) {
   if (!lcovPath) throw new Error("usage: node scripts/rust-coverage.mjs <lcov file>");
   const lcov = readFileSync(lcovPath, "utf8");
-  // An lcov of nothing here would pass every file at 0, with no sign the path was wrong.
-  if (parseLcov(lcov).size === 0) throw new Error(`${lcovPath} has no files under ${RUST_SRC}`);
+  const src = join(root, RUST_SRC);
   const sources = crateSources(src);
+  // An lcov of nothing here would pass every file at 0, with no sign the path was wrong.
+  if (![...parseLcov(lcov).keys()].some((file) => file in sources)) throw new Error(`${lcovPath} has none of the files under ${RUST_SRC}`);
   const files = rustFiles(lcov, sources);
   const passes = print("rust", summary(files.map((f) => ({ ...f, file: join(src, f.file) }))));
   for (const note of unmeasuredFiles(lcov, sources)) console.error(note);
-  const problems = rustProblems(lcov, sources);
+  const problems = [...rustProblems(lcov, sources), ...otherRust(root), ...symlinkProblems(root, src)];
   for (const problem of problems) console.error(problem);
   return passes && problems.length === 0 ? 0 : 1;
 }
