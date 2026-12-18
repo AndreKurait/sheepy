@@ -188,6 +188,11 @@ fn core_error(out: &hc::Out) -> String {
 /// lines, as the window's other reads.
 const ENDED_SCREEN_LINES: &str = "30";
 
+/// How long the answer to a send to a chat that ended waits for its screen
+/// (a remote chat's ssh link may stall); without it, the answer says only
+/// that the chat ended.
+const ENDED_SCREEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The most characters of an ended agent's last line that go in a send's
 /// answer: the window shows it.
 const LEFT_REASON_MAX_CHARS: usize = 200;
@@ -207,10 +212,13 @@ fn left_reason(screen: &str) -> Option<String> {
     Some(reason)
 }
 
-/// Why the agent at `address` ended, from the end of its screen, if it says.
+/// Why the agent at `address` ended, from the end of its screen, if it says
+/// within `ENDED_SCREEN_TIMEOUT`.
 async fn ended_agents_reason(address: &str) -> Option<String> {
-    let screen = hc::run(&["read", address, "--lines", ENDED_SCREEN_LINES])
+    let args = ["read", address, "--lines", ENDED_SCREEN_LINES];
+    let screen = tokio::time::timeout(ENDED_SCREEN_TIMEOUT, hc::run(&args))
         .await
+        .ok()?
         .ok()
         .filter(hc::Out::ok)?;
     left_reason(&screen.stdout)
@@ -255,7 +263,11 @@ async fn send(address: String, text: String, force: Option<bool>) -> Result<(), 
     }
     // herdr-core's error is on stderr (its cli.rs, `fail`).
     let error = hc::CoreError::parse(&out.stderr);
-    let kind = error.as_ref().map(|e| e.kind.as_str());
+    // An error with no kind is told by its words (`is_new_send_failure`).
+    let kind = error
+        .as_ref()
+        .map(|e| e.kind.as_str())
+        .filter(|k| !k.is_empty());
     let mut e = core_error(&out);
     if kind == Some("finished")
         && let Some(why) = ended_agents_reason(&address).await
@@ -2450,9 +2462,14 @@ mod tests {
             send("t32".into(), "hi".into(), None).await,
             Err("t32 has finished".to_string())
         );
-        // A screen herdr-core can't read (the chat closed since) says nothing either.
+        // A screen herdr-core can't read (the chat closed since) says nothing
+        // either, whatever the failed read printed.
         sends_answer(&herdr, &finished("t33"));
-        reads_answer(&herdr, &answers::not_found("t33"));
+        let unreadable = Answer {
+            stdout: "a screen's last words\n".to_string(),
+            ..answers::not_found("t33")
+        };
+        reads_answer(&herdr, &unreadable);
         assert_eq!(
             send("t33".into(), "hi".into(), None).await,
             Err("t33 has finished".to_string())
@@ -2506,6 +2523,75 @@ mod tests {
                 ended,
                 ended,
             ]
+        );
+    }
+
+    /// Failures are told apart by herdr-core's error kind; without one (an
+    /// error that isn't herdr-core's JSON, or JSON with no kind), by their
+    /// words.
+    #[tokio::test]
+    async fn a_chats_failures_are_told_apart_by_kind_else_by_words() {
+        let chat = "endedchat/t2";
+        assert_eq!(
+            crate::logs::tests::warnings_about(chat),
+            Vec::<String>::new()
+        );
+        let herdr = chat_showing("first words\n");
+        let plain = |words: &str| Answer {
+            stdout: String::new(),
+            stderr: format!("{words}\n"),
+            code: 1,
+        };
+        let kindless = |message: &str| plain(&json!({"error": {"message": message}}).to_string());
+        let sent = |answer: Answer| {
+            sends_answer(&herdr, &answer);
+            send(chat.into(), "hi".into(), None)
+        };
+        let _ = sent(finished("t2")).await;
+        // The same kind, its screen since changed: a repeat.
+        reads_answer(
+            &herdr,
+            &Answer {
+                stdout: "other words\n".to_string(),
+                ..Answer::ok(&json!({}))
+            },
+        );
+        let _ = sent(finished("t2")).await;
+        let _ = sent(plain("ssh: connection reset")).await;
+        let _ = sent(plain("ssh: connection reset")).await;
+        let _ = sent(plain("ssh: host is down")).await;
+        let _ = sent(kindless("herdr-core is restarting")).await;
+        let _ = sent(kindless("herdr-core is restarting")).await;
+        let _ = sent(kindless("herdr-core is upgrading")).await;
+        assert_eq!(
+            crate::logs::tests::warnings_about(chat),
+            [
+                "sending to endedchat/t2 failed: t2 has finished: first words",
+                "sending to endedchat/t2 failed: ssh: connection reset",
+                "sending to endedchat/t2 failed: ssh: host is down",
+                "sending to endedchat/t2 failed: herdr-core is restarting",
+                "sending to endedchat/t2 failed: herdr-core is upgrading",
+            ]
+        );
+    }
+
+    /// The screen is read after herdr-core reached the chat, but a link
+    /// that stalls since doesn't hold up the answer: it comes without why.
+    #[tokio::test]
+    async fn a_screen_read_that_stalls_leaves_the_answer_as_is() {
+        let herdr = chat_showing("");
+        sends_answer(&herdr, &finished("t35"));
+        std::fs::write(herdr.dir().join("read"), "exec sleep 120").unwrap();
+        let asked = std::time::Instant::now();
+        assert_eq!(
+            send("t35".into(), "hi".into(), None).await,
+            Err("t35 has finished".to_string())
+        );
+        let waited = asked.elapsed();
+        assert!(waited < std::time::Duration::from_secs(60), "{waited:?}");
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["send", "t35", "hi"], &["read", "t35", "--lines", "30"]])
         );
     }
 
