@@ -41,10 +41,28 @@ const READS_CODEX_DATABASE = spawnSync("python3", ["-I", "-c", "import sqlite3, 
 // ps(1): the processes in procs.json beside it ({ pid, ppid, tty, comm, args,
 // etime, cwd }), in the columns asked for (-o name=), every one (-e) or one
 // (-p pid). Its columns are padded as procps pads them; a -p for a process
-// that isn't there prints nothing and fails, as ps does.
+// that isn't there prints nothing and fails, as ps does. Each age (etime) is
+// what it was when the machine was made (the time in `clock` beside it), and
+// grows from then as a real one does, so a slow run doesn't move a start.
 const PS = `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 here = os.path.dirname(sys.argv[0])
+clock = float(open(os.path.join(here, "clock")).read())
+
+def aged(etime):
+    e = etime.strip()
+    if not e:
+        return e
+    days = int(e.split("-")[0]) if "-" in e else 0
+    parts = [int(x) for x in e.split("-")[-1].split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    s = days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2] + int(time.time() - clock)
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    return "%d-%02d:%02d:%02d" % (d, h, m, s) if d else "%02d:%02d:%02d" % (h, m, s) if h else "%02d:%02d" % (m, s)
+
 with open(os.path.join(here, "calls.log"), "a") as log:
     log.write(" ".join(["ps"] + sys.argv[1:]) + "\\n")
 procs = json.load(open(os.path.join(here, "procs.json")))
@@ -57,7 +75,7 @@ for i, a in enumerate(args):
 picked = [p for p in procs if only is None or p["pid"] == only]
 for p in picked:
     cells = {"pid": "%7d" % p["pid"], "ppid": "%7d" % p["ppid"], "tty": "%-8s" % p.get("tty", "?"),
-             "comm": p["comm"], "args": p.get("args") or p["comm"], "etime": "%11s" % p.get("etime", "00:01")}
+             "comm": p["comm"], "args": p.get("args") or p["comm"], "etime": "%11s" % aged(p.get("etime", "00:01"))}
     print(" ".join(cells[c] for c in cols))
 sys.exit(0 if picked else 1)
 `;
@@ -110,6 +128,7 @@ function machine(t, procs = []) {
     chmodSync(join(bin, name), 0o755);
   }
   writeFileSync(join(bin, "procs.json"), JSON.stringify(procs));
+  writeFileSync(join(bin, "clock"), String(Date.now() / 1000));
   const write = (path, text, mtime) => {
     const file = join(home, path);
     mkdirSync(dirname(file), { recursive: true });
@@ -605,8 +624,6 @@ test("locate: a label's session running in another Codex isn't this one's, thoug
 test("locate: two new Codex processes in one folder: each has its own log, not the other's", (t) => {
   // X started 5 minutes ago, Y 2 minutes after it; the person typed into Y first, and a new
   // session writes its log only with its first turn (codex-rs/core/src/session/mod.rs:1984-1990).
-  // ps's ages here don't grow as the test runs, so each second a slow run takes moves both
-  // starts a second later from the logs: 2 minutes apart, Y stays the closer for a minute.
   const m = machine(t);
   const project = join(m.root, "shop");
   mkdirSync(project);
