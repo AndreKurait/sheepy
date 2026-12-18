@@ -1,9 +1,12 @@
-// The release workflow's shape: the app built on a Mac image, and built
-// again on another when that build doesn't succeed (a Mac runner that never
-// came), published the same way both times.
+// The release workflow's shape: only main is released, the app built on a
+// Mac image, and built again on another when that build doesn't succeed (a
+// Mac runner that never came), published the same way both times.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 // YAML as JSON, with what the machine has (Python's yaml, else Ruby's).
 function load(name) {
@@ -38,6 +41,51 @@ test("the app is built on macos-15, then again on macos-14 when that doesn't suc
     assert.deepEqual(Object.keys(job.with).sort(), ["previous", "runner", "tag", "version"]);
     assert.equal(job.with.tag, "${{ needs.version.outputs.tag }}");
   }
+});
+
+test("only the schedule and Run workflow start a release: a pushed tag doesn't", () => {
+  // YAML 1.1 readers take the key "on" for true.
+  const on = release.on ?? release.true;
+  assert.deepEqual(Object.keys(on).sort(), ["schedule", "workflow_dispatch"]);
+});
+
+// The version step's script, run as GitHub would on `ref`, in a scratch
+// repository whose `gh` has no release yet. Returns its exit code and output.
+function versionStep(ref) {
+  const dir = mkdtempSync(join(tmpdir(), "sheepy-release-"));
+  try {
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    mkdirSync(join(dir, "src-tauri"));
+    writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: "0.3.0" }));
+    const git = (...args) => execFileSync("git", args, { cwd: dir, stdio: "ignore", env: { PATH: process.env.PATH, HOME: dir } });
+    git("init", "-q");
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x");
+    const output = join(dir, "out");
+    writeFileSync(output, "");
+    const script = release.jobs.version.steps.find((s) => s.id === "v").run;
+    const env = { PATH: `${bin}:${process.env.PATH}`, HOME: dir, GITHUB_REF: ref, GITHUB_REPOSITORY: "o/r", GITHUB_OUTPUT: output };
+    const r = spawnSync("bash", ["-c", script], { cwd: dir, env, encoding: "utf8" });
+    return { status: r.status, log: r.stdout + r.stderr, outputs: readFileSync(output, "utf8") };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("a run started anywhere but main stops before it decides a version", () => {
+  for (const ref of ["refs/heads/feature", "refs/tags/v9.9.9", "refs/pull/1/merge"]) {
+    const r = versionStep(ref);
+    assert.equal(r.status, 1, ref);
+    assert.match(r.log, new RegExp(`Releases are built from main only, not ${ref}\\.`));
+    assert.equal(r.outputs, "", `${ref}: no tag or version is handed on`);
+  }
+});
+
+test("on main with no release yet, the configured version is released", () => {
+  const r = versionStep("refs/heads/main");
+  assert.equal(r.status, 0, r.log);
+  assert.equal(r.outputs, "tag=v0.3.0\nversion=0.3.0\nrelease=true\nprevious=\n");
 });
 
 test("no job waits on macos-latest", () => {

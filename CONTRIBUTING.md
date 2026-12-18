@@ -146,7 +146,9 @@ and published, zipped with its checksum, as the next version: the latest
 release's patch plus one, or the `version` in `src-tauri/tauri.conf.json`
 when that's newer (bump it there for a minor or major release). `install.sh`
 installs it and the app's updater offers it. **Run workflow** in the
-Actions tab releases now the same way; a `v*` tag releases that tag.
+Actions tab releases now the same way. Only `main` is released: a pushed
+`v*` tag releases nothing, and a run started on another branch stops
+before it builds.
 
 Every release's notes (`scripts/release-notes.mjs`) start with what's new,
 taken from the **Release notes** section of each pull request merged since
