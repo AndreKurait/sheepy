@@ -43,6 +43,11 @@ const ENCONTRA_FIND: &str = r#"for s in "$HOME/.local/bin/encontra" "$(command -
 done
 exit 1"#;
 
+/// Runs the installer at $1 once all of it is downloaded, else ends with
+/// curl's exit code. `curl … | sh` ended with sh's code, 0 for the nothing
+/// a failed download gives it, and could run the start of one cut short.
+const RUN_INSTALLER: &str = r#"s=$(curl -fsSL "$1") || exit; printf '%s\n' "$s" | sh"#;
+
 /// How long Sheepy waits for an installer before saying it's taking long.
 /// The installer itself still runs to its end, and asking again waits for
 /// it and tells how it went (`hc::installer_output`).
@@ -96,11 +101,10 @@ pub async fn find_encontra(on: Option<&str>) -> Option<String> {
 /// Runs herdr-core's official installer, then starts the core.
 pub async fn install_herdr_core() -> Result<String, String> {
     let installer = download(HERDR_CORE_INSTALLER, "herdr-core-install.sh");
-    let script = format!("curl -fsSL {installer} | sh");
     let out = hc::installer_output(
         "herdr-core installer",
         hc::local_command("sh")
-            .args(["-c", &script])
+            .args(["-c", RUN_INSTALLER, "sh", &installer])
             .stdin(std::process::Stdio::null()),
         INSTALLER_LIMIT,
     )
@@ -865,11 +869,10 @@ async fn install_update_of(exe: &std::path::Path) -> Result<String, String> {
     let dir = app_folder(exe)
         .ok_or("this isn't an installed Sheepy (a development build updates from its source)")?;
     let installer = download(INSTALLER, "sheepy-install.sh");
-    let script = format!("curl -fsSL {installer} | sh");
     let out = hc::installer_output(
         "update",
         hc::local_command("sh")
-            .args(["-c", &script])
+            .args(["-c", RUN_INSTALLER, "sh", &installer])
             .env("SHEEPY_NO_OPEN", "1")
             .env("SHEEPY_APPS", &dir)
             .stdin(std::process::Stdio::null()),
@@ -1025,5 +1028,22 @@ mod update_tests {
         // This test's own program is no Sheepy.app either.
         assert_eq!(install_update().await, Err(dev.to_string()));
         assert!(!home.join("ran").exists());
+    }
+
+    /// An installer that couldn't be downloaded (no network, GitHub down)
+    /// is no update: curl's error is said, and nothing ran.
+    #[tokio::test]
+    async fn an_update_that_cant_be_downloaded_says_so() {
+        let home = hc::fake::Home::new();
+        let apps = hc::fake::Folder::new();
+        let err = install_update_of(&installed_in(&apps)).await.unwrap_err();
+        let file = format!("{}/{UPDATE_INSTALLER}", home.display());
+        // curl's exit code (37: couldn't read the file) and the file; its
+        // wording differs between versions.
+        assert!(
+            err.starts_with("curl: (37) ") && err.ends_with(&file),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(apps.path()).unwrap().count(), 0);
     }
 }
