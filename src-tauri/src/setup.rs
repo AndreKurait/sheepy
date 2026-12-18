@@ -137,12 +137,33 @@ pub async fn install_herdr_core() -> Result<String, String> {
         if st.code != 0 {
             return Err(format!(
                 "herdr-core installed, but its core didn't start: {}",
-                start.stderr.trim()
+                core_said(&start.stderr)
             ));
         }
     }
     log::info!("installed herdr-core");
     Ok("herdr-core is installed and running".into())
+}
+
+/// What herdr-core said on stderr without --json, in one line: its
+/// `error: <message>` and `hint: <hint>` lines as `<message>; <hint>`
+/// (herdr-core's cli.rs `fail`); anything else as it is.
+fn core_said(stderr: &str) -> String {
+    let line = |label: &str| {
+        stderr
+            .lines()
+            .find_map(|l| l.strip_prefix(label))
+            .map(|s| s.trim().to_string())
+    };
+    match line("error: ") {
+        Some(message) => hc::CoreError {
+            kind: String::new(),
+            message,
+            hint: line("hint: ").unwrap_or_default(),
+        }
+        .words(),
+        None => stderr.trim().to_string(),
+    }
 }
 
 /// Installs encontra on `on` (None: your computer). On a machine that can't
@@ -311,7 +332,7 @@ mod tests {
             "downloads/herdr-core-install.sh",
             r#"echo "installing in $HOME" > "$HOME/installed""#,
         );
-        let herdr = hc::fake::Herdr::answering(&hc::fake::answer::Answer::ok(&json!({})));
+        let herdr = hc::fake::Herdr::new(RUNNING);
         assert_eq!(
             install_herdr_core().await.unwrap(),
             "herdr-core is installed and running"
@@ -451,7 +472,7 @@ esac"#,
         );
     }
 
-    use hc::fake::answer::{Answer, Exec};
+    use hc::fake::answer::{Exec, Kind};
     use hc::fake::{Herdr, Home};
     use std::path::Path;
 
@@ -555,17 +576,30 @@ esac"#,
         assert_eq!(status().await["herdr_core"], none["herdr_core"]);
     }
 
-    /// herdr-core 0.1.21's answer to `server status` with a core running,
-    /// shortened.
-    fn running() -> Answer {
-        Answer::ok(&json!({
-            "core": { "id": "6975", "name": "devdesk" },
-            "finished": 0,
-            "live": 0,
-            "pid": 14807,
-            "version": "0.1.21",
-        }))
+    /// What `server start` and `server status` print without --json once
+    /// they reach a core: a line on stdout, exit 0 (herdr-core's
+    /// crates/herdr-core/src/cli.rs:619-636; `start` reaches a running core
+    /// or starts one, client.rs:85-99).
+    const RUNNING: &str = "echo 'core devdesk (6975a1b2) running, pid 14807, up 3s'";
+
+    /// An error of herdr-core's without --json, as a line of sh: `error:
+    /// <message>` and, when there is one, `hint: <hint>` on stderr
+    /// (cli.rs:264-271, `fail`), and the kind's exit code (rpc.rs:55-69).
+    fn says(kind: Kind, message: &str, hint: &str) -> String {
+        let mut said = format!("error: {message}\n");
+        if !hint.is_empty() {
+            said.push_str(&format!("hint: {hint}\n"));
+        }
+        format!(
+            "printf '%s' {} >&2; exit {}",
+            hc::fake::quote(&said),
+            kind.exit_code()
+        )
     }
+
+    /// The hint of every error herdr-core gives starting a core
+    /// (client.rs:68-70, `unavailable`).
+    const CORE_LOG: &str = "check the core log in the state directory";
 
     const INSTALLER_FILE: &str = "downloads/herdr-core-install.sh";
 
@@ -574,8 +608,7 @@ esac"#,
         let home = Home::new();
         home.write(INSTALLER_FILE, r#"echo "installed into $HOME/.local/bin""#);
         let herdr = Herdr::new(&format!(
-            r#"case "$*" in "server start") exit 0 ;; *) {} ;; esac"#,
-            running().script()
+            r#"case "$*" in "server start") {RUNNING} ;; *) exit 2 ;; esac"#
         ));
         assert_eq!(
             install_herdr_core().await,
@@ -588,11 +621,15 @@ esac"#,
     async fn a_core_that_wont_start_is_fine_when_one_is_running() {
         let home = Home::new();
         home.write(INSTALLER_FILE, "true");
-        // Sheepy reads only start's exit code and, when it fails, its
-        // stderr (herdr-core's words without --json: `error: <message>`).
+        // A first start slower than herdr-core waits for (15 s:
+        // client.rs:141, :267, :286-287), up by the time status asks.
         let herdr = Herdr::new(&format!(
-            r#"case "$*" in "server start") echo 'error: a core is already running' >&2; exit 1 ;; "server status") {} ;; esac"#,
-            running().script()
+            r#"case "$*" in "server start") {} ;; "server status") {RUNNING} ;; esac"#,
+            says(
+                Kind::Unavailable,
+                "core did not start within 15 s",
+                CORE_LOG
+            )
         ));
         assert_eq!(
             install_herdr_core().await,
@@ -605,15 +642,32 @@ esac"#,
     async fn a_core_that_wont_start_says_why() {
         let home = Home::new();
         home.write(INSTALLER_FILE, "true");
-        let herdr = Herdr::new(r#"echo 'error: cannot bind the socket' >&2; exit 1"#);
+        // Starting it fails, and so does status, which on Unix starts one
+        // the same way (client.rs:140; platform/unix.rs:97).
+        let herdr = Herdr::new(&says(
+            Kind::Unavailable,
+            "cannot start core: Permission denied (os error 13)",
+            CORE_LOG,
+        ));
         assert_eq!(
             install_herdr_core().await,
-            Err(
-                "herdr-core installed, but its core didn't start: error: cannot bind the socket"
-                    .to_string()
-            )
+            Err(format!(
+                "herdr-core installed, but its core didn't start: cannot start core: \
+                 Permission denied (os error 13); {CORE_LOG}"
+            ))
         );
         assert_eq!(herdr.calls(), [["server", "start"], ["server", "status"]]);
+    }
+
+    #[test]
+    fn herdr_cores_words_are_said_in_one_line() {
+        assert_eq!(
+            core_said("error: core did not start within 15 s\nhint: check it\n"),
+            "core did not start within 15 s; check it"
+        );
+        assert_eq!(core_said("error: no hint here\n"), "no hint here");
+        // Not herdr-core's shape (it was killed, say): as it is.
+        assert_eq!(core_said("  Killed\n"), "Killed");
     }
 
     #[tokio::test]
@@ -1003,10 +1057,11 @@ mod update_tests {
             std::fs::read_to_string(apps.join("ran")).unwrap(),
             format!("1|{}|{}", apps.display(), home.display())
         );
-        // install.sh's own words when it fails (its fail(), on stderr).
+        // install.sh's own words when it fails (its fail(), on stderr),
+        // after curl's (install.sh's `curl … || fail …`): the last are said.
         home.write(
             UPDATE_INSTALLER,
-            r#"echo downloading; echo "Sheepy wasn't installed: the download is damaged (checksum mismatch); try again." >&2; echo >&2; exit 1"#,
+            r#"echo downloading; echo 'curl: (22) The requested URL returned error: 404' >&2; echo "Sheepy wasn't installed: the download is damaged (checksum mismatch); try again." >&2; echo >&2; exit 1"#,
         );
         assert_eq!(
             install_update_of(&installed_in(&apps)).await,
