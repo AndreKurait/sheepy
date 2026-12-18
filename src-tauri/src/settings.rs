@@ -58,14 +58,18 @@ pub async fn read(machine: Option<&str>, agent: &str) -> Result<Value, String> {
 
 /// Writes $1 (from home) with the new text, from $2 (here) or stdin
 /// (another machine), and prints $1's path. A link (a dotfiles setup) stays
-/// a link: the file it leads to is written. The old text is kept beside $1
-/// as <file>.sheepy-backup; the new one is swapped in whole, with the old
-/// file's mode less writing by others (`stat -L`: the file's, not a link's
-/// 777), and only its owner's for a new one. A folder that can't be made
-/// is said in Sheepy's words, naming it: mkdir's own differ between
-/// systems, and some name nothing. GNU's stat first: its `-f` is the file
-/// system's status, which prints and fails, while the BSDs' `-c` prints
-/// nothing.
+/// a link: the file it leads to is written, and one that leads to a folder
+/// is refused. The old text is kept beside $1 as <file>.sheepy-backup and
+/// the new one is swapped in whole, each with the old file's mode less
+/// writing by others (`stat -L`: the file's, not a link's 777), and only
+/// its owner's for a new one. Both are written to a file `mktemp` makes new
+/// (0600) in the folder they go to, then moved over the name: never through
+/// a name someone else could have made first (a link leads to a shared
+/// folder), and a read-only backup is replaced, not written into. A folder
+/// that can't be made is said in Sheepy's words, naming it: mkdir's own
+/// differ between systems, and some name nothing. GNU's stat first: its
+/// `-f` is the file system's status, which prints and fails, while the
+/// BSDs' `-c` prints nothing.
 const WRITE: &str = r#"umask 077
 o="$HOME/$1"; f=$o; n=0
 while [ -L "$f" ] && [ "$n" -lt 40 ]; do
@@ -73,13 +77,23 @@ while [ -L "$f" ] && [ "$n" -lt 40 ]; do
   case $l in /*) f=$l ;; *) f=$(dirname "$f")/$l ;; esac
   n=$((n + 1))
 done
+[ -d "$f" ] && { echo "$f is a folder, not a file" >&2; exit 1; }
 d=$(dirname "$f")
 mkdir -p "$d" 2>/dev/null || { echo "can't make the folder $d" >&2; exit 1; }
-[ -f "$f" ] && cp -p "$f" "$o.sheepy-backup"
-t="$f.sheepy-new"
+t=; b=
+trap 'rm -f "$t" "$b"' EXIT
+m=
+if [ -f "$f" ]; then
+  m=$(stat -L -c %a "$f" 2>/dev/null || stat -L -f %Lp "$f")
+  b=$(mktemp "$o.sheepy-XXXXXX" 2>/dev/null) && cp "$f" "$b" 2>/dev/null &&
+    chmod "$m" "$b" && chmod go-w "$b" && mv -f "$b" "$o.sheepy-backup" ||
+    { echo "can't keep a backup of $f" >&2; exit 1; }
+  b=
+fi
+t=$(mktemp "$f.sheepy-XXXXXX" 2>/dev/null) || { echo "can't make a new file beside $f" >&2; exit 1; }
 if [ "$#" -ge 2 ]; then printf '%s' "$2" > "$t"; else cat > "$t"; fi || exit 1
-if [ -f "$f" ]; then chmod "$(stat -L -c %a "$f" 2>/dev/null || stat -L -f %Lp "$f")" "$t" 2>/dev/null; fi
-chmod go-w "$t" && mv -f "$t" "$f" && echo "$o""#;
+if [ -n "$m" ]; then chmod "$m" "$t"; fi
+chmod go-w "$t" && mv -f "$t" "$f" && t= && echo "$o""#;
 
 /// Writes the file after checking it, keeping the old one as
 /// <file>.sheepy-backup (the last one only).
@@ -386,6 +400,112 @@ mod tests {
         assert_eq!(std::fs::read_link(&link).unwrap(), file);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"a\": 1}");
         assert_eq!(mode_of(&file), 0o600);
+        let backup = home.join(".claude/settings.json.sheepy-backup");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{}");
+        assert_eq!(mode_of(&backup), 0o600);
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The new text is written to a file made new for it, never through a
+    /// name someone could have made first beside the file (in a shared
+    /// folder a link leads to, another account's file or link).
+    #[tokio::test]
+    async fn the_new_text_never_goes_through_a_name_made_before() {
+        let home = fake::Home::new();
+        let shared = home.join("shared");
+        let file = home.write("shared/claude.json", "{}");
+        set_mode(&file, 0o600);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(&file, home.join(".claude/settings.json")).unwrap();
+        // Planted where the old script wrote: a file anyone can read, and a
+        // link to the person's shell startup file.
+        let planted = home.write("shared/claude.json.sheepy-new", "planted");
+        set_mode(&planted, 0o666);
+        let profile = home.write(".profile", "export A=1\n");
+        std::os::unix::fs::symlink(&profile, shared.join("claude.json.sheepy-tmp")).unwrap();
+        write(None, "claude", "{\"env\": {\"TOKEN\": \"s3cret\"}}")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"env\": {\"TOKEN\": \"s3cret\"}}"
+        );
+        assert_eq!(std::fs::read_to_string(&planted).unwrap(), "planted");
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), "export A=1\n");
+        // Nothing left over, beside the file or beside the link.
+        assert_eq!(
+            names_in(&shared),
+            [
+                "claude.json",
+                "claude.json.sheepy-new",
+                "claude.json.sheepy-tmp"
+            ]
+        );
+        assert_eq!(
+            names_in(&home.join(".claude")),
+            ["settings.json", "settings.json.sheepy-backup"]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_backup_is_never_writable_by_others_and_keeps_up() {
+        let home = fake::Home::new();
+        let file = home.write(".claude/settings.json", "{\"v\": 1}");
+        set_mode(&file, 0o666);
+        let backup = home.join(".claude/settings.json.sheepy-backup");
+        write(None, "claude", "{\"v\": 2}").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{\"v\": 1}");
+        assert_eq!(
+            mode_of(&backup),
+            0o644,
+            "as the file was, less others' writing"
+        );
+        // A read-only file (kept so on purpose): its backup is read-only
+        // too, and still the last text after each save.
+        set_mode(&file, 0o400);
+        write(None, "claude", "{\"v\": 3}").await.unwrap();
+        assert_eq!(mode_of(&file), 0o400);
+        assert_eq!(mode_of(&backup), 0o400);
+        write(None, "claude", "{\"v\": 4}").await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"v\": 4}");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{\"v\": 3}");
+    }
+
+    #[tokio::test]
+    async fn a_settings_path_that_is_a_folder_isnt_saved_into() {
+        let home = fake::Home::new();
+        std::fs::create_dir_all(home.join(".claude/settings.json")).unwrap();
+        assert_eq!(
+            write(None, "claude", "{}").await.unwrap_err(),
+            format!(
+                "couldn't save it: {}/.claude/settings.json is a folder, not a file",
+                home.display()
+            )
+        );
+        assert!(names_in(&home.join(".claude/settings.json")).is_empty());
+        // A link to a folder: the folder is named.
+        std::fs::create_dir_all(home.join("dotfiles/codex-dir")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/codex-dir", home.join(".codex/config.toml"))
+            .unwrap();
+        assert_eq!(
+            write(None, "codex", "model = \"a\"\n").await.unwrap_err(),
+            format!(
+                "couldn't save it: {}/.codex/../dotfiles/codex-dir is a folder, not a file",
+                home.display()
+            )
+        );
+        assert!(names_in(&home.join("dotfiles/codex-dir")).is_empty());
+        assert_eq!(names_in(&home.join(".codex")), ["config.toml"]);
     }
 
     #[tokio::test]
