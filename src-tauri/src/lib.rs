@@ -186,14 +186,23 @@ fn core_error(out: &hc::Out) -> String {
 
 /// The last line an ended agent left on its screen (its error, say).
 fn left_reason(screen: &str) -> Option<String> {
-    screen.lines().map(str::trim).rev().find(|l| !l.is_empty()).map(String::from)
+    screen
+        .lines()
+        .map(str::trim)
+        .rev()
+        .find(|l| !l.is_empty())
+        .map(String::from)
 }
 
 /// True the first time a send to `address` fails: a chat that ended answers
 /// every later send the same way, and the log needs that once.
 fn first_failure(address: &str) -> bool {
-    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> = std::sync::OnceLock::new();
-    SEEN.get_or_init(Default::default).lock().unwrap().insert(address.to_string())
+    static SEEN: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(address.to_string())
 }
 
 /// Types `text` into the agent's terminal and presses Enter. herdr-core
