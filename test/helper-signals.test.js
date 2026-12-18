@@ -943,6 +943,20 @@ test("Codex: a message sent before Codex has answered the last turn/start waits 
   assert.deepEqual(settled(refused.states.at(-1)), idle(1), "the refused turn isn't one of its turns");
 });
 
+test("Codex: a message sent before Codex has answered a queued message's turn/start waits for that turn too", async () => {
+  // Its names say where it is: "Busy" in the first turn, "Next" once it's asked for the second.
+  const { states, requests, events } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("second"), turn("main", "T1", "completed")],
+    [note("thread/name/updated", { threadId: "main", threadName: "Next" }), gate("third"), "reply", turn("main", "T2"), turn("main", "T2", "completed")],
+    [turn("main", "T3"), turn("main", "T3", "completed")],
+  ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }, { ...send("third"), when: (s) => s.title === "Next" }],
+  { gates: { second: (s) => s.queued === 1, third: (s) => s.title === "Next" && s.queued === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.title === "Next" && s.queued === 1) ?? {}), { ...idle(1), state: "working", queued: 1 });
+  assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input[0].text), ["first", "second", "third"]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(3));
+});
+
 // HOLD stops the commands thread just before it queues the person's message,
 // as the turn ends: the turn's end then waits for it, and starts it.
 test("Codex: a message sent just as a turn ends is never left queued", async () => {
