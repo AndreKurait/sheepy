@@ -900,6 +900,50 @@ test("Codex: a refused turn says why and still waits while a sub-agent's questio
   assert.deepEqual(settled(compact.states.at(-1)), idle(0));
 });
 
+test("Codex: a message sent before Codex has answered the last turn/start waits for that turn, and starts once it ends or is refused", async () => {
+  const gates = { queued: (s) => s.queued === 1 };
+  const second = { ...send("second"), when: (s) => s.state === "working" };
+  const [ended, refused] = await Promise.all([
+    run("codex", [[gate("queued"), "reply", turn("main", "T1"), turn("main", "T1", "completed")], [turn("main", "T2"), turn("main", "T2", "completed")]],
+      [send("first"), second], { gates }),
+    run("codex", [[gate("queued"), "refuse"], [turn("main", "T2"), turn("main", "T2", "completed")]], [send("first"), second], { gates }),
+  ]);
+  for (const [how, { states, requests }] of [["ended", ended], ["refused", refused]]) {
+    assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 }, `${how}: queued, not a second turn/start`);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]], how);
+  }
+  assert.deepEqual(trail(ended.events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(ended.states.at(-1)), idle(2));
+  assert.deepEqual(trail(refused.events), ["status idle", "status working", `error ${REFUSED}`, "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(refused.states.at(-1)), idle(1), "the refused turn isn't one of its turns");
+});
+
+// HOLD stops the commands thread just before it queues the person's message,
+// as the turn ends: the turn's end then waits for it, and starts it.
+test("Codex: a message sent just as a turn ends is never left queued", async () => {
+  const { states, events, requests, stderr, held } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("end"), turn("main", "T1", "completed")],
+    [turn("main", "T2"), turn("main", "T2", "completed")],
+  ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }],
+  { hold: { hold: { at: "line:queue.append((text, images))", thread: "main", open: "end", until: "status:idle" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "waited", "the message is queued, then the turn ends");
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+test("Codex: answering a sub-agent's question while Codex has yet to answer the person's turn/start is working, not idle", async () => {
+  // Its name, said before it answers the turn/start, says the helper has asked for the turn.
+  const { states, events } = await run("codex", [
+    [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],
+    [note("thread/name/updated", { threadId: "main", threadName: "Starting" }), gate("answered"), "reply", turn("main", "T2"), turn("sub-1", "S1", "completed"), turn("main", "T2", "completed")],
+  ], [send(), { ...send("again"), when: (s) => s.state === "waiting" }, { c: "answer", id: 5, behavior: "allow", when: (s) => s.title === "Starting" }],
+  { gates: { answered: (s) => s.title === "Starting" && s.asks.length === 0 } });
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "ask 5", "status waiting", "asked 5", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
 test("Codex: /compact while a sub-agent's question is listed still waits on the person", async () => {
   const { states, events, requests } = await run("codex", [
     [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],
