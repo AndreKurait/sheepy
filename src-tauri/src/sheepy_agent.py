@@ -47,10 +47,11 @@ class Helper:
     def __init__(self, folder, agent):
         self.dir = folder
         self.agent = agent
-        self.lock = threading.Lock()
+        # Reentrant: a change of state writes its status event while it holds it.
+        self.lock = threading.RLock()
         self.state = {"agent": agent, "state": "starting", "session": None, "log": None, "model": None,
                       "effort": None, "title": None, "turns": 0, "pid": os.getpid(), "updated": 0, "version": VERSION,
-                      "state_at": 0, "asks": [], "background": [], "queued": 0, "input_at": 0, "stopped": False}
+                      "state_at": None, "asks": [], "background": [], "queued": 0, "input_at": None, "stopped": False}
         os.makedirs(os.path.join(folder, "inbox"), exist_ok=True)
         open(os.path.join(folder, "events.jsonl"), "a").close()
 
@@ -62,8 +63,9 @@ class Helper:
                 f.write(json.dumps(event) + "\n")
 
     def set(self, **fields):
-        changed = "state" in fields and fields["state"] != self.state.get("state")
+        # Its status events in the order its state changed, whichever thread changed it.
         with self.lock:
+            changed = "state" in fields and fields["state"] != self.state.get("state")
             self.state.update(fields)
             self.state["updated"] = int(time.time() * 1000)
             if changed:
@@ -72,8 +74,12 @@ class Helper:
             with open(tmp, "w") as f:
                 json.dump(self.state, f)
             os.replace(tmp, os.path.join(self.dir, "state"))
-        if changed:
-            self.emit("status", state=fields["state"])
+            if changed:
+                self.emit("status", state=fields["state"])
+
+    def exited(self, **fields):
+        """Its agent is gone: nothing waits on the person and nothing runs any more."""
+        self.set(state="exited", asks=[], background=[], queued=0, **fields)
 
     def commands(self, alive=None):
         """Sheepy's commands, oldest first, each read once; done when
@@ -334,18 +340,32 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     p = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          universal_newlines=True, bufsize=1, env=env)
     out_lock = threading.Lock()
+    # The questions it's waiting on (can_use_tool: every one blocks), by
+    # request id, oldest first. The reader adds and withdraws them and the
+    # person's answers take them, on two threads: each use is under
+    # asks_lock, and so is writing them into the state, so the state never
+    # has an older list. Never held while writing to the agent (it may be
+    # waiting for its own output to be read).
     asks = {}
+    asks_lock = threading.Lock()
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
+    # The person stopped this turn: Claude Code ends it as an error
+    # (error_during_execution), which isn't one to show them. Once only: the
+    # turn's end, or the person's next message, clears it.
+    interrupting = [False]
 
-    def blocked():
-        """Whether it waits on an answer (one it doesn't wait for doesn't count)."""
-        return any(not r.get("non_blocking") for r in asks.values())
-
-    def asking():
-        """The questions it's waiting on, in the state, oldest first."""
-        h.set(asks=[{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason"))}
-                    for rid, r in asks.items() if not r.get("non_blocking")])
+    def asking(**fields):
+        """The questions it's waiting on into the state, with `fields`:
+        waiting while there are any, working again once the last one goes.
+        Under asks_lock."""
+        listed = [{"id": rid, "text": ask_text(r.get("tool_name"), r.get("input"), r.get("decision_reason"))}
+                  for rid, r in asks.items()]
+        if listed:
+            fields.setdefault("state", "waiting")
+        elif h.state["state"] == "waiting":
+            fields.setdefault("state", "working")
+        h.set(asks=listed, **fields)
 
     def send(obj):
         to_agent(h, p, out_lock, obj)
@@ -464,39 +484,40 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 if s == "idle":
                     h.set(state="idle", turns=h.state.get("turns", 0) + 1)
                     name_it()
-                elif s == "requires_action":
-                    h.set(state="waiting")
-                elif s == "running" and not blocked():
-                    h.set(state="working")
+                elif s == "running":
+                    with asks_lock:
+                        if not asks:
+                            h.set(state="working")
+                # requires_action comes just before the question (can_use_tool),
+                # which makes it waiting, and for requests refused below: none
+                # is the person's to answer here.
             elif t == "system" and m.get("subtype") == "background_tasks_changed":
                 h.set(background=background_of(m.get("tasks")))
             elif t == "control_request":
                 r = m.get("request") or {}
                 if r.get("subtype") == "can_use_tool":
-                    asks[m["request_id"]] = r
-                    # One it doesn't wait for (auto mode's, after its turn) isn't blocking.
-                    blocking = not r.get("non_blocking")
-                    h.emit("ask", id=m["request_id"], tool=r.get("tool_name"), input=r.get("input"),
-                           suggestions=r.get("permission_suggestions") or [], reason=r.get("decision_reason"),
-                           blocking=blocking)
-                    asking()
-                    if blocking:
-                        h.set(state="waiting")
+                    with asks_lock:
+                        asks[m["request_id"]] = r
+                        h.emit("ask", id=m["request_id"], tool=r.get("tool_name"), input=r.get("input"),
+                               suggestions=r.get("permission_suggestions") or [], reason=r.get("decision_reason"),
+                               blocking=True)
+                        asking()
                 else:
                     # Nothing else is asked of a host like this one: say it isn't done.
                     send({"type": "control_response", "response": {"subtype": "error", "request_id": m["request_id"], "error": "not supported by Sheepy"}})
             elif t == "control_cancel_request":
                 rid = m.get("request_id")
-                if asks.pop(rid, None) is not None:
-                    h.emit("asked", id=rid, cancelled=True)
-                    asking()
-                    if h.state["state"] == "waiting" and not blocked():
-                        h.set(state="working")
+                with asks_lock:
+                    if asks.pop(rid, None) is not None:
+                        h.emit("asked", id=rid, cancelled=True)
+                        asking()
             elif t in ("assistant", "user", "stream_event"):
                 if h.state["state"] not in ("working", "waiting"):
                     h.set(state="working")
             elif t == "result":
-                if m.get("is_error"):
+                stop_asked = interrupting[0] and m.get("subtype") == "error_during_execution"
+                interrupting[0] = False
+                if m.get("is_error") and not stop_asked:
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
                 h.set(queued=m.get("queued_turn_count") or 0)
                 # A turn's end; idle is when Claude Code says so (more turns
@@ -515,7 +536,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 said[0] = line[:500]
                 h.emit("notice", text=line[:500])
 
-    threading.Thread(target=read, daemon=True).start()
+    reading = threading.Thread(target=read, daemon=True)
+    reading.start()
     heard = threading.Thread(target=errors, daemon=True)
     heard.start()
     say("Sheepy runs Claude Code here%s. Open it in a terminal from Sheepy to use it here." % (" (session %s)" % resume if resume else ""))
@@ -536,29 +558,36 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     content = ([{"type": "text", "text": content}] if content else []) + [
                         {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
                         for i in cmd["images"]]
+                # Working before it's sent: a turn that ends at once then ends
+                # here too. Still waiting while a question is open; and a Stop
+                # is over once the person goes on.
+                interrupting[0] = False
+                with asks_lock:
+                    h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False)
                 send({"type": "user", "message": {"role": "user", "content": content}})
-                h.set(state="working", input_at=int(time.time() * 1000), stopped=False)
             elif c == "answer":
                 rid = cmd.get("id")
-                r = asks.pop(rid, None)
+                with asks_lock:
+                    r = asks.pop(rid, None)
+                    if r is not None:
+                        if cmd.get("behavior") == "allow":
+                            resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
+                            if cmd.get("updatedPermissions"):
+                                resp["updatedPermissions"] = cmd["updatedPermissions"]
+                        else:
+                            resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
+                            if cmd.get("interrupt"):
+                                resp["interrupt"] = True
+                        h.emit("asked", id=rid, behavior=resp["behavior"])
+                        asking(input_at=int(time.time() * 1000))
                 if r is None:
                     h.emit("error", text="that question was already answered")
                     continue
-                if cmd.get("behavior") == "allow":
-                    resp = {"behavior": "allow", "updatedInput": cmd.get("updatedInput") or r.get("input") or {}}
-                    if cmd.get("updatedPermissions"):
-                        resp["updatedPermissions"] = cmd["updatedPermissions"]
-                else:
-                    resp = {"behavior": "deny", "message": cmd.get("message") or "The person said no."}
-                    if cmd.get("interrupt"):
-                        resp["interrupt"] = True
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
-                h.emit("asked", id=rid, behavior=resp["behavior"])
-                asking()
-                h.set(state="waiting" if blocked() else "working", input_at=int(time.time() * 1000))
             elif c == "interrupt":
-                control("interrupt")
+                interrupting[0] = h.state["state"] in ("working", "waiting")
                 h.set(stopped=True)
+                control("interrupt")
             elif c == "model":
                 control("set_model", model=cmd.get("model"))
                 h.set(model=cmd.get("model"))
@@ -578,8 +607,10 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             h.emit("error", text="the agent stopped taking input: %s" % e)
             break
     stop(p)
-    heard.join(2)  # all it said, before saying why it ended
-    h.set(state="exited", **ended(h, p, said[0]))
+    # All it said and sent, before saying why it ended.
+    heard.join(2)
+    reading.join(2)
+    h.exited(**ended(h, p, said[0]))
 
 
 def to_agent(h, p, lock, obj):
@@ -663,7 +694,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     out_lock = threading.Lock()
     seq = [0]
     pending = {}  # our request id -> what it was
-    asks = {}     # Codex's request id -> method
+    asks = {}     # Codex's request id -> (method, the thread that asks)
     thread = [None]
     turn = [None]  # the turn in progress
     queue = []     # messages sent while a turn runs: the next turn's
@@ -672,10 +703,21 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     first = [True]
     refused = [None]  # why Codex wouldn't start or resume the thread
     others = {}    # other threads' turns in progress (its sub-agents) -> since
-    texts = {}     # Codex's request id -> what it's asking, for the state
+    texts = {}     # Codex's request id -> what it's asking, for the state (the ones it waits on)
+    # asks and texts are used by the reader and by the person's answers, on
+    # two threads: each use is under asks_lock, and so is writing them into
+    # the state. Never held while writing to Codex.
+    asks_lock = threading.Lock()
 
-    def asking():
-        h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts])
+    def asking(**fields):
+        """The questions it's waiting on into the state, oldest first, with `fields`. Under asks_lock."""
+        h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts], **fields)
+
+    def busy(**fields):
+        """A turn of its own runs: working, or waiting while it lists a question
+        (a sub-agent's, say). Not under asks_lock: it takes it."""
+        with asks_lock:
+            h.set(state="waiting" if texts else "working", **fields)
 
     def queued():
         h.emit("queue", texts=[t for t, _ in queue])
@@ -708,8 +750,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             params["model"] = settings["model"]
         if settings["effort"]:
             params["effort"] = settings["effort"]
+        # Working before it's asked for: a turn that ends at once then ends here
+        # too. New work, even a message queued before the person stopped the last.
+        busy(stopped=False)
         request("turn/start", params)
-        h.set(state="working")
 
     def next_turn():
         if queue and turn[0] is None and thread[0]:
@@ -726,19 +770,19 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             method = m.get("method")
             if "id" in m and method:  # Codex asks us
                 if method in CODEX_ASKS:
-                    asks[m["id"]] = method
                     par = dict(m.get("params") or {})
                     # A change to files: which ones, from the item that proposed it.
                     if CODEX_ASKS[method] == "Edit" and par.get("itemId") in changes:
                         par["files"] = changes[par["itemId"]]
                     # A question it goes on without an answer to isn't blocking.
                     blocking = not (method == "item/tool/requestUserInput" and par.get("isBlocking") is False)
-                    h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
-                           reason=par.get("reason"), blocking=blocking)
-                    if blocking:
-                        texts[m["id"]] = ask_text(CODEX_ASKS[method], par, par.get("reason"))
-                        asking()
-                        h.set(state="waiting")
+                    with asks_lock:
+                        asks[m["id"]] = (method, par.get("threadId"))
+                        h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
+                               reason=par.get("reason"), blocking=blocking)
+                        if blocking:
+                            texts[m["id"]] = ask_text(CODEX_ASKS[method], par, par.get("reason"))
+                            asking(state="waiting")
                 else:
                     write({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32601, "message": "not supported by Sheepy"}})
                 continue
@@ -812,7 +856,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 continue
             if method == "turn/started":
                 turn[0] = (par.get("turn") or {}).get("id") or turn[0]
-                h.set(state="working")
+                busy()
             elif method == "turn/completed":
                 t = par.get("turn") or {}
                 turn[0] = None
@@ -820,18 +864,24 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
-                h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                with asks_lock:
+                    # The questions this turn asked go with it (Codex says so
+                    # after, as serverRequest/resolved); a sub-agent's still waits.
+                    for rid in [rid for rid, (_, at) in asks.items() if rid in texts and at in (None, thread[0])]:
+                        del asks[rid], texts[rid]
+                        h.emit("asked", id=rid, cancelled=True)
+                    asking(state="waiting" if texts else "idle", turns=h.state.get("turns", 0) + 1)
                 next_turn()
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
                 rid = par.get("requestId")
-                if rid in asks:
-                    asks.pop(rid, None)
-                    texts.pop(rid, None)
-                    h.emit("asked", id=rid, cancelled=True)
-                    asking()
-                    if h.state["state"] == "waiting" and not texts:
-                        h.set(state="working" if turn[0] else "idle")
+                with asks_lock:
+                    if rid in asks:
+                        asks.pop(rid, None)
+                        texts.pop(rid, None)
+                        h.emit("asked", id=rid, cancelled=True)
+                        settled = h.state["state"] == "waiting" and not texts
+                        asking(**({"state": "working" if turn[0] else "idle"} if settled else {}))
             elif method == "thread/name/updated":
                 h.set(title=par.get("threadName") or par.get("name"))
             elif method == "error" and not par.get("willRetry"):
@@ -848,7 +898,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 said[0] = line[:500]
                 h.emit("notice", text=line[:500])
 
-    threading.Thread(target=read, daemon=True).start()
+    reading = threading.Thread(target=read, daemon=True)
+    reading.start()
     heard = threading.Thread(target=errors, daemon=True)
     heard.start()
     request("initialize", {"clientInfo": {"name": "sheepy", "version": "1"}})
@@ -868,8 +919,8 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if text.startswith("/"):
                     name = text.split()[0]
                     if name == "/compact" and thread[0]:
+                        busy()
                         request("thread/compact/start", {"threadId": thread[0]})
-                        h.set(state="working")
                     else:
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
                     continue
@@ -885,7 +936,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     queued()
             elif c == "answer":
                 rid = cmd.get("id")
-                method = asks.pop(rid, None)
+                with asks_lock:
+                    method, _ = asks.pop(rid, (None, None))
+                    if method is not None:
+                        texts.pop(rid, None)
+                        h.emit("asked", id=rid, behavior=cmd.get("behavior"))
+                        asking(state="waiting" if texts else "working" if turn[0] else "idle", input_at=int(time.time() * 1000))
                 if method is None:
                     h.emit("error", text="that question was already answered")
                     continue
@@ -896,14 +952,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 else:
                     result = {"decision": cmd.get("decision") or ("accept" if cmd.get("behavior") == "allow" else "decline")}
                 write({"jsonrpc": "2.0", "id": rid, "result": result})
-                texts.pop(rid, None)
-                h.emit("asked", id=rid, behavior=cmd.get("behavior"))
-                asking()
-                h.set(state="waiting" if texts else "working", input_at=int(time.time() * 1000))
             elif c == "interrupt":
                 if thread[0] and turn[0]:
-                    request("turn/interrupt", {"threadId": thread[0], "turnId": turn[0]})
                     h.set(stopped=True)
+                    request("turn/interrupt", {"threadId": thread[0], "turnId": turn[0]})
             elif c == "model":
                 settings["model"] = cmd.get("model")
                 h.set(model=cmd.get("model"))
@@ -925,8 +977,10 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             h.emit("error", text="Codex stopped taking input: %s" % e)
             break
     stop(p)
-    heard.join(2)  # all it said, before saying why it ended
-    h.set(state="exited", **ended(h, p, refused[0] or said[0]))
+    # All it said and sent, before saying why it ended.
+    heard.join(2)
+    reading.join(2)
+    h.exited(**ended(h, p, refused[0] or said[0]))
 
 
 # What a shell's environment has that the agent shouldn't take: its own state.
@@ -1177,12 +1231,12 @@ def main(argv):
                                                           fork=fork, fork_at=opts["--fork-at"] if fork else None)
     except FileNotFoundError:
         h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
-        h.set(state="exited", error="%s isn't installed there (%s)" % (agent, program))
+        h.exited(error="%s isn't installed there (%s)" % (agent, program))
         return 1
     except Exception as e:
         # Whatever it was, Sheepy hears of it now, not after its wait.
         h.emit("error", text="the helper stopped: %s" % e)
-        h.set(state="exited", error="the helper stopped: %s" % e)
+        h.exited(error="the helper stopped: %s" % e)
         return 1
     return 0
 
