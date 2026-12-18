@@ -911,7 +911,7 @@ con.commit()
     }
 
     use crate::hc::fake;
-    use crate::hc::fake::answer::Exec;
+    use crate::hc::fake::answer::{Answer, Exec, Kind};
     use std::cell::RefCell;
     use std::path::Path;
 
@@ -924,9 +924,9 @@ con.commit()
         argv.into_iter().map(String::from).collect()
     }
 
-    /// A stand-in that answers its calls' `exec --json` with `answers` in
-    /// turn, the last one for every call after.
-    fn answering_in_turn(answers: &[Exec]) -> fake::Herdr {
+    /// A stand-in that gives its calls `answers` in turn, the last one to
+    /// every call after.
+    fn answering_in_turn(answers: &[Answer]) -> fake::Herdr {
         let mut script = String::from(
             "n=$(( $(cat \"$HERDR_STAND_IN/n\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"$HERDR_STAND_IN/n\"\ncase $n in\n",
         );
@@ -936,7 +936,7 @@ con.commit()
             } else {
                 (i + 1).to_string()
             };
-            script.push_str(&format!("  {pattern}) {} ;;\n", a.answer().script()));
+            script.push_str(&format!("  {pattern}) {} ;;\n", a.script()));
         }
         script.push_str("esac");
         fake::Herdr::new(&script)
@@ -1405,8 +1405,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         // Claude session's model (its line has none), then agents.py
         // finds it's Codex, with its model.
         let herdr = answering_in_turn(&[
-            Exec::exited(0, "4242\t\t\t\n", ""),
-            Exec::exited(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", ""),
+            Exec::exited(0, "4242\t\t\t\n", "").answer(),
+            Exec::exited(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", "").answer(),
         ]);
         assert_eq!(
             models(Some("vps"), &[4242]).await.unwrap(),
@@ -1422,6 +1422,71 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             [
                 on_vps(30, MODELS, &["4242"]),
                 agents_call(&["models", "4242"], 30),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_agents_py_cant_be_asked_for_is_none() {
+        // MODELS finds no model for 4242 and nothing for 77; agents.py then
+        // can't be reached: what MODELS found stands.
+        let herdr = answering_in_turn(&[
+            Exec::exited(0, "4242\t\t\t\n", "").answer(),
+            Answer::error(Kind::Unreachable, "can't reach vps: ssh exited 255", ""),
+        ]);
+        assert_eq!(
+            models(Some("vps"), &[4242, 77]).await.unwrap(),
+            vec![ModelOf {
+                pid: 4242,
+                model: None,
+                effort: None,
+                at: None,
+            }]
+        );
+        assert_eq!(
+            herdr.calls(),
+            [
+                on_vps(30, MODELS, &["4242", "77"]),
+                agents_call(&["models", "4242", "77"], 30),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_codex_log_is_followed_with_a_plain_tail_through_what_fails() {
+        let file = "/srv/rollout.jsonl";
+        let herdr = answering_in_turn(&[
+            Exec::exited(0, "4\n", "").answer(),
+            Answer::error(
+                Kind::Unreachable,
+                "can't reach vps: ssh exited 255",
+                "is it on?",
+            ),
+            Exec::exited(0, "one\n", "").answer(),
+            Exec::exited(0, "", "").answer(),
+        ]);
+        let got = RefCell::new(Vec::<Value>::new());
+        let send = |v: Value| got.borrow_mut().push(v);
+        // Plain (a Codex log): encontra isn't asked.
+        let reading = std::pin::pin!(read_log(&send, "t3", Some("vps"), file, true, NOW));
+        until(reading, || herdr.calls().len() >= 6).await;
+        // Nothing new after: nothing more said.
+        assert_eq!(
+            got.take(),
+            [
+                json!({"id": "t3", "error": "can't reach vps: ssh exited 255; is it on?"}),
+                json!({"id": "t3", "first": true, "lines": [{"at": 0, "line": "one"}], "from": 0, "to": 4, "truncated": false}),
+            ]
+        );
+        let tail = |from: &str| on_vps(30, r#"tail -c "+$2" "$1""#, &[file, from]);
+        assert_eq!(
+            herdr.calls()[..5],
+            [
+                on_vps(30, r#"wc -c < "$1""#, &[file]),
+                tail("1"),
+                tail("1"),
+                tail("5"),
+                tail("5"),
             ]
         );
     }

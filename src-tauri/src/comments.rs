@@ -359,6 +359,19 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn the_persons_name_is_macoss_full_name_for_the_account() {
+        let _home = crate::hc::fake::Home::new();
+        let name = user_name().await;
+        if cfg!(target_os = "macos") {
+            // The account's own name, from the directory, not the home.
+            let id = crate::hc::fake::command("id").arg("-F").output().unwrap();
+            assert_eq!(name, full_name(&id.stdout));
+        } else {
+            assert_eq!(name, None, "GNU id has no -F: no name");
+        }
+    }
+
     #[test]
     fn a_full_name_is_one_thats_there_and_not_too_long() {
         assert_eq!(full_name(b"Ana Lima\n").as_deref(), Some("Ana Lima"));
