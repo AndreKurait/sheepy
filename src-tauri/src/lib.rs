@@ -22,14 +22,15 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// The latest full picture from `herdr-core events` (terminals with their
-/// foreground program, labels and title; machines), for a window that opens
+/// foreground program, labels and title, and its `seq`), for a window that opens
 /// or reloads after it arrived. `ls --json` is only a summary.
 #[derive(Default)]
 struct Latest(Mutex<Option<Value>>);
 
-/// Follows herdr-core's facts as they change: every line of `events --json`
-/// is the full picture (terminals with their foreground program and status,
-/// machines), sent to the window as "terminals". Restarts if it ends.
+/// Follows herdr-core's facts as they change: `events --json`'s lines (a
+/// full picture of the terminals with their foreground program and status,
+/// then each change), sent to the window as "terminals" (follow_events).
+/// Restarts if it ends.
 fn watch_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -44,9 +45,10 @@ fn watch_terminals(app: AppHandle) {
 const EVENTS_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// One run of `herdr-core events --json`, until it ends or says nothing for
-/// `quiet`: each line goes to the window as "terminals" (a full picture is
-/// kept as the latest too), then "core" says it disconnected. "core" says
-/// herdr-core is missing when it can't be run.
+/// `quiet`: each line goes to the window as "terminals", a full picture
+/// (`picture_in`) as that picture and kept as the latest too; then "core"
+/// says it disconnected. "core" says herdr-core is missing when it can't be
+/// run.
 async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duration) {
     let child = hc::core_command()
         .args(["events", "--json"])
@@ -60,8 +62,7 @@ async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duratio
             let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
             while let Ok(Ok(Some(line))) = tokio::time::timeout(quiet, lines.next_line()).await {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    keep_if_full(app, &v);
-                    let _ = app.emit("terminals", v);
+                    let _ = app.emit("terminals", keep_if_full(app, &v).unwrap_or(v));
                 }
             }
             let _ = app.emit("core", serde_json::json!({ "state": "disconnected" }));
@@ -75,14 +76,29 @@ async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duratio
     }
 }
 
-/// Keeps `v` as the latest picture when it's a full one (it has the
-/// terminals); whether it was.
-fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> bool {
-    let full = v.get("terminals").is_some_and(Value::is_array);
-    if full {
-        *app.state::<Latest>().0.lock().unwrap() = Some(v.clone());
-    }
-    full
+/// The full picture (it has the terminals) a line of `events --json`
+/// carries: the snapshot it starts with, or the fresh one a `missed`
+/// notification brings a subscriber that fell behind, in its params
+/// (`{"jsonrpc":"2.0","method":"missed","params":{"seq","terminals"}}`).
+/// Other notifications (a change, a heartbeat) carry none.
+fn picture_in(v: &Value) -> Option<&Value> {
+    let picture = if v["method"] == "missed" {
+        &v["params"]
+    } else {
+        v
+    };
+    picture
+        .get("terminals")
+        .is_some_and(Value::is_array)
+        .then_some(picture)
+}
+
+/// Keeps the full picture `v` carries (`picture_in`) as the latest: that
+/// picture, if it carries one.
+fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> Option<Value> {
+    let picture = picture_in(v)?.clone();
+    *app.state::<Latest>().0.lock().unwrap() = Some(picture.clone());
+    Some(picture)
 }
 
 /// The first picture a fresh `herdr-core events` sends: everything it knows
@@ -123,9 +139,8 @@ fn refresh_terminals(app: AppHandle) {
 /// starting a session, so it doesn't wait for the next refresh).
 #[tauri::command]
 async fn refresh_now<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
-    let v = fresh_picture().await?;
-    if keep_if_full(&app, &v) {
-        let _ = app.emit("terminals", v);
+    if let Some(picture) = keep_if_full(&app, &fresh_picture().await?) {
+        let _ = app.emit("terminals", picture);
     }
     Ok(())
 }
@@ -3241,6 +3256,24 @@ mod tests {
         })
     }
 
+    /// The line `events --json` sends a subscriber that fell behind, instead
+    /// of the changes it missed: a fresh picture, in its params
+    /// (`notification("missed", snapshot)`, events.rs:112, 136-138, 237,
+    /// 268, 293-294). This one: t3 finished, t4 started since `snapshot()`.
+    fn missed(seq: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "missed",
+            "params": {
+                "seq": seq,
+                "terminals": [
+                    answers::terminal("t3", "finished", "/w", labels(&[("sheepy.group", "Shop")]), json!(null)),
+                    answers::terminal("t4", "live", "/w", labels(&[("sheepy.group", "Shop")]), working()),
+                ],
+            },
+        })
+    }
+
     /// sh that prints these lines as `events --json` does, one JSON value
     /// a line, each as herdr-core prints its results.
     fn events(lines: &[Value]) -> String {
@@ -5758,6 +5791,49 @@ mod tests {
             heard(&core),
             json!({ "state": "missing", "error": "Not a directory (os error 20)" }),
             "no herdr-core"
+        );
+    }
+
+    /// After a `missed` line, its fresh picture is the latest: kept, so a
+    /// window opened later starts from it, and sent as a picture, so the
+    /// window showing now has it without waiting for the next refresh. The
+    /// lines after it (a heartbeat, a change) are sent as they come and
+    /// leave it the latest: neither carries a picture.
+    #[tokio::test]
+    async fn a_missed_lines_fresh_picture_is_kept_and_sent() {
+        let change = title_event(13);
+        let fresh = missed(20);
+        // As herdr-core sends one every 15 s (events.rs:298-299).
+        let heartbeat = json!({ "jsonrpc": "2.0", "method": "heartbeat", "params": { "seq": 20 } });
+        let later = title_event(21);
+        let _herdr = Herdr::new(&events(&[
+            snapshot(),
+            change.clone(),
+            fresh.clone(),
+            heartbeat.clone(),
+            later.clone(),
+        ]));
+        let (app, terminals) = mock_app_hearing("terminals");
+        follow_events(app.handle(), EVENTS_QUIET).await;
+        let picture = fresh["params"].clone();
+        assert_eq!(heard(&terminals), snapshot());
+        assert_eq!(heard(&terminals), change);
+        assert_eq!(
+            heard(&terminals),
+            picture,
+            "the picture, not the notification"
+        );
+        assert_eq!(heard(&terminals), heartbeat);
+        assert_eq!(heard(&terminals), later);
+        assert_eq!(terminals.try_recv().ok(), None);
+        assert_eq!(
+            app.state::<Latest>().0.lock().unwrap().clone(),
+            Some(picture.clone())
+        );
+        assert_eq!(
+            terminals_of(&app).await,
+            Ok(picture),
+            "a window opened now starts from it"
         );
     }
 
