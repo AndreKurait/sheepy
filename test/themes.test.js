@@ -30,3 +30,24 @@ test("every theme sets every colour the window uses, and can be chosen and kept"
   assert.equal(new Set(PALETTES.map((p) => p.id)).size, PALETTES.length);
   assert.equal(contrast("#000000", "#ffffff").toFixed(0), "21");
 });
+
+test("the popular themes are offered, in their light and dark variants", () => {
+  const ids = ["one-dark", "one-light", "github-dark", "github-light", "monokai", "gruvbox", "gruvbox-light", "tokyo-night", "tokyo-night-storm",
+    "rose-pine", "rose-pine-moon", "rose-pine-dawn", "night-owl", "ayu-mirage", "ayu-dark", "everforest", "kanagawa"];
+  for (const id of ids) assert.ok(PALETTES.some((p) => p.id === id), id);
+  const of = (id) => PALETTES.find((p) => p.id === id);
+  for (const [dark, light] of [["one-dark", "one-light"], ["github-dark", "github-light"], ["gruvbox", "gruvbox-light"], ["rose-pine", "rose-pine-dawn"]]) {
+    assert.equal(of(dark).dark, true, dark);
+    assert.equal(of(light).dark, false, light);
+    assert.equal(of(dark).family, of(light).family, `${dark} and ${light} are listed together`);
+  }
+  // Labels read as the theme's own name, never the family twice.
+  const label = (id) => THEMES.find((t) => t.id === id)?.label;
+  assert.equal(label("one-dark"), "One Dark");
+  assert.equal(label("github-light"), "GitHub Light");
+  assert.equal(label("tokyo-night-storm"), "Tokyo Night Storm");
+  assert.equal(label("ayu-mirage"), "Ayu Mirage");
+  assert.equal(label("kanagawa"), "Kanagawa");
+  // A theme someone picked that later goes away falls back to System.
+  assert.equal(parseView(JSON.stringify({ theme: "no-such-theme" })).theme, "system");
+});
