@@ -487,10 +487,11 @@ async fn ssh_hosts() -> Vec<String> {
         set.spawn(async move {
             let out = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                hc::local_command("ssh")
-                    .args(["-G", "--", &host])
-                    .stdin(std::process::Stdio::null())
-                    .output(),
+                hc::output_local(
+                    hc::local_command("ssh")
+                        .args(["-G", "--", &host])
+                        .stdin(std::process::Stdio::null()),
+                ),
             )
             .await;
             let resolved = match out {
@@ -1750,12 +1751,13 @@ async fn machine_login(machine: String) -> Result<String, String> {
         return Err("not a machine name".into());
     }
     let bin = hc::bin();
-    let run = hc::local_command("script")
-        .args(["-q", "/dev/null"])
-        .arg(&bin)
-        .args(["machine", "login", &machine])
-        .stdin(std::process::Stdio::null())
-        .output();
+    let run = hc::output_local(
+        hc::local_command("script")
+            .args(["-q", "/dev/null"])
+            .arg(&bin)
+            .args(["machine", "login", &machine])
+            .stdin(std::process::Stdio::null()),
+    );
     let out = tokio::time::timeout(std::time::Duration::from_secs(45), run)
         .await
         .map_err(|_| format!("{machine} is still asking for a login: run `herdr-core machine login {machine}` in a terminal"))?

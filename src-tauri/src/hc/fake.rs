@@ -11,8 +11,8 @@
 //!   pasted images, a new session's folder, files from `~/…`, ssh's config)
 //!   reads it.
 //! - Every program Sheepy runs on this computer through `hc` (`hc::exec(None,
-//!   ..)`, `hc::sh(None, ..)`, anything made with `hc::local_command` or
-//!   `hc::installer_command`, so `find_program`'s login shell,
+//!   ..)`, `hc::sh(None, ..)`, anything made with `hc::local_command` (the
+//!   installers included), so `find_program`'s login shell,
 //!   `setup::status`, agentd's inbox), and every one a test starts itself
 //!   with `fake::command`, runs with exactly `HOME=<home>`,
 //!   `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
@@ -83,7 +83,8 @@
 //! - `Folder::new()` is a fresh private folder (0700, made new, never one
 //!   that was there) for anything else a test writes; homes and stand-ins
 //!   are made the same way. All three are removed, everything in them,
-//!   when dropped, a panic included.
+//!   when dropped, a panic included. Sheepy's own temporary folders
+//!   (`hc::PrivateDir::new`) go in the fake home's `.tmp`.
 //! - A stand-in's script must not leave processes running when its call
 //!   ends (no `&`): nothing stops them.
 //! - `write_program` makes an executable file without the "Text file busy"
@@ -423,25 +424,26 @@ impl Drop for Registered {
 /// panic included.
 #[must_use = "the folder is removed as soon as this is dropped"]
 pub struct Folder {
-    path: PathBuf,
+    dir: crate::hc::PrivateDir,
 }
 
 impl Folder {
+    /// One in the system's temporary folder (a fake home is one of these).
     pub fn new() -> Folder {
-        match crate::hc::private_temp_dir(TEST_FOLDER) {
-            Ok(path) => Folder { path },
+        match crate::hc::PrivateDir::new_in(&std::env::temp_dir(), TEST_FOLDER) {
+            Ok(dir) => Folder { dir },
             Err(e) => panic!("can't make a test folder: {e}"),
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.dir
     }
 
     /// Writes `text` to `rel` inside it, making the folders on the way: its
     /// full path.
     pub fn write(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.path.join(rel);
+        let path = self.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         path
@@ -451,19 +453,13 @@ impl Folder {
 impl std::ops::Deref for Folder {
     type Target = Path;
     fn deref(&self) -> &Path {
-        &self.path
+        self.path()
     }
 }
 
 impl AsRef<Path> for Folder {
     fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        self.path()
     }
 }
 

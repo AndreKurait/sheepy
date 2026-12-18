@@ -48,18 +48,118 @@ pub fn program_allowed(on: Option<&str>, path: &str) -> bool {
     }
 }
 
-/// A program to run on this computer, with the environment Sheepy has,
-/// ended if Sheepy stops waiting for it (a timeout, a dropped call). In
+/// A program to run on this computer, with the environment Sheepy has. In
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
-/// runs reaches the real home, shell or PATH.
+/// runs reaches the real home, shell or PATH. Run it with `spawn_local` or
+/// `output_local` (ended, with all it started, if Sheepy stops waiting), or,
+/// for an installer, `installer_output` (never ended).
 #[allow(clippy::disallowed_methods)] // The one place programs are made.
 pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(test)]
-    let mut cmd = Command::from(fake::command(program));
+    return Command::from(fake::command(program));
     #[cfg(not(test))]
-    let mut cmd = Command::new(program);
-    cmd.kill_on_drop(true);
-    cmd
+    Command::new(program)
+}
+
+/// A program started on this computer in a process group of its own. If
+/// this is dropped before the program ended (Sheepy stopped waiting: a
+/// timeout, a call given up), the whole group is ended: the program and
+/// everything it started, a pipeline's programs and ones it left running
+/// included (unless they made a session of their own).
+pub struct LocalChild {
+    child: Option<tokio::process::Child>,
+    /// Its process group, while it may still be running.
+    group: Option<u32>,
+}
+
+/// Starts `cmd` (made with `local_command`) as a `LocalChild`.
+pub fn spawn_local(cmd: &mut Command) -> std::io::Result<LocalChild> {
+    let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
+    Ok(LocalChild {
+        group: child.id(),
+        child: Some(child),
+    })
+}
+
+/// Starts `cmd` (made with `local_command`) now, as tokio's `output` does,
+/// and waits for its end: what it printed. If the wait is dropped first,
+/// the program is ended with all it started (`LocalChild`).
+pub fn output_local(
+    cmd: &mut Command,
+) -> impl std::future::Future<Output = std::io::Result<std::process::Output>> + use<> {
+    let child = spawn_local(cmd.stdout(Stdio::piped()).stderr(Stdio::piped()));
+    async move { child?.output().await }
+}
+
+impl LocalChild {
+    /// Its stdin, when it was made piped.
+    pub fn stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.as_mut()?.stdin.take()
+    }
+
+    /// Waits for it to end: what it printed (its stdout and stderr piped).
+    pub async fn output(mut self) -> std::io::Result<std::process::Output> {
+        let child = self.child.take().expect("a LocalChild is waited for once");
+        let out = child.wait_with_output().await;
+        self.group = None;
+        out
+    }
+
+    /// Waits for it to end.
+    pub async fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self
+            .child
+            .as_mut()
+            .expect("a LocalChild is waited for once")
+            .wait()
+            .await;
+        self.group = None;
+        status
+    }
+}
+
+impl Drop for LocalChild {
+    #[allow(clippy::disallowed_methods)] // sh's own `kill`: no program is looked up.
+    fn drop(&mut self) {
+        if let Some(group) = self.group {
+            // std has no killpg. The group's leader isn't reaped yet (its
+            // Child is dropped after this), so the group's id is still its.
+            let _ = std::process::Command::new("/bin/sh")
+                .args(["-c", r#"kill -s KILL -- "-$1""#, "sh", &group.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Runs an installer (made with `local_command`), waiting at most `limit`:
+/// what it printed, or None when the time ran out. Either way it runs to
+/// its end: ended halfway, an installer can leave an app removed and not
+/// yet replaced. So it's never ended, and it writes to files, not to pipes
+/// that would close (and end it at its next line) once Sheepy stops
+/// reading.
+pub async fn installer_output(
+    cmd: &mut Command,
+    limit: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    let dir = PrivateDir::new("sheepy-installer")?;
+    let (out, err) = (dir.join("out"), dir.join("err"));
+    let mut child = cmd
+        .stdout(std::fs::File::create(&out)?)
+        .stderr(std::fs::File::create(&err)?)
+        .kill_on_drop(false)
+        .spawn()?;
+    // Dropped on a timeout, `child` leaves it running; tokio reaps it.
+    let Ok(status) = tokio::time::timeout(limit, child.wait()).await else {
+        return Ok(None);
+    };
+    Ok(Some(std::process::Output {
+        status: status?,
+        stdout: std::fs::read(out)?,
+        stderr: std::fs::read(err)?,
+    }))
 }
 
 /// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
@@ -69,30 +169,65 @@ pub fn core_command() -> Command {
     Command::new(bin())
 }
 
-/// A new folder in the temporary folder, `<prefix>-<random>`, that only this
-/// user can enter (0700): made new, never one that was there, as `mkdtemp`
-/// does, so no other call or program shares it. The caller removes it.
-pub fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
-    use std::hash::BuildHasher;
-    use std::os::unix::fs::DirBuilderExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    const TRIES: usize = 100;
-    static MADE: AtomicU64 = AtomicU64::new(0);
-    let base = std::env::temp_dir();
-    for _ in 0..TRIES {
-        // RandomState's keys are random, and differ for each one made.
-        let name = std::collections::hash_map::RandomState::new()
-            .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
-        let path = base.join(format!("{prefix}-{name:016x}"));
-        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            made => return made.map(|()| path),
-        }
+/// The temporary folder for Sheepy's own files: the system's. In tests,
+/// the fake home's `.tmp`, as for the programs a test runs.
+pub fn temp_folder() -> PathBuf {
+    #[cfg(test)]
+    return fake::home().join(".tmp");
+    #[cfg(not(test))]
+    std::env::temp_dir()
+}
+
+/// A new folder, `<prefix>-<random>`, that only this user can enter
+/// (0700): made new, never one that was there, as `mkdtemp` does, so no
+/// other call or program shares it. Removed, with everything in it, when
+/// dropped.
+#[must_use = "the folder is removed as soon as this is dropped"]
+pub struct PrivateDir {
+    path: PathBuf,
+}
+
+impl PrivateDir {
+    /// One in `temp_folder()`.
+    pub fn new(prefix: &str) -> std::io::Result<PrivateDir> {
+        PrivateDir::new_in(&temp_folder(), prefix)
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("no new folder name in {}", base.display()),
-    ))
+
+    /// One in `base`.
+    pub fn new_in(base: &std::path::Path, prefix: &str) -> std::io::Result<PrivateDir> {
+        use std::hash::BuildHasher;
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        const TRIES: usize = 100;
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..TRIES {
+            // RandomState's keys are random, and differ for each one made.
+            let name = std::collections::hash_map::RandomState::new()
+                .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+            let path = base.join(format!("{prefix}-{name:016x}"));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                made => return made.map(|()| PrivateDir { path }),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("no new folder name in {}", base.display()),
+        ))
+    }
+}
+
+impl std::ops::Deref for PrivateDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }
 
 /// The test harness: a fake home and a herdr-core stand-in (see its docs).
@@ -203,7 +338,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = local_command(prog).args(rest).stdin(Stdio::null()).output();
+            let child = output_local(local_command(prog).args(rest).stdin(Stdio::null()));
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -539,11 +674,17 @@ mod tests {
     }
 
     /// Whether process `pid` (one this test started) has ended: gone, or
-    /// only waiting to be reaped, within 5 s.
+    /// only waiting to be reaped, within 5 s. Asks the system's own `ps`,
+    /// which also sees a process that has left the test's process tree.
     async fn ends(pid: &str) -> bool {
         for _ in 0..50 {
-            let ps = fake::command("ps")
-                .args(["-o", "stat=", "-p", pid])
+            let ps = fake::command("/bin/sh")
+                .args([
+                    "-c",
+                    r#"for ps in /bin/ps /usr/bin/ps; do [ -x "$ps" ] && exec "$ps" -o stat= -p "$1"; done"#,
+                    "sh",
+                    pid,
+                ])
                 .output()
                 .unwrap();
             let stat = String::from_utf8_lossy(&ps.stdout).trim().to_string();
@@ -585,21 +726,25 @@ mod tests {
             ends(&pid_in(&home.join("pid")).await).await,
             "the local one"
         );
-        // Any other program run here (an installer, `ssh -G`) as well.
-        let given_up = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            local_command("sh")
-                .args([
-                    "-c",
-                    r#"echo $$ > "$HOME/other.part"; mv "$HOME/other.part" "$HOME/other"; exec sleep 30"#,
-                ])
-                .output(),
+        // And what it started: a pipeline's programs (as in `curl … | sh`)
+        // and one it left running.
+        let err = sh(
+            None,
+            r#"sleep 30 & echo $! > "$HOME/left.part"; mv "$HOME/left.part" "$HOME/left"
+sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec sleep 30' | cat"#,
+            &[],
+            1,
         )
-        .await;
-        assert!(given_up.is_err(), "{given_up:?}");
+        .await
+        .unwrap_err();
+        assert_eq!(err, "sh took longer than 1s");
         assert!(
-            ends(&pid_in(&home.join("other")).await).await,
-            "another program here"
+            ends(&pid_in(&home.join("piped")).await).await,
+            "a program in its pipeline"
+        );
+        assert!(
+            ends(&pid_in(&home.join("left")).await).await,
+            "a program it left running"
         );
 
         let herdr = fake::Herdr::new(
@@ -611,6 +756,57 @@ mod tests {
             pid = pid_in(&file) => pid,
         };
         assert!(ends(&pid).await, "herdr-core's");
+    }
+
+    /// An installer Sheepy stops waiting for runs to its end all the same:
+    /// ended halfway, it could leave an app removed and not yet replaced.
+    /// Its output after that goes nowhere, not into a closed pipe.
+    #[tokio::test]
+    async fn an_installer_given_up_on_runs_to_its_end() {
+        let home = fake::Home::new();
+        home.write(
+            "downloads/install.sh",
+            r#"sleep 2; echo "installing"; echo "still installing" >&2; echo done > "$HOME/finished""#,
+        );
+        let script = format!("curl -fsSL {} | sh", fake::download("install.sh"));
+        let late = installer_output(
+            local_command("sh")
+                .args(["-c", &script])
+                .stdin(Stdio::null()),
+            std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap();
+        assert!(late.is_none(), "{late:?}");
+        let finished = home.join("finished");
+        for _ in 0..150 {
+            if finished.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&finished).ok().as_deref(),
+            Some("done\n")
+        );
+        // In time, what it said comes back.
+        let said = installer_output(
+            local_command("sh")
+                .args(["-c", "echo out; echo err >&2; exit 3"])
+                .stdin(Stdio::null()),
+            std::time::Duration::from_secs(20),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (
+                said.status.code(),
+                said.stdout.as_slice(),
+                said.stderr.as_slice()
+            ),
+            (Some(3), &b"out\n"[..], &b"err\n"[..])
+        );
     }
 
     #[test]
