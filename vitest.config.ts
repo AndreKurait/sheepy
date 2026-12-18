@@ -10,5 +10,8 @@ export default defineConfig({
     environment: "jsdom",
     include: ["ui-test/**/*.test.tsx"],
     setupFiles: ["ui-test/setup.ts"],
+    // For `npm run coverage`: the lines of src/ these tests run, which
+    // scripts/coverage.mjs adds to the logic tests' and holds to a floor.
+    coverage: { provider: "v8", include: ["src/**"], reporter: ["json"], reportsDirectory: "coverage/ui" },
   },
 });

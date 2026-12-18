@@ -5,7 +5,8 @@
 //   - The window (src/): a line counts as tested when either suite ran it.
 //   - The helper (src-tauri/src/*.py), run by the logic tests. Measured when
 //     `python3 -m coverage` is there, which CI requires.
-// The Rust side is measured in CI's rust job (cargo llvm-cov).
+// The Rust side is measured in CI's rust job: cargo llvm-cov, then
+// scripts/rust-coverage.mjs, held to FLOORS.rust here.
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -14,7 +15,7 @@ import astV8ToIstanbul from "ast-v8-to-istanbul";
 import { parseAstAsync } from "vitest/node";
 
 /** The least share of lines the tests must run, in percent, for each part. */
-export const FLOORS = { window: 80, helper: 50 };
+export const FLOORS = { window: 80, helper: 80, rust: 80 };
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SRC = join(ROOT, "src") + "/";
@@ -100,7 +101,8 @@ function pythonReport({ rc }, dir) {
   return JSON.parse(readFileSync(join(dir, "coverage.json"), "utf8"));
 }
 
-function print(part, { rows, tested, total, percent }) {
+/** Prints a part's rows and total against its floor; true when it's at or above it. */
+export function print(part, { rows, tested, total, percent }) {
   console.log(`\n${part}:`);
   for (const r of rows) console.log(`${r.percent.toFixed(1).padStart(6)}%  ${String(r.tested).padStart(5)}/${String(r.total).padEnd(5)} ${relative(ROOT, r.file)}`);
   console.log(`${part} lines tested: ${percent.toFixed(2)}% (${tested} of ${total}); the floor is ${FLOORS[part]}%.`);
