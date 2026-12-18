@@ -684,7 +684,10 @@ mod tests {
         let inside = format!("{}/x.md", dir.write("PLAN.md", "x").display());
         assert_eq!(
             read(None, &inside, None, false).await.unwrap_err(),
-            format!("Sheepy can't read {inside}: Not a directory (os error 20)")
+            format!(
+                "Sheepy can't read {inside}: {}",
+                std::io::Error::from_raw_os_error(libc::ENOTDIR)
+            )
         );
     }
 

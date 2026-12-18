@@ -1135,6 +1135,15 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             .unwrap();
         until(reading.as_mut(), || got.borrow().len() == 2).await;
         std::fs::remove_file(&log).unwrap();
+        // What the machine's tail says of a file that isn't there: its own
+        // words, which Sheepy passes on (they differ between systems).
+        let _home = fake::Home::new();
+        let tail = fake::command("tail")
+            .args(["-c", "+23", &file])
+            .output()
+            .unwrap();
+        assert!(!tail.status.success());
+        let gone = String::from_utf8_lossy(&tail.stderr).trim().to_string();
         until(reading.as_mut(), || got.borrow().len() == 3).await;
         // Back, no longer than where the reading was: nothing new, but "ok".
         std::fs::write(&log, "one\ntwo\npartial\nthree\n").unwrap();
@@ -1144,11 +1153,6 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         // failed read says so, the same words each time.
         let mut events = got.take();
         events.dedup();
-        let gone = if cfg!(target_os = "macos") {
-            format!("tail: {file}: No such file or directory")
-        } else {
-            format!("tail: cannot open '{file}' for reading: No such file or directory")
-        };
         assert_eq!(
             events,
             vec![

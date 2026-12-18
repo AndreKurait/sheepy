@@ -250,8 +250,9 @@ mod tests {
         assert_eq!(
             append_here(&file, "00000000000000aa.jsonl", "{}\n").unwrap_err(),
             format!(
-                "Sheepy can't make {}/.sheepy/comments: Not a directory (os error 20)",
-                file.display()
+                "Sheepy can't make {}/.sheepy/comments: {}",
+                file.display(),
+                std::io::Error::from_raw_os_error(libc::ENOTDIR)
             )
         );
     }
