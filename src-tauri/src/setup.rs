@@ -43,10 +43,12 @@ const ENCONTRA_FIND: &str = r#"for s in "$HOME/.local/bin/encontra" "$(command -
 done
 exit 1"#;
 
-/// Runs the installer at $1 once all of it is downloaded, else ends with
-/// curl's exit code. `curl … | sh` ended with sh's code, 0 for the nothing
-/// a failed download gives it, and could run the start of one cut short.
-const RUN_INSTALLER: &str = r#"s=$(curl -fsSL "$1") || exit; printf '%s\n' "$s" | sh"#;
+/// Runs the installer at $1 once all of it is downloaded, else says so,
+/// naming it, and ends with curl's exit code. `curl … | sh` ended with sh's
+/// code, 0 for the nothing a failed download gives it, and could run the
+/// start of one cut short.
+const RUN_INSTALLER: &str = r#"s=$(curl -fsSL "$1") || { c=$?; echo "couldn't download $1" >&2; exit "$c"; }
+printf '%s\n' "$s" | sh"#;
 
 /// How long Sheepy waits for an installer before saying it's taking long.
 /// The installer itself still runs to its end, and asking again waits for
@@ -298,10 +300,12 @@ mod tests {
                 format!("file://{h}/downloads/sheepy-install.sh"),
             ]
         );
-        let err = install_herdr_core().await.unwrap_err();
-        assert!(
-            err.starts_with("herdr-core didn't install: curl: (37)"),
-            "nothing to download: {err}"
+        assert_eq!(
+            install_herdr_core().await,
+            Err(format!(
+                "herdr-core didn't install: couldn't download file://{h}/downloads/herdr-core-install.sh"
+            )),
+            "nothing to download"
         );
         home.write(
             "downloads/herdr-core-install.sh",
@@ -506,6 +510,12 @@ esac"#,
 
     const ENCONTRA: &str = "#!/bin/sh\necho 'encontra 9.9'\n";
 
+    /// The system's words for a folder that isn't there (ENOENT), as Rust
+    /// gives them: Sheepy's messages quote them, and they're the OS's.
+    fn not_there() -> String {
+        std::io::Error::from_raw_os_error(libc::ENOENT).to_string()
+    }
+
     #[tokio::test]
     async fn the_status_says_what_this_computer_has() {
         let home = Home::new();
@@ -635,10 +645,10 @@ esac"#,
         std::fs::remove_dir(home.join(".tmp")).unwrap();
         assert_eq!(
             install_herdr_core().await,
-            Err(
-                "couldn't run the herdr-core installer: No such file or directory (os error 2)"
-                    .to_string()
-            )
+            Err(format!(
+                "couldn't run the herdr-core installer: {}",
+                not_there()
+            ))
         );
     }
 
@@ -779,11 +789,10 @@ esac"#,
         std::fs::remove_dir(home.join(".tmp")).unwrap();
         assert_eq!(
             install_encontra(Some("vps")).await,
-            Err(
-                "couldn't make a folder to download encontra into: No such file or directory \
-                 (os error 2)"
-                    .to_string()
-            )
+            Err(format!(
+                "couldn't make a folder to download encontra into: {}",
+                not_there()
+            ))
         );
     }
 }
@@ -1031,18 +1040,17 @@ mod update_tests {
     }
 
     /// An installer that couldn't be downloaded (no network, GitHub down)
-    /// is no update: curl's error is said, and nothing ran.
+    /// is no update: that's said, naming it, and nothing ran.
     #[tokio::test]
     async fn an_update_that_cant_be_downloaded_says_so() {
         let home = hc::fake::Home::new();
         let apps = hc::fake::Folder::new();
-        let err = install_update_of(&installed_in(&apps)).await.unwrap_err();
-        let file = format!("{}/{UPDATE_INSTALLER}", home.display());
-        // curl's exit code (37: couldn't read the file) and the file; its
-        // wording differs between versions.
-        assert!(
-            err.starts_with("curl: (37) ") && err.ends_with(&file),
-            "{err}"
+        assert_eq!(
+            install_update_of(&installed_in(&apps)).await,
+            Err(format!(
+                "couldn't download file://{}/{UPDATE_INSTALLER}",
+                home.display()
+            ))
         );
         assert_eq!(std::fs::read_dir(apps.path()).unwrap().count(), 0);
     }
