@@ -5,6 +5,10 @@ import App from "../src/App";
 import { handlers, callsOf } from "./tauri";
 // @ts-expect-error type error without @types/node package (as in vite.config.ts)
 import { readFileSync } from "node:fs";
+// @ts-expect-error the same
+import { fileURLToPath } from "node:url";
+// @ts-expect-error the same
+import { dirname, join } from "node:path";
 
 const term = (address: string, title: string, cwd: string, extra: any = {}) => ({
   address, state: "live", agent: "claude", title, labels: {}, foreground: { name: "claude", pid: address.length + 7, cwd }, status: { state: "idle" }, ...extra,
@@ -307,8 +311,9 @@ describe("where shortcuts run, and the keyboard's focus", () => {
 
   it("every control in the panel's rows can take the keyboard: none is hidden until the pointer is over it", async () => {
     // Vitest leaves CSS files empty, and jsdom can't read all of styles.css:
-    // the panel's own rules are read from the file and given to it.
-    const styles: string = readFileSync("src/styles.css", "utf8"); // from the repo's root, where the tests run
+    // the panel's own rules are read from the file beside this test's
+    // folder, wherever the tests are run from, and given to it.
+    const styles: string = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../src/styles.css"), "utf8");
     const sheet = document.createElement("style");
     sheet.textContent = (styles.match(/[^{}]+\{[^{}]*\}/g) ?? []).filter((rule) => /shortcut/.test(rule.split("{")[0])).join("\n");
     document.head.appendChild(sheet);
@@ -435,6 +440,101 @@ describe("where shortcuts run, and the keyboard's focus", () => {
     await waitFor(() => expect(zoom()).toBe(1.1));
     press("+", { metaKey: true, code: "BracketRight" });
     await waitFor(() => expect(zoom()).toBe(1.25));
+  });
+});
+
+describe("the shortcuts panel, from the keyboard and against lockouts", () => {
+  const changeCommands = () => panel().getByRole("button", { name: "Change the shortcut for Show commands" });
+
+  it("Show commands and Keyboard shortcuts can't be left without a shortcut", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Remove ⌘K from Show commands" }));
+    expect(panel().getByRole("alert").textContent).toMatch(/“Show commands” needs a shortcut/);
+    fireEvent.click(panel().getByRole("button", { name: "Remove ⌘/ from Keyboard shortcuts…" }));
+    expect(panel().getByRole("alert").textContent).toMatch(/“Keyboard shortcuts…” needs a shortcut/);
+    fireEvent.click(panel().getByRole("button", { name: "Set the shortcut for Fork this session" }));
+    press("k", { metaKey: true });
+    expect(panel().getByRole("alert").textContent).toMatch(/“Show commands” needs a shortcut/);
+    press("Escape");
+    expect(localStorage.getItem("keys")).toBeNull();
+    fireEvent.click(panel().getByRole("button", { name: "Done" }));
+    press("k", { metaKey: true });
+    expect(await screen.findByRole("dialog", { name: "Commands" })).toBeTruthy();
+  });
+
+  it("stored shortcuts that leave Show commands and Keyboard shortcuts with none load as their defaults", async () => {
+    localStorage.setItem("keys", JSON.stringify({ palette: [], shortcuts: [] }));
+    render(<App />);
+    await side().findByText("Write docs");
+    press("k", { metaKey: true });
+    expect(await screen.findByRole("dialog", { name: "Commands" })).toBeTruthy();
+    press("/", { metaKey: true });
+    expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeTruthy();
+  });
+
+  it("after Change, the keyboard stays in the panel: on Cancel while recording, then on Change; Esc closes it", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    changeCommands().focus();
+    fireEvent.click(changeCommands());
+    const cancel = panel().getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    press("p", { metaKey: true }, cancel);
+    await waitFor(() => expect(document.activeElement).toBe(changeCommands()));
+    expect(JSON.parse(localStorage.getItem("keys")!)).toEqual({ palette: ["cmd+p"] });
+    // Cancelling with Esc ends there too.
+    fireEvent.click(changeCommands());
+    press("Escape", {}, document.activeElement);
+    await waitFor(() => expect(document.activeElement).toBe(changeCommands()));
+    press("Escape", {}, document.activeElement);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+  });
+
+  it("Esc closes the panel wherever the focus is, and Tab goes round inside it", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    const search = panel().getByLabelText("Find an action or a shortcut");
+    const done = panel().getByRole("button", { name: "Done" });
+    done.focus();
+    expect(press("Tab", {}, done)).toBe(false);
+    expect(document.activeElement).toBe(search);
+    expect(press("Tab", { shiftKey: true }, search)).toBe(false);
+    expect(document.activeElement).toBe(done);
+    (document.activeElement as HTMLElement).blur();
+    press("Tab", {}, document.body);
+    expect(document.activeElement).toBe(search);
+    (document.activeElement as HTMLElement).blur();
+    press("Escape", {}, document.body);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+  });
+
+  it("taking a key a dialog uses for itself asks for it twice", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Change the shortcut for Show or hide the sidebar" }));
+    press("s", { metaKey: true });
+    expect(panel().getByRole("alert").textContent).toMatch(/⌘S saves the file in Agent settings.*again/);
+    expect(localStorage.getItem("keys")).toBeNull();
+    press("s", { metaKey: true });
+    await waitFor(() => expect(JSON.parse(localStorage.getItem("keys")!)).toEqual({ sidebar: ["cmd+s"] }));
+  });
+
+  it("a plain-key shortcut doesn't run in a menu picked from by typing", async () => {
+    localStorage.setItem("keys", JSON.stringify({ "next-session": ["o"] }));
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe(listed()[0]));
+    const menu = document.createElement("select");
+    document.body.appendChild(menu);
+    expect(press("o", {}, menu)).toBe(true);
+    expect(title()).toBe(listed()[0]);
+    menu.remove();
   });
 });
 

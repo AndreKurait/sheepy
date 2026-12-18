@@ -9,7 +9,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Palette } from "./components/Palette";
 import { CommandPalette, runCommand } from "./components/CommandPalette";
 import { Shortcuts, KeysContext, useKeys, recording } from "./components/Shortcuts";
-import { chordOf, actionOf, runsAt, inTextField, shortcutHint } from "./lib/keys.js";
+import { pressed, runsAt, inTextField, shortcutHint } from "./lib/keys.js";
 import { commandList } from "./lib/commands.js";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
@@ -501,13 +501,11 @@ export default function App() {
     };
     const press = (e: KeyboardEvent) => {
       if (recording.on || e.isComposing) return;
-      const chord = chordOf(e);
-      const id = actionOf(chord, now.current.keys);
-      if (!id) return;
-      if (!runsAt(chord, placeOf(e.target as HTMLElement | null))) return;
+      const hit = pressed(e, now.current.keys);
+      if (!hit || !runsAt(hit.chord, placeOf(e.target as HTMLElement | null))) return;
       e.preventDefault();
       e.stopPropagation();
-      run(id);
+      run(hit.id);
     };
     window.addEventListener("keydown", press, true);
     return () => { window.removeEventListener("keydown", press, true); window.removeEventListener("sheepy:shortcuts", openKeys); };

@@ -34,8 +34,10 @@ export function useShortcutHint(id: string) {
 export const recording = { on: false };
 
 // Keyboard shortcuts (⌘/ or ⌘K): every action and its shortcuts. Choose one
-// to set a new shortcut: the next keys pressed are it (Escape cancels).
-// Palette commands without a default (a theme, a font) can take one too.
+// to set a new shortcut: the next keys pressed are it (Escape cancels); a
+// key a dialog uses for itself is pressed twice. Palette commands without a
+// default (a theme, a font) can take one too. Esc closes the panel and Tab
+// goes round inside it, wherever in it the focus is.
 export function Shortcuts({ changes, onChange, more, onClose }: {
   changes: Changes; onChange: (c: Changes) => void; more: Action[]; onClose: () => void;
 }) {
@@ -45,6 +47,10 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
   const changesNow = useRef(changes);
   changesNow.current = changes;
   const searchBox = useRef<HTMLInputElement>(null);
+  const box = useRef<HTMLDivElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  // The action whose shortcut was being set: its button takes the focus back after.
+  const lastSet = useRef<string | null>(null);
   // What had the focus is noted first, then the search box takes it.
   useReturnFocus(true);
   useEffect(() => { searchBox.current?.focus(); }, []);
@@ -55,7 +61,16 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
 
   useEffect(() => {
     recording.on = Boolean(setting);
-    if (!setting) return;
+    if (!setting) {
+      // The row's button that started it (Change, Set, Add) left the page while it was set.
+      const back = box.current?.querySelector<HTMLElement>(`[data-sets="${lastSet.current}"]`);
+      if (back && !box.current?.contains(document.activeElement)) back.focus();
+      return;
+    }
+    lastSet.current = setting.id;
+    cancel.current?.focus();
+    // A key a dialog uses for itself, pressed once: set when it's pressed again.
+    let warned: string | null = null;
     const press = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -64,6 +79,7 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
       if (!chord) return;
       const r = setChord(changesNow.current, setting.id, chord, { replace: !setting.add, actions: all });
       if (r.error !== undefined || !r.changes || !r.took) { setNote({ text: r.error ?? "That isn't a shortcut.", error: true }); return; }
+      if (r.warning && warned !== chord) { warned = chord; setNote({ text: `${r.warning} Press it again to set it.`, error: true }); return; }
       onChange(r.changes);
       setSetting(null);
       setNote(r.took.length
@@ -74,11 +90,37 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
     return () => { window.removeEventListener("keydown", press, true); recording.on = false; };
   }, [setting]);
 
+  // Esc and Tab, from anywhere in the panel or with the focus nowhere (on
+  // the page itself); not while a shortcut is being set, which takes every key.
+  useEffect(() => {
+    const press = (e: KeyboardEvent) => {
+      const at = document.activeElement;
+      const here = !at || at === document.body || Boolean(box.current?.contains(at));
+      if (recording.on || e.defaultPrevented || !here || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "Escape" && !e.shiftKey) { e.preventDefault(); onClose(); return; }
+      if (e.key !== "Tab") return;
+      const stops = [...(box.current?.querySelectorAll<HTMLElement>("input, button:not(:disabled)") ?? [])];
+      const [first, last] = [stops[0], stops[stops.length - 1]];
+      const inside = Boolean(at && box.current?.contains(at));
+      const next = e.shiftKey ? (!inside || at === first ? last : null) : (!inside || at === last ? first : null);
+      if (!next) return;
+      e.preventDefault();
+      next.focus();
+    };
+    window.addEventListener("keydown", press);
+    return () => window.removeEventListener("keydown", press);
+  }, [onClose]);
+
+  // A change from ×, or Reset; or why it can't be made.
+  const apply = (r: { changes?: Changes; error?: string }) => {
+    if (r.changes) onChange(r.changes);
+    setNote(r.error ? { text: r.error, error: true } : null);
+  };
+
   let lastGroup = "";
   return (
-    <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}
-      onKeyDown={(e) => { if (e.key === "Escape" && !setting) { e.preventDefault(); onClose(); } }}>
-      <div className="palette shortcuts" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
+    <div className="palette-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+      <div ref={box} className="palette shortcuts" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
         <div className="palette-title">Keyboard shortcuts</div>
         <input ref={searchBox} className="palette-input" value={q} placeholder="Find an action or a shortcut" spellCheck={false}
           aria-label="Find an action or a shortcut" onChange={(e) => setQ(e.target.value)} />
@@ -103,24 +145,24 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
                         <span key={k} className="keys chip">
                           {formatChord(k)}
                           <button className="link chip-x" title={`Remove ${formatChord(k)}`} aria-label={`Remove ${formatChord(k)} from ${a.title}`}
-                            onClick={() => { onChange(removeChord(changes, a.id, k, all)); setNote(null); }}>×</button>
+                            onClick={() => apply(removeChord(changes, a.id, k, all))}>×</button>
                         </span>
                       ))}
                     </span>
                   )}
                   {!now && (
                     <span className="shortcut-actions">
-                      <button className="link" aria-label={`${mine.length ? "Change" : "Set"} the shortcut for ${a.title}`}
+                      <button className="link" data-sets={a.id} aria-label={`${mine.length ? "Change" : "Set"} the shortcut for ${a.title}`}
                         onClick={() => { setNote(null); setSetting({ id: a.id, add: false }); }}>{mine.length ? "Change" : "Set"}</button>
                       {mine.length > 0 && (
                         <button className="link" aria-label={`Add another shortcut for ${a.title}`} onClick={() => { setNote(null); setSetting({ id: a.id, add: true }); }}>Add</button>
                       )}
                       {changed(changes, a.id) && (
-                        <button className="link" aria-label={`Reset the shortcut for ${a.title}`} onClick={() => { onChange(resetAction(changes, a.id, all)); setNote(null); }}>Reset</button>
+                        <button className="link" aria-label={`Reset the shortcut for ${a.title}`} onClick={() => apply(resetAction(changes, a.id, all))}>Reset</button>
                       )}
                     </span>
                   )}
-                  {now && <span className="shortcut-actions"><button className="link" onClick={() => setSetting(null)}>Cancel</button></span>}
+                  {now && <span className="shortcut-actions"><button ref={cancel} className="link" onClick={() => setSetting(null)}>Cancel</button></span>}
                 </div>
               </div>
             );

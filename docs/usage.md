@@ -79,9 +79,15 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   any action and press the keys you want; any command in ⌘K (a theme, a
   font) can take one too. A shortcut another action had moves to the new
   one, and the list says so. The Mac's own (⌘Q, ⌘W, ⌘C…) and the keys
-  for editing text (⌘←, ⌃A, ⌘B…) are refused. *Reset* puts an action's
+  for editing text (⌘←, ⌃A, ⌘B…) are refused. A key a dialog uses for
+  itself (⌘S in agent settings, ⌘↩ in a new session) is pressed twice to
+  take it. *Show commands* and *Keyboard shortcuts…* always keep at least
+  one shortcut, as nothing else opens them. *Reset* puts an action's
   back, *Reset all* every one. Shortcuts with ⌘ or ⌃ work while you
-  type; others only outside text fields and dialogs (so ⇧Esc in the
-  message box still stops the agent), and in a terminal only ⌘ ones and
-  ⌃\`. Zoom in is ⌘+ on any keyboard, the number pad's + too.
+  type; others only outside text fields, menus and dialogs (so ⇧Esc in
+  the message box still stops the agent), and in a terminal only ⌘ ones
+  and ⌃\`. On any keyboard, a shortcut works by the sign the keys type
+  (⌘/ is ⇧⌘7 on a German keyboard, ⌘] is ⌥⌘6) or by where the key is on
+  a US keyboard (⌘] is ⌘$ on a French one); the number pad's + zooms in
+  too.
 

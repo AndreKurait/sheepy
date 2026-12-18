@@ -2,12 +2,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ACTIONS, chordOf, normalChord, formatChord, shortcutHint, parseKeys, keysOf, actionOf, runsAt,
-  inTextField, setChord, refusal, removeChord, resetAction, changed, filterActions,
+  inTextField, setChord, refusal, removeChord, resetAction, changed, filterActions, pressed, chordsOf,
 } from "../src/lib/keys.js";
 import { commandList } from "../src/lib/commands.js";
 
 const press = (key, mods = {}, code) => ({ key, code, ...mods });
-const run = (e, changes = {}) => actionOf(chordOf(e), keysOf(changes));
+const run = (e, changes = {}) => pressed(e, keysOf(changes))?.id ?? null;
 
 test("a key press becomes a shortcut, its modifiers in the Mac's order", () => {
   assert.equal(chordOf(press("k", { metaKey: true })), "cmd+k");
@@ -186,16 +186,16 @@ test("shortcuts the Mac or typing needs are refused, with why", () => {
 });
 
 test("removing one shortcut, and resetting an action", () => {
-  assert.deepEqual(removeChord({}, "sidebar", "shift+cmd+s"), { sidebar: ["ctrl+cmd+s"] });
-  assert.deepEqual(removeChord({ sidebar: ["ctrl+cmd+s"] }, "sidebar", "shift+cmd+s"), { sidebar: ["ctrl+cmd+s"] }, "one it doesn't have");
+  assert.deepEqual(removeChord({}, "sidebar", "shift+cmd+s").changes, { sidebar: ["ctrl+cmd+s"] });
+  assert.deepEqual(removeChord({ sidebar: ["ctrl+cmd+s"] }, "sidebar", "shift+cmd+s").changes, { sidebar: ["ctrl+cmd+s"] }, "one it doesn't have");
   assert.ok(changed({ sidebar: [] }, "sidebar"));
   assert.ok(!changed({}, "sidebar"));
   // ⌘N went to Fork; resetting New takes it back.
   const took = setChord({}, "fork-session", "cmd+n").changes;
-  const back = resetAction(took, "new");
+  const back = resetAction(took, "new").changes;
   assert.deepEqual(back, {}, "Fork has no shortcut by default: nothing left to keep");
   assert.equal(actionOf("cmd+n", keysOf(back)), "new");
-  assert.deepEqual(resetAction({}, "new"), {}, "nothing to reset");
+  assert.deepEqual(resetAction({}, "new").changes, {}, "nothing to reset");
 });
 
 test("a palette command can take a shortcut and lose it", () => {
@@ -203,7 +203,7 @@ test("a palette command can take a shortcut and lose it", () => {
   const r = setChord({}, "theme-dark", "ctrl+cmd+d", { actions: more });
   assert.deepEqual(r.changes, { "theme-dark": ["ctrl+cmd+d"] });
   assert.equal(actionOf("ctrl+cmd+d", keysOf(r.changes)), "theme-dark");
-  assert.deepEqual(resetAction(r.changes, "theme-dark", more), {});
+  assert.deepEqual(resetAction(r.changes, "theme-dark", more).changes, {});
 });
 
 test("finding an action by its name or its shortcut", () => {
@@ -255,7 +255,7 @@ test("stored shortcuts for actions that no longer exist, or ones Sheepy refuses,
 });
 
 test("removing a default and adding it back keeps no change", () => {
-  const removed = removeChord({}, "sidebar", "ctrl+cmd+s");
+  const removed = removeChord({}, "sidebar", "ctrl+cmd+s").changes;
   assert.deepEqual(removed, { sidebar: ["shift+cmd+s"] });
   assert.deepEqual(setChord(removed, "sidebar", "ctrl+cmd+s", { replace: false }).changes, {});
 });
@@ -289,7 +289,7 @@ test("more of the defaults, and keys that run nothing", () => {
   for (const e of [
     press("[", {}, "BracketLeft"), press("s", { ctrlKey: true }), press("s", { ctrlKey: true, shiftKey: true, metaKey: true }),
     press("s", { ctrlKey: true, altKey: true, metaKey: true }), press("d", { ctrlKey: true, metaKey: true }),
-    press("`", {}, "Backquote"), press("`", { metaKey: true }, "Backquote"), press("`", { ctrlKey: true, altKey: true }, "Backquote"), press("a", { ctrlKey: true }),
+    press("`", {}, "Backquote"), press("`", { metaKey: true }, "Backquote"), press("Dead", { ctrlKey: true, altKey: true }, "Backquote"), press("a", { ctrlKey: true }),
   ]) assert.equal(run(e), null, JSON.stringify(e));
 });
 
@@ -303,3 +303,162 @@ test("each action shown in the shortcuts list and in ⌘K has the one title and 
     if (a.id !== "sidebar") assert.equal(a.title, c.title, `${a.id}'s title`);
   }
 });
+
+// Key presses on each keyboard, as WebKit reports them: what the key types
+// (`key`, what macOS gives with ⌘; with ⌃, what it gives without it) and
+// where it is (`code`, the US key there).
+const LAYOUTS = {
+  US: {
+    forward: press("]", { metaKey: true }, "BracketRight"), zoomIn: press("=", { metaKey: true }, "Equal"),
+    shell: press("`", { ctrlKey: true }, "Backquote"),
+  },
+  UK: {
+    forward: press("]", { metaKey: true }, "BracketRight"), zoomIn: press("=", { metaKey: true }, "Equal"),
+    shell: press("`", { ctrlKey: true }, "IntlBackslash"),
+  },
+  German: {
+    forward: press("]", { metaKey: true, altKey: true }, "Digit6"), zoomIn: press("+", { metaKey: true }, "BracketRight"),
+    shell: press("Dead", { ctrlKey: true }, "Backquote"),
+  },
+  "Swiss German": {
+    forward: press("]", { metaKey: true, altKey: true }, "Digit9"), zoomIn: press("+", { metaKey: true, shiftKey: true }, "Digit1"),
+    shell: press("§", { ctrlKey: true }, "Backquote"),
+  },
+  Spanish: {
+    forward: press("]", { metaKey: true, altKey: true }, "BracketRight"), zoomIn: press("+", { metaKey: true }, "BracketRight"),
+    shell: press("º", { ctrlKey: true }, "Backquote"),
+  },
+  Italian: {
+    forward: press("]", { metaKey: true, altKey: true }, "BracketRight"), zoomIn: press("+", { metaKey: true }, "BracketRight"),
+    shell: press("\\", { ctrlKey: true }, "Backquote"),
+  },
+  French: {
+    forward: press("$", { metaKey: true }, "BracketRight"), zoomIn: press("+", { metaKey: true, shiftKey: true }, "Slash"),
+    shell: press("@", { ctrlKey: true }, "Backquote"),
+  },
+  Nordic: {
+    forward: press("]", { metaKey: true, altKey: true }, "Digit9"), zoomIn: press("+", { metaKey: true }, "Minus"),
+    shell: press("§", { ctrlKey: true }, "Backquote"),
+  },
+  JIS: {
+    forward: press("]", { metaKey: true }, "Backslash"), zoomIn: press("=", { metaKey: true, shiftKey: true }, "Minus"),
+    shell: press("`", { ctrlKey: true, shiftKey: true }, "BracketLeft"),
+  },
+};
+
+test("⌘], zoom in and ⌃` work on every keyboard, as before", () => {
+  for (const [layout, keys] of Object.entries(LAYOUTS)) {
+    assert.equal(run(keys.forward), "forward", `${layout} ⌘]`);
+    assert.equal(run(keys.zoomIn), "zoom-in", `${layout} zoom in`);
+    assert.equal(run(keys.shell), "shell", `${layout} ⌃\``);
+  }
+  assert.equal(run(press("=", { metaKey: true }, "Slash")), "zoom-in", "French ⌘=, unshifted there");
+  assert.equal(run(press("+", { metaKey: true, shiftKey: true }, "Semicolon")), "zoom-in", "JIS ⌘+ (⇧;)");
+});
+
+test("the new defaults can be pressed on every keyboard", () => {
+  const cases = [
+    ["⌘/", "shortcuts", { US: press("/", { metaKey: true }, "Slash"), German: press("/", { metaKey: true, shiftKey: true }, "Digit7"),
+      French: press("/", { metaKey: true, shiftKey: true }, "Period"), Spanish: press("/", { metaKey: true, shiftKey: true }, "Digit7"),
+      Italian: press("/", { metaKey: true, shiftKey: true }, "Digit7"), Nordic: press("/", { metaKey: true, shiftKey: true }, "Digit7"),
+      JIS: press("/", { metaKey: true }, "Slash") }],
+    ["⌘.", "stop", { US: press(".", { metaKey: true }, "Period"), French: press(".", { metaKey: true, shiftKey: true }, "Comma"),
+      German: press(".", { metaKey: true }, "Period"), JIS: press(".", { metaKey: true }, "Period") }],
+    ["⌘,", "agent-settings", { US: press(",", { metaKey: true }, "Comma"), French: press(",", { metaKey: true }, "KeyM") }],
+    ["⇧⌘[", "previous-session", { US: press("{", { metaKey: true, shiftKey: true }, "BracketLeft"),
+      German: press("Ü", { metaKey: true, shiftKey: true }, "BracketLeft"), French: press("Dead", { metaKey: true, shiftKey: true }, "BracketLeft"),
+      Spanish: press("Dead", { metaKey: true, shiftKey: true }, "BracketLeft"), Italian: press("é", { metaKey: true, shiftKey: true }, "BracketLeft"),
+      Nordic: press("Å", { metaKey: true, shiftKey: true }, "BracketLeft"), JIS: press("{", { metaKey: true, shiftKey: true }, "BracketRight") }],
+    ["⇧⌘]", "next-session", { US: press("}", { metaKey: true, shiftKey: true }, "BracketRight"),
+      German: press("*", { metaKey: true, shiftKey: true }, "BracketRight"), French: press("*", { metaKey: true, shiftKey: true }, "BracketRight"),
+      Nordic: press("Dead", { metaKey: true, shiftKey: true }, "BracketRight"), JIS: press("}", { metaKey: true, shiftKey: true }, "Backslash") }],
+    ["⌘1", "session-1", { US: press("1", { metaKey: true }, "Digit1"), French: press("&", { metaKey: true }, "Digit1") }],
+    ["⌘8", "session-8", { French: press("!", { metaKey: true }, "Digit8") }],
+    ["⌘0", "zoom-reset", { French: press("à", { metaKey: true }, "Digit0") }],
+    ["⌘-", "zoom-out", { US: press("-", { metaKey: true }, "Minus"), German: press("-", { metaKey: true }, "Slash"),
+      French: press("-", { metaKey: true }, "Equal"), JIS: press("-", { metaKey: true }, "Minus") }],
+    ["⌘[", "back", { US: press("[", { metaKey: true }, "BracketLeft"), German: press("[", { metaKey: true, altKey: true }, "Digit5"),
+      French: press("Dead", { metaKey: true }, "BracketLeft"), JIS: press("[", { metaKey: true }, "BracketRight") }],
+  ];
+  for (const [shown, action, layouts] of cases) {
+    for (const [layout, e] of Object.entries(layouts)) assert.equal(run(e), action, `${layout} ${shown}`);
+  }
+});
+
+test("on a JIS keyboard, [ is where a US ] is: ⌘[ and ⇧⌘[ never run the opposite action", () => {
+  assert.equal(run(press("[", { metaKey: true }, "BracketRight")), "back");
+  assert.equal(run(press("{", { metaKey: true, shiftKey: true }, "BracketRight")), "previous-session");
+  assert.equal(run(press("]", { metaKey: true }, "Backslash")), "forward");
+  const moved = { "previous-session": ["ctrl+shift+tab"], back: ["alt+cmd+left"] };
+  assert.equal(run(press("{", { metaKey: true, shiftKey: true }, "BracketRight"), moved), null, "⇧⌘[ moved away: not Next session");
+  assert.equal(run(press("[", { metaKey: true }, "BracketRight"), moved), null, "⌘[ moved away: not Forward");
+  assert.equal(run(press("-", { metaKey: true }, "Equal"), { "zoom-out": ["alt+cmd+o"] }), null, "French ⌘- moved away: not zoom in");
+});
+
+test("a recorded shortcut is written as the Mac writes it", () => {
+  assert.equal(chordOf(press("{", { metaKey: true, shiftKey: true }, "BracketLeft")), "shift+cmd+[");
+  assert.equal(chordOf(press("!", { metaKey: true, shiftKey: true }, "Digit1")), "shift+cmd+1");
+  assert.equal(chordOf(press("/", { metaKey: true, shiftKey: true }, "Digit7")), "cmd+/", "German ⌘/ (⇧7)");
+  assert.equal(chordOf(press("$", { metaKey: true }, "BracketRight")), "cmd+$", "French ⌘$");
+  assert.equal(chordOf(press("z", { metaKey: true }, "KeyY")), "cmd+z", "a letter is what it types, not where it is");
+});
+
+test("Show commands and Keyboard shortcuts always keep a shortcut", () => {
+  assert.match(removeChord({}, "palette", "cmd+k").error ?? "", /“Show commands” needs a shortcut/);
+  assert.match(removeChord({}, "shortcuts", "cmd+/").error ?? "", /“Keyboard shortcuts…” needs a shortcut/);
+  assert.match(setChord({}, "fork-session", "cmd+k").error ?? "", /“Show commands” needs a shortcut/, "taking its only one");
+  const two = setChord({}, "palette", "cmd+p", { replace: false }).changes;
+  assert.deepEqual(removeChord(two, "palette", "cmd+k").changes, { palette: ["cmd+p"] }, "one of two can go");
+  assert.deepEqual(setChord({}, "palette", "cmd+p").changes, { palette: ["cmd+p"] }, "Change swaps it for another");
+});
+
+test("stored shortcuts that leave Show commands or Keyboard shortcuts with none fall back to their defaults", () => {
+  const known = new Set(ACTIONS.map((a) => a.id));
+  const loaded = (stored) => keysOf(parseKeys(JSON.stringify(stored), known));
+  assert.deepEqual(loaded({ palette: [], shortcuts: [] }).palette, ["cmd+k"]);
+  assert.deepEqual(loaded({ palette: [], shortcuts: [] }).shortcuts, ["cmd+/"]);
+  const taken = loaded({ "fork-session": ["cmd+k"], palette: [] });
+  assert.deepEqual([taken.palette, taken["fork-session"]], [["cmd+k"], []]);
+  assert.deepEqual(loaded({ palette: ["f11"], shortcuts: ["cmd+/"] }).palette, ["f11"], "any shortcut of its own is kept");
+  const crossed = loaded({ shortcuts: [], palette: ["cmd+/"] });
+  assert.deepEqual([crossed.palette, crossed.shortcuts], [["cmd+k"], ["cmd+/"]], "getting one's back can't leave the other with none");
+});
+
+test("resetting an action can't take the last shortcut of Show commands or Keyboard shortcuts", () => {
+  const swapped = { palette: ["cmd+p"], shortcuts: ["cmd+k"] };
+  assert.match(resetAction(swapped, "palette").error ?? "", /“Keyboard shortcuts…” needs a shortcut/);
+  assert.deepEqual(resetAction(swapped, "shortcuts").changes, { palette: ["cmd+p"] });
+});
+
+test("a stored shortcut Sheepy now refuses leaves the action its defaults", () => {
+  const known = new Set(ACTIONS.map((a) => a.id));
+  assert.deepEqual(parseKeys('{"sidebar":["cmd+b"]}', known), {});
+  assert.deepEqual(parseKeys('{"sidebar":[]}', known), { sidebar: [] }, "none at all, as the person chose");
+});
+
+test("more keys that edit text are refused", () => {
+  for (const [chord, why] of [
+    ["shift+cmd+left", /selects/], ["shift+cmd+right", /selects/], ["shift+cmd+up", /selects/], ["shift+cmd+down", /selects/],
+    ["ctrl+shift+a", /selects/], ["ctrl+shift+e", /selects/], ["ctrl+v", /page/], ["ctrl+l", /line/],
+  ]) assert.match(setChord({}, "palette", chord, { replace: false }).error ?? "", why, chord);
+});
+
+test("taking a key a dialog uses for itself comes with a warning", () => {
+  const s = setChord({}, "sidebar", "cmd+s");
+  assert.match(s.warning ?? "", /saves the file in Agent settings/);
+  assert.deepEqual(s.changes, { sidebar: ["cmd+s"] });
+  assert.match(setChord({}, "sidebar", "cmd+enter").warning ?? "", /New session/);
+  assert.equal(setChord({}, "sidebar", "cmd+j").warning, undefined);
+});
+
+test("the = key shows as + only for ⌘+", () => {
+  assert.equal(formatChord("cmd+="), "⌘+");
+  assert.equal(formatChord("shift+cmd+="), "⇧⌘=");
+  assert.equal(formatChord("alt+="), "⌥=");
+  assert.equal(formatChord("ctrl+="), "⌃=");
+});
+
+test("a menu picked from by typing (the Model and Effort menus) counts as a text field", () => {
+  assert.ok(inTextField({ tagName: "SELECT" }));
+});
+
