@@ -2,12 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, hiddenPythonCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport,
-  linkedSources, sourceMapFiles, buildModules, uncountedShipped } from "../scripts/coverage.mjs";
+  linkedSources, sourceMapFiles, buildModules, uncountedShipped, repositoryFiles, builtPages, inlinePageCode, shownPercent, print } from "../scripts/coverage.mjs";
 import { isWindowFile } from "../scripts/window-files.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -201,7 +201,13 @@ test("coverage.py leaves out no line: a pragma split over two lines, or if TYPE_
   assert.deepEqual(report.files[join(source, "hidden.py")].excluded_lines, []);
 });
 
-/** A repository at a new temporary path with `files` ({ path: text }) and symbolic `links` ({ path: target }). */
+/** Runs git in `root`, failing the test if git does. */
+function git(root, ...args) {
+  const ran = spawnSync("git", args, { cwd: root, encoding: "utf8" });
+  assert.equal(ran.status, 0, ran.stderr);
+}
+
+/** A git repository at a new temporary path with `files` ({ path: text }) and symbolic `links` ({ path: target }), none of them committed. */
 function repository(t, files, links = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-coverage-repo-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -213,6 +219,7 @@ function repository(t, files, links = {}) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     symlinkSync(target, join(root, file));
   }
+  git(root, "init", "-q");
   return root;
 }
 
@@ -227,7 +234,7 @@ test("a symbolic link in the window's folders or among the helper's Python fails
     "dist/latest": "..",
     "scripts/alias.mjs": "x.mjs",
   });
-  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src/linked.js: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`]);
+  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`, `src/linked.js: ${LINKED}`]);
 });
 
 const SOURCE_MAP = "a source map comment: the coverage tools remap the file through it, so it could fold the file's lines into a few; remove it";
@@ -249,6 +256,7 @@ test("a source map comment in the window's code or the helper's Python fails, na
 test("a .map file outside dependencies and build output fails, named", (t) => {
   const why = "a source map file: the coverage tools remap code through a map, so it could fold a file's lines into a few; remove it";
   const root = repository(t, {
+    ".gitignore": "node_modules/\ndist/\ncoverage/\nsrc-tauri/target/\n",
     "src/smap.js.map": "{}", "docs/x.map": "{}", "src-tauri/src/a.py.map": "{}",
     "dist/assets/index.js.map": "{}", "node_modules/pkg/i.js.map": "{}", "coverage/ui/a.map": "{}", "src-tauri/target/x.map": "{}", "src/node_modules/y.map": "{}",
     "src/map.js": "", "src/mapping.json": "{}",
@@ -257,42 +265,112 @@ test("a .map file outside dependencies and build output fails, named", (t) => {
 });
 
 const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
-const SHIPPED_UNSEEN = "the window's build ships this module, but it isn't a file either suite's coverage can count (an inline <script>, a ?query import or a plugin's virtual module): put the code in a JS or TS file the window imports";
+const SHIPPED_UNSEEN = "the window's build ships this virtual module (code a plugin makes, not a file), which neither suite's coverage can count: put the code in a JS or TS file the window imports";
+const INLINE_SCRIPT = "an inline <script> ships code that neither suite's coverage can count: move it into a JS or TS file and load it with <script src=...>";
 
-test("a module the window's build ships that no report counts fails, named: from an excluded folder, outside the repository, inline or virtual", () => {
+test("a module the window's build ships that no report counts fails, named: from an excluded folder, outside the repository, a worker's or virtual", () => {
   const root = "/r";
   const ids = [
     "/r/index.html", "/r/src/main.tsx", "/r/src/styles.css", "/r/assets/logo.svg", "\0vite/preload-helper.js", "\0vite/modulepreload-polyfill.js",
     "/r/node_modules/react/index.js", "/r/node_modules/x/y.js?commonjs-entry",
-    // The review's cases.
-    "/r/scripts/shared.mjs", "/r/src-tauri/x.js", "/r/test/fixtures/data.js", "/elsewhere/lib.js", "/r/eslint.config.js",
-    "/r/index.html?html-proxy&index=0.js", "\0virtual:plugin-code", "/r/src/w.js?raw",
+    // The round-3 review's cases.
+    "/r/scripts/shared.mjs", "/r/src-tauri/x.js", "/r/test/fixtures/data.js", "/elsewhere/lib.js", "/r/eslint.config.js", "\0virtual:plugin-code",
+    // A worker runs its file as code: one from scripts/ fails, once, by its file.
+    "/r/scripts/w.js?worker", "/r/scripts/w.js", "/r/scripts/sw.js?sharedworker", "/r/scripts/u.js?worker&url",
   ];
   assert.deepEqual(uncountedShipped(ids, root), [
     `../elsewhere/lib.js: ${SHIPPED_UNCOUNTED}`,
     `\\0virtual:plugin-code: ${SHIPPED_UNSEEN}`,
     `eslint.config.js: ${SHIPPED_UNCOUNTED}`,
-    `index.html?html-proxy&index=0.js: ${SHIPPED_UNSEEN}`,
     `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
+    `scripts/sw.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/u.js: ${SHIPPED_UNCOUNTED}`,
+    `scripts/w.js: ${SHIPPED_UNCOUNTED}`,
     `src-tauri/x.js: ${SHIPPED_UNCOUNTED}`,
-    `src/w.js?raw: ${SHIPPED_UNSEEN}`,
     `test/fixtures/data.js: ${SHIPPED_UNCOUNTED}`,
   ]);
 });
 
-test("the window's real build reads an import from scripts/ and an inline script, and both fail", async (t) => {
-  // The review's probe: src/ imports a module from scripts/, which vite bundles and neither suite counts.
+test("honest Vite code passes the shipped-module check: ?url, ?raw and ?inline imports, inline CSS, the bundler's helpers, a counted worker", () => {
+  // The round-4 review's cases: none of these is code a test could count.
+  const ids = [
+    "/r/assets/logo.png?url", "/r/docs/usage.md?raw", "/r/src/p.css?inline", "/r/index.html?html-proxy&inline-css&index=0.css",
+    "/r/scripts/notes.js?raw", "/r/scripts/tool.js?url",
+    "\0rolldown_dynamic_import_helper.js", "\0rolldown/runtime.js", "\0vite/dynamic-import-helper.js", "\0vite/wasm-helper.js",
+    "/r/src/w.js?worker", "/r/src/w.js?worker&url", "/r/src/w.js?worker_file&type=module",
+  ];
+  assert.deepEqual(uncountedShipped(ids, "/r"), []);
+});
+
+test("an inline <script> with content in the window's page fails, named, module or classic; a src script, an empty one and <style> don't", () => {
+  const page = [
+    "<!doctype html>", //                                                         1
+    "<style>body { margin: 0 }</style>", //                                       2
+    '<script>document.documentElement.dataset.theme = "dark";</script>', //       3: the review's theme-flash guard
+    '<script type="module">', //                                                  4
+    "  start();", //                                                              5
+    "</script>", //                                                               6
+    '<script type="module" src="/src/main.tsx"></script>', //                     7
+    "<script> </script>", //                                                      8
+  ].join("\n");
+  assert.deepEqual(inlinePageCode([{ file: "index.html", text: page }]), [`index.html:3: ${INLINE_SCRIPT}`, `index.html:4: ${INLINE_SCRIPT}`]);
+});
+
+test("the window's real build reads imports from scripts/, a worker's too, and the page's inline scripts, and they fail; honest forms pass", async (t) => {
+  // The round-3 review's probe: src/ imports a module from scripts/, which vite bundles and neither suite counts.
+  // The round-4 review's: a worker's import from scripts/, a classic inline script, and honest ?url, ?raw, inline CSS, a dynamic import.
   const root = repository(t, {
-    "index.html": '<!doctype html><script type="module">console.log("inline")</script><script type="module" src="/src/main.js"></script>\n',
-    "src/main.js": 'import { shared } from "../scripts/shared.mjs";\nshared();\n',
+    "index.html": [
+      "<!doctype html><html><head><style>body{margin:0}</style>", //            1
+      '<script>window.CLASSIC = 1;</script>', //                                 2
+      '<script type="module">console.log("inline")</script>', //               3
+      '</head><body><script type="module" src="/src/main.js"></script></body></html>', // 4
+    ].join("\n"),
+    "src/main.js": [
+      'import { shared } from "../scripts/shared.mjs";',
+      'import logo from "../assets/logo.png?url";',
+      'import text from "./doc.md?raw";',
+      'import css from "./p.css?inline";',
+      'const lang = String(Date.now() % 2 ? "en" : "fr");',
+      "import(`./locales/${lang}.js`).then(console.log);",
+      'const worker = new Worker(new URL("./w.js", import.meta.url), { type: "module" });',
+      "shared(logo, text, css, worker);",
+    ].join("\n"),
+    "src/locales/en.js": "export default 1;\n", "src/locales/fr.js": "export default 2;\n",
+    "src/doc.md": "# doc\n", "src/p.css": "a { color: red }\n", "assets/logo.png": "PNG",
+    "src/w.js": 'import { tool } from "../scripts/wtool.mjs";\nself.onmessage = () => tool();\n',
     "scripts/shared.mjs": "export function shared() {\n  console.log(1);\n}\n",
+    "scripts/wtool.mjs": "export function tool() {\n  console.log(2);\n}\n",
   });
-  assert.deepEqual(uncountedShipped(await buildModules(root, false), root), [
-    `index.html?html-proxy&index=0.js: ${SHIPPED_UNSEEN}`,
-    `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
-  ]);
+  const modules = await buildModules(root, false);
+  assert.deepEqual(uncountedShipped(modules, root), [`scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`, `scripts/wtool.mjs: ${SHIPPED_UNCOUNTED}`]);
+  assert.deepEqual(inlinePageCode(builtPages(modules, root)), [`index.html:2: ${INLINE_SCRIPT}`, `index.html:3: ${INLINE_SCRIPT}`]);
 });
 
 test("today's window build ships only code the window's coverage counts", async () => {
-  assert.deepEqual(uncountedShipped(await buildModules(ROOT), ROOT), []);
+  const modules = await buildModules(ROOT);
+  assert.deepEqual(uncountedShipped(modules, ROOT), []);
+  assert.deepEqual(inlinePageCode(builtPages(modules, ROOT)), []);
+});
+
+test("the repository's files are what git lists: tracked and new files, not ignored ones, nested repositories or deleted files", (t) => {
+  // The round-4 review's case: an untracked nested worktree inside the checkout counted as window code at 0%.
+  const root = repository(t, { ".gitignore": "dist/\n", "src/App.tsx": "", "src/gone.js": "", "dist/a.js": "", "src/new.js": "" });
+  git(root, "add", ".gitignore", "src/App.tsx", "src/gone.js");
+  unlinkSync(join(root, "src/gone.js"));
+  const nested = join(root, ".claude/worktrees/x");
+  mkdirSync(join(nested, "src"), { recursive: true });
+  writeFileSync(join(nested, "src/App.tsx"), "");
+  git(nested, "init", "-q");
+  assert.deepEqual(repositoryFiles(root), [".gitignore", "src/App.tsx", "src/new.js"]);
+});
+
+test("the printed share is rounded down, so a part under its floor never prints as the floor", (t) => {
+  assert.equal(shownPercent((100 * 4499) / 4999), "89.99");
+  assert.equal(shownPercent(90), "90.00");
+  assert.equal(shownPercent((100 * 3347) / 3643), "91.87");
+  const logs = t.mock.method(console, "log", () => {});
+  const passes = print("window", summary([{ file: join(ROOT, "src/a.js"), tested: 4499, total: 4999 }]));
+  assert.equal(passes, false);
+  assert.equal(logs.mock.calls.at(-1).arguments[0], "window lines tested: 89.99% (4499 of 4999); the floor is 90%.");
 });

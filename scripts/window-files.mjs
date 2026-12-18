@@ -5,7 +5,7 @@
 
 const EXTENSIONS = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
 /** Folders that hold no source: dependencies, git's own, and build and test output. */
-export const NOT_SOURCE_FOLDERS = ["node_modules", ".git", "dist", "dist-ssr", "coverage", "src-tauri/target", "src-tauri/gen"];
+const NOT_SOURCE_FOLDERS = ["node_modules", ".git", "dist", "dist-ssr", "coverage", "src-tauri/target", "src-tauri/gen"];
 /** Other folders that aren't the window: its tests, the tools, the Rust side and the GitHub workflows' scripts. */
 const NOT_WINDOW_FOLDERS = ["test", "ui-test", "scripts", "src-tauri", ".github"];
 /** The tools' config files at the top of the repository (vite.config.ts, eslint.config.js...) end in .config. and one of these. */
@@ -15,7 +15,7 @@ const CONFIG_EXTENSIONS = ["js", "ts", "mjs", "cjs"];
 const isIn = (path, folder) => path === folder || path.startsWith(`${folder}/`);
 
 /** Whether the folder at `path` (relative to the repository, with /) holds no source: build output, dependencies. */
-export function isNotSourceFolder(path) {
+function isNotSourceFolder(path) {
   return NOT_SOURCE_FOLDERS.some((folder) => isIn(path, folder)) || path.split("/").includes("node_modules");
 }
 
