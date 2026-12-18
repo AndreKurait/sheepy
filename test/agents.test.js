@@ -1225,7 +1225,8 @@ test("codex-models: a Codex that won't list them, or none, gives no models; a co
 // when its transcript can be told to be its own. Each process here has run for
 // 10 minutes (ps's etime) unless it says otherwise; a transcript is "written
 // since it started" a minute ago and "before" an hour ago, far from the edge.
-const CLAUDE = { a: "9b14ab8e-0409-468c-a092-eaf22cb9938e", b: "9b14ab8e-0409-468c-a092-eaf22cb9938f", c: "9b14ab8e-0409-468c-a092-eaf22cb99390" };
+const CLAUDE = { a: "9b14ab8e-0409-468c-a092-eaf22cb9938e", b: "9b14ab8e-0409-468c-a092-eaf22cb9938f", c: "9b14ab8e-0409-468c-a092-eaf22cb99390",
+  d: "9b14ab8e-0409-468c-a092-eaf22cb99391" };
 const nowSeconds = () => Date.now() / 1000;
 const SINCE_START = () => nowSeconds() - 60;
 const BEFORE_START = () => nowSeconds() - 3600;
@@ -1282,7 +1283,7 @@ test("a resumed Claude with no record: its transcript, from the id after --resum
       { pid: 5000010, ppid: 1, comm: "herdr-core" },
       { pid: 5000011, ppid: 5000010, tty: "pts/1", comm: "claude", args: `/bin/claude --resume ${CLAUDE.a}`, etime: "10:00", cwd: "shop" },
       { pid: 5000012, ppid: 5000011, tty: "pts/1", comm: "claude", args: `/bin/claude --resume ${CLAUDE.a}`, etime: "10:00", cwd: "shop" },
-      { pid: 5000013, ppid: 5000010, tty: "pts/2", comm: "claude", args: "claude", etime: "10:00", cwd: "shop" },
+      { pid: 5000013, ppid: 5000010, tty: "pts/2", comm: "claude", args: "claude", etime: "10:00", cwd: "other" },
       // One on no terminal, which isn't a person's session.
       { pid: 5000014, ppid: 1, comm: "claude", args: `/bin/claude --resume ${CLAUDE.c}`, etime: "10:00", cwd: "api" },
     ], via);
@@ -1412,7 +1413,7 @@ test("a Claude transcript that's gone between listing and reading it is passed o
   const m = claudeMachine(t, [
     ...claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`),
     ...claudeUnder(5000011, 5000012, `--resume ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" }),
-    ...claudeUnder(5000021, 5000022, "", { tty: "pts/3" }),
+    ...claudeUnder(5000021, 5000022, "", { tty: "pts/3", cwd: "rec" }),
   ]);
   const own = transcript(m, CLAUDE.a, SINCE_START());
   gone(m, `.claude/projects/-srv-old/${CLAUDE.a}.jsonl`); // another copy of it
@@ -1428,6 +1429,90 @@ test("a Claude transcript that's gone between listing and reading it is passed o
     { agent: "claude", pid: 5000022, ancestors: [5000021, 1], cwd: "/srv/rec", session: "s-recorded", log: recorded, title: null, status: null, app: null },
   ] }, "the copies still there; none for the one whose only copy is gone");
   assert.equal(told(m, 5000011).located, null, "the one whose only copy is gone: none");
+});
+
+test("locate: a Claude with a record is its record's session, even before that session's transcript exists", (t) => {
+  // After /clear the record names a new session, B, whose transcript begins with its first message.
+  for (const via of FOLDER_ROUTES) {
+    const m = claudeMachine(t, [
+      ...claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`),
+      // A wrapper with no record, above a recorded Claude with the same command line.
+      ...claudeUnder(5000011, 5000012, `--resume ${CLAUDE.c}`, { tty: "pts/2", cwd: "api" }),
+      { pid: 5000013, ppid: 5000012, tty: "pts/2", comm: "claude", args: `/home/me/.local/bin/claude --resume ${CLAUDE.c}`, etime: "10:00", cwd: "api" },
+    ], via);
+    transcript(m, CLAUDE.a, SINCE_START());
+    transcript(m, CLAUDE.c, SINCE_START(), "-srv-api", m.folder("api"));
+    const record = (pid, sessionId) => m.write(`.claude/sessions/${pid}.json`, JSON.stringify({ pid, sessionId, cwd: "/srv/shop", kind: "interactive", entrypoint: "cli" }));
+    record(5000002, CLAUDE.b);
+    record(5000013, CLAUDE.d);
+    const byPid = (list) => [...list].sort((a, b) => a.pid - b.pid);
+    const { located, sessions } = told(m, 5000001);
+    assert.deepEqual({ located, sessions: byPid(sessions).map((s) => [s.pid, s.session, s.log]) }, { located: null, sessions: [
+      [5000002, CLAUDE.b, null], [5000013, CLAUDE.d, null],
+    ] }, `${via}: not the transcript of the id it was resumed with`);
+    assert.equal(told(m, 5000011).located, null, `${via}: nor for a wrapper above a recorded Claude`);
+  }
+});
+
+test("a resumed Claude with no record: none while another running Claude could be that session", (t) => {
+  const resumed = (more = {}) => claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`, more);
+  const cases = [
+    // A new Claude whose prompt mentions --resume A, in the same folder, before it has written its own.
+    [() => claudeUnder(5000011, 5000012, `why does --resume ${CLAUDE.a} fail`, { tty: "pts/2" }), "a new one in the same folder"],
+    [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2" }), "a new one in the same folder, which /resume could take there"],
+    [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: undefined }), "one whose folder can't be read"],
+    [() => claudeUnder(5000011, 5000012, `-r ${CLAUDE.a}`, { tty: "pts/2", cwd: "api" }), "one in another folder resumed with the same id"],
+  ];
+  for (const via of FOLDER_ROUTES) {
+    for (const [other, why] of cases) {
+      const m = claudeMachine(t, [...resumed(), ...other()], via);
+      transcript(m, CLAUDE.a, SINCE_START());
+      assert.deepEqual(told(m, 5000001), { located: null, sessions: [] }, `${via}: ${why}`);
+      assert.equal(told(m, 5000011).located, null, `${via}: ${why}: none for it either`);
+    }
+    // One in another folder whose record names the same session (Node's, so only its record says it's Claude).
+    const m = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: "api", comm: "node", args: "node /usr/lib/node_modules/claude-code/cli.js" })], via);
+    transcript(m, CLAUDE.a, SINCE_START());
+    m.write(".claude/sessions/5000012.json", JSON.stringify({ pid: 5000012, sessionId: CLAUDE.a, cwd: "/srv/api", kind: "interactive", entrypoint: "cli" }));
+    assert.deepEqual(told(m, 5000001).located, null, `${via}: one in another folder whose record names it`);
+    // Not one in another folder, resumed with another id, with no record of it.
+    const apart = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, `-r ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" })], via);
+    const own = transcript(apart, CLAUDE.a, SINCE_START());
+    assert.equal(told(apart, 5000001).located, own, `${via}: one in another folder with another session`);
+  }
+});
+
+test("a resumed Claude with no record: written since it started, to the second, with 2 s for ps's and the filesystem's whole seconds", (t) => {
+  // ps's start (lstart) is the machine's clock less the process's age, to the second (the ps stand-in).
+  const started = (m) => Math.floor(Number(readFileSync(join(m.bin, "clock"), "utf8")) - 600);
+  const cases = [
+    [1, null, true, "its transcript written 1 s before its start counts"],
+    [3, null, false, "its transcript written 3 s before its start doesn't"],
+    [-60, 1, false, "another transcript in its folder written 1 s before its start counts as since"],
+    [-60, 3, true, "another transcript written 3 s before its start doesn't"],
+  ];
+  for (const [ownBefore, otherBefore, isOwn, why] of cases) {
+    const m = claudeMachine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`));
+    const own = transcript(m, CLAUDE.a, started(m) - ownBefore);
+    if (otherBefore !== null) transcript(m, CLAUDE.b, started(m) - otherBefore);
+    assert.equal(told(m, 5000001).located, isOwn ? own : null, why);
+  }
+});
+
+test("a resumed Claude with no record: the last --resume or -r on its command line is the one, as Claude Code takes it", (t) => {
+  const m = claudeMachine(t, claudeUnder(5000001, 5000002, `-r ${CLAUDE.a} --resume ${CLAUDE.b}`));
+  transcript(m, CLAUDE.a, BEFORE_START());
+  const own = transcript(m, CLAUDE.b, SINCE_START());
+  assert.equal(told(m, 5000001).located, own);
+});
+
+test("a program named claude-something isn't Claude Code", (t) => {
+  const m = claudeMachine(t, [
+    { pid: 5000001, ppid: 1, tty: "pts/1", comm: "-zsh" },
+    { pid: 5000002, ppid: 5000001, tty: "pts/1", comm: "claude-squad", args: `/usr/local/bin/claude-squad --resume ${CLAUDE.a}`, etime: "10:00", cwd: "shop" },
+  ]);
+  transcript(m, CLAUDE.a, SINCE_START());
+  assert.deepEqual(told(m, 5000001), { located: null, sessions: [] });
 });
 
 test("only the outermost agent under a pane counts: not a Claude a Codex or a Claude started", (t) => {
@@ -1460,30 +1545,29 @@ test("only the outermost agent under a pane counts: not a Claude a Codex or a Cl
 });
 
 test("discover: a Claude's record claims it whatever its kind (Sheepy's own helper runs a background one), and the processes above and below it", (t) => {
-  const m = claudeMachine(t, [
-    ...claudeUnder(5000001, 5000002, `-p --input-format stream-json --output-format stream-json --verbose --resume ${CLAUDE.a} --fork-session`),
-    ...claudeUnder(5000011, 5000012, `--resume ${CLAUDE.b}`),
-    // A wrapper with no record above the recorded Claude it runs.
-    ...claudeUnder(5000021, 5000022, `--resume ${CLAUDE.c}`),
-    { pid: 5000023, ppid: 5000022, tty: "pts/1", comm: "claude", args: `/home/me/.local/bin/claude --resume ${CLAUDE.c}`, etime: "10:00", cwd: "shop" },
-    // A recorded Claude that isn't named claude (Node's), whose tool runs claude -r on its terminal.
-    { pid: 5000031, ppid: 1, tty: "pts/4", comm: "-zsh" },
-    { pid: 5000032, ppid: 5000031, tty: "pts/4", comm: "node", args: "node /usr/lib/node_modules/claude-code/cli.js" },
-    { pid: 5000033, ppid: 5000032, tty: "pts/4", comm: "claude", args: `claude -r ${CLAUDE.b}`, etime: "10:00", cwd: "shop" },
-  ]);
-  transcript(m, CLAUDE.a, SINCE_START());
-  transcript(m, CLAUDE.b, SINCE_START(), "-srv-api");
-  const wrapped = transcript(m, CLAUDE.c, SINCE_START(), "-srv-wrapped");
-  const record = (pid, sessionId, kind) => m.write(`.claude/sessions/${pid}.json`, JSON.stringify({ pid, sessionId, cwd: "/srv/shop", kind, entrypoint: "cli" }));
-  record(5000002, "s-helper", "background");
-  record(5000012, "s-other", "background");
-  record(5000023, CLAUDE.c, "interactive");
-  record(5000032, "s-node", "interactive");
-  const byPid = (list) => [...list].sort((a, b) => a.pid - b.pid);
-  assert.deepEqual(byPid(JSON.parse(m.run("discover").out).sessions), [
-    { agent: "claude", pid: 5000023, ancestors: [5000022, 5000021, 1], cwd: "/srv/shop", session: CLAUDE.c, log: wrapped, title: null, status: null, app: null },
-    { agent: "claude", pid: 5000032, ancestors: [5000031, 1], cwd: "/srv/shop", session: "s-node", log: null, title: null, status: null, app: null },
-  ], "only the interactive records: not the background ones, the wrapper above one, or the Claude one started");
+  // Each on a machine of its own, so no other rule (another Claude in the same folder) is what stops it.
+  const record = (m, pid, sessionId, kind) => m.write(`.claude/sessions/${pid}.json`, JSON.stringify({ pid, sessionId, cwd: "/srv/shop", kind, entrypoint: "cli" }));
+  const cases = [
+    ["Sheepy's helper, a background record", claudeUnder(5000001, 5000002, `-p --input-format stream-json --output-format stream-json --verbose --resume ${CLAUDE.a} --fork-session`),
+      (m) => record(m, 5000002, "s-helper", "background"), []],
+    ["a resumed Claude with a background record", claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`),
+      (m) => record(m, 5000002, "s-other", "background"), []],
+    ["a wrapper with no record above a recorded Claude it runs", [...claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`),
+      { pid: 5000003, ppid: 5000002, tty: "pts/1", comm: "claude", args: `/home/me/.local/bin/claude --resume ${CLAUDE.a}`, etime: "10:00", cwd: "shop" }],
+      (m) => record(m, 5000003, CLAUDE.a, "interactive"), [[5000003, CLAUDE.a, true]]],
+    ["a recorded Claude that isn't named claude (Node's), whose tool runs claude -r on its terminal", [
+      { pid: 5000001, ppid: 1, tty: "pts/4", comm: "-zsh" },
+      { pid: 5000002, ppid: 5000001, tty: "pts/4", comm: "node", args: "node /usr/lib/node_modules/claude-code/cli.js", cwd: "api" },
+      { pid: 5000003, ppid: 5000002, tty: "pts/4", comm: "claude", args: `claude -r ${CLAUDE.a}`, etime: "10:00", cwd: "shop" }],
+      (m) => record(m, 5000002, "s-node", "interactive"), [[5000002, "s-node", false]]],
+  ];
+  for (const [why, procs, records, expected] of cases) {
+    const m = claudeMachine(t, procs);
+    const own = transcript(m, CLAUDE.a, SINCE_START());
+    records(m);
+    const listed = JSON.parse(m.run("discover").out).sessions.map((s) => [s.pid, s.session, s.log]);
+    assert.deepEqual(listed, expected.map(([pid, session, hasLog]) => [pid, session, hasLog ? own : null]), why);
+  }
 });
 
 test("discover: what a Claude runs in, by its editor's process name (VS Code's builds; not codesign or a Codex)", (t) => {

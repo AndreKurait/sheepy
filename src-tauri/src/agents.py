@@ -171,10 +171,11 @@ def resumed_claude(pid, words):
     started, no other transcript in the same project folder has been since
     (one /clear began, one /resume took up, or a new session's own), and
     Claude Code last wrote it in the process's own folder (a prompt can name a
-    session running in another). None when either folder can't be read."""
+    session running in another), and no other running Claude could be that
+    session (could_be). None when either folder can't be read."""
     if not is_claude(words) or any(word in NOT_WATCHED_RESUME for word in words):
         return None
-    session = next((after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")), None)
+    session = claude_resumed_id(words)
     log = claude_log(session) if session else None
     start = started_at(pid)
     t = written(log) if log else None
@@ -187,7 +188,50 @@ def resumed_claude(pid, words):
     folder = cwd_of(pid)
     if folder is None or transcript_folder(log) != folder:
         return None
+    if any(could_be(other, session, folder) for other in other_claudes(pid)):
+        return None
     return session, log
+
+
+@once_per_run
+def claude_records():
+    """Claude Code's record of each session it runs (~/.claude/sessions/<pid>.json),
+    by the pid it names. Not one that can't be read, or is being written."""
+    records = {}
+    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
+        try:
+            with open(f) as fh:
+                d = json.load(fh)
+            records[int(d.get("pid") or 0)] = d
+        except Exception:
+            continue
+    return records
+
+
+def other_claudes(pid):
+    """The running Claude Code processes other than `pid` (by command line, or
+    by a record), and not above or below it: a wrapper and the Claude it runs
+    are one session."""
+    procs = all_processes()
+    mine = set(above(pid, procs)) | {pid}
+    return [other for other, (_, words) in procs.items()
+            if (is_claude(words) or other in claude_records()) and other not in mine and pid not in above(other, procs)]
+
+
+def could_be(other, session, folder):
+    """Whether Claude process `other` could be running session `session`,
+    which is written in `folder`: it runs there or its folder can't be read
+    (a new session's first write, or /resume, would make it that one), it was
+    resumed with that id, or its record names it."""
+    return (cwd_of(other) in (None, folder) or claude_resumed_id(command_line(other)) == session
+            or claude_records().get(other, {}).get("sessionId") == session)
+
+
+def claude_resumed_id(words):
+    """The id after a Claude command line's last --resume (or -r), as Claude
+    Code takes it, or None."""
+    ids = [after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")]
+    return ids[-1] if ids else None
 
 
 def transcript_folder(log):
@@ -215,10 +259,14 @@ def locate_transcript(root):
     """The log of the outermost agent under process `root`, or None: a resumed
     Claude's transcript (resumed_claude), else a Codex's (locate). Only the
     outermost counts: what it starts, even another agent, isn't the pane's
-    session."""
-    for pid in tree(root):
+    session. A Claude there with a record is its record's session, whose
+    transcript logs.rs reads first: none here, even before that exists."""
+    pids = tree(root)
+    for pid in pids:
         words = command_line(pid)
         if is_claude(words):
+            if any(p in claude_records() for p in pids):
+                return None
             resumed = resumed_claude(pid, words)
             return resumed[1] if resumed else None
         if is_codex(words):
@@ -953,13 +1001,7 @@ def discover():
     found = []
     claude_pids = set()
     # Claude Code: its own record of each running session.
-    for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
-        try:
-            with open(f) as fh:
-                d = json.load(fh)
-            pid = int(d.get("pid") or 0)
-        except Exception:
-            continue
+    for pid, d in claude_records().items():
         if pid not in procs:
             continue
         # Every record claims its process, whatever its kind, so the search
