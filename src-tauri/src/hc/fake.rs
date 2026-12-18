@@ -29,8 +29,8 @@
 //!   /proc itself, is built for tests to see only those processes too), and
 //!   for the look for another
 //!   copy of a conversation just those the test states (`processes`,
-//!   `add_process`, `remove_process`), and an `lsof` that answers only the
-//!   files the test states they have open; and an `ssh` that reads only
+//!   `add_process`, `remove_process`), and an `lsof` that answers for those
+//!   the files the test states they have open; and an `ssh` that reads only
 //!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
 //!   system's `/etc/profile`. A program `find_program` finds on this
 //!   computer outside a test's folder counts as not found, and so does one
@@ -222,7 +222,6 @@ const SYSTEM_TOOLS: &[&str] = &[
     "getconf",
     "locale",
     "iconv",
-    "lsof",
 ];
 
 /// The most `exec -i` reads from stdin: `MAX_STDIN` in herdr-core's
@@ -329,15 +328,25 @@ done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
 
-/// `lsof -p <pid> -Fn` on a test machine: the files the test states the
-/// process has open (`Process::open`), as lsof prints them (`p<pid>`,
-/// then `f<fd>` and `n<path>` for each); for a process the test didn't
-/// state, nothing (exit 1). Never the system's lsof.
+/// `lsof` on a test machine. Of every file a process the test states has
+/// open (`lsof -p <pid> -Fn`, no `-d`), the ones the test states
+/// (`Process::open`), as lsof prints them: `p<pid>`, then `f<fd>` and
+/// `n<path>` for each. Anything else is the system's lsof, if it has one
+/// (agents.py's `-a -d cwd`, which reads where a process works).
 const LSOF: &str = r#"#!/bin/sh
-pid= prev=
-for a in "$@"; do [ "$prev" = -p ] && pid=$a; prev=$a; done
+pid= prev= only=
+for a in "$@"; do
+  [ "$prev" = -p ] && pid=$a
+  [ "$a" = -d ] && only=yes
+  prev=$a
+done
 dir=$HOME/.harness/proc/$pid
-[ -n "$pid" ] && [ -d "$dir" ] || exit 1
+if [ -z "$pid" ] || [ -n "$only" ] || [ ! -d "$dir" ]; then
+  for real in /usr/bin/lsof /usr/sbin/lsof /bin/lsof /sbin/lsof; do
+    [ -x "$real" ] && exec "$real" "$@"
+  done
+  exit 1
+fi
 printf 'p%s\n' "$pid"
 for fd in "$dir"/fd/*; do
   [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
@@ -713,10 +722,9 @@ fn make_home(home: &Path) {
     let bin = home.join(HARNESS_BIN);
     dir.recursive(true).create(&bin).unwrap();
     write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
-    write_program(&bin.join("ps"), PS);
-    write_program(&bin.join("lsof"), LSOF);
-    write_program(&bin.join("ssh"), SSH);
-    write_program(&bin.join("uname"), UNAME);
+    for (name, text) in HARNESS_PROGRAMS {
+        write_program(&bin.join(name), text);
+    }
     processes(home, &[]);
     for name in SYSTEM_TOOLS {
         let real = std::env::split_paths(SYSTEM_PATH)
@@ -727,6 +735,11 @@ fn make_home(home: &Path) {
         }
     }
 }
+
+/// The harness's own programs in a test machine's bin, by name, in place
+/// of the system's: none of them is among the `SYSTEM_TOOLS` linked there.
+const HARNESS_PROGRAMS: [(&str, &str); 4] =
+    [("ps", PS), ("lsof", LSOF), ("ssh", SSH), ("uname", UNAME)];
 
 /// A fake home for this test's thread, until dropped (see the module's
 /// docs). Derefs to its path.
@@ -2079,6 +2092,48 @@ mod tests {
             download("encontra"),
             format!("file://{h}/downloads/encontra")
         );
+    }
+
+    /// The harness's own programs stand in for the system's: none is a
+    /// system tool linked beside them, which would be the same file name
+    /// (every home failed to be made where the computer has `lsof`).
+    #[test]
+    fn the_harness_programs_are_no_system_tools() {
+        for (name, _) in HARNESS_PROGRAMS {
+            assert!(!SYSTEM_TOOLS.contains(&name), "{name}");
+        }
+    }
+
+    /// `lsof` on a test machine answers the files the test states for its
+    /// processes, and passes anything else (where one works, `-d cwd`) to
+    /// the system's, if any.
+    #[test]
+    fn lsof_answers_the_files_a_test_states() {
+        let home = Home::new();
+        let mut p = Process::new(my_uid(), 40, 1, "codex");
+        p.open = &["/h/a.jsonl", "/h/b b.md"];
+        processes(&home, &[p]);
+        let lsof = |args: &[&str]| {
+            let out = command(home.join(".harness/bin/lsof"))
+                .args(args)
+                .output()
+                .unwrap();
+            (
+                String::from_utf8_lossy(&out.stdout).to_string(),
+                out.status.code(),
+            )
+        };
+        assert_eq!(
+            lsof(&["-w", "-p", "40", "-Fn"]),
+            ("p40\nf3\nn/h/a.jsonl\nf4\nn/h/b b.md\n".into(), Some(0))
+        );
+        let real = ["/usr/bin/lsof", "/usr/sbin/lsof", "/bin/lsof", "/sbin/lsof"]
+            .iter()
+            .any(|p| Path::new(p).is_file());
+        if !real {
+            assert_eq!(lsof(&["-p", "41", "-Fn"]), (String::new(), Some(1)));
+            assert_eq!(lsof(&["-a", "-d", "cwd", "-p", "40", "-Fn"]).1, Some(1));
+        }
     }
 
     /// A process this test run didn't start is invisible to what a test
