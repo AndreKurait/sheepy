@@ -2,11 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport } from "../scripts/coverage.mjs";
+import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, hiddenPythonCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport,
+  linkedSources, sourceMapFiles, buildModules, uncountedShipped } from "../scripts/coverage.mjs";
 import { isWindowFile } from "../scripts/window-files.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -116,10 +117,12 @@ test("the code vitest's coverage skips with no comment fails: import.meta.vitest
   ]);
 });
 
-test("the window's code is every JS or TS file outside the tests, the tools, the Rust side, build output and the build's config", () => {
-  const counted = ["src/App.tsx", "src/lib/a.js", "shared/format.js", "lib/x.mjs", "a.cts", "src/vite.config.ts", "src/lib/b.test.ts", "docs/demo.ts", ".github/x.js"];
+test("the window's code is every JS or TS file outside the tests, the tools, the Rust side, the workflows, build output and top-level config", () => {
+  const counted = ["src/App.tsx", "src/lib/a.js", "shared/format.js", "lib/x.mjs", "a.cts", "src/vite.config.ts", "src/lib/b.test.ts", "docs/demo.ts", "docs/a.config.js", "x.config.mts"];
   const notCounted = ["test/a.test.js", "ui-test/x.test.tsx", "scripts/coverage.mjs", "src-tauri/src/x.js", "dist/assets/a.js", "dist-ssr/a.js",
-    "coverage/ui/a.js", "node_modules/x/a.js", "src/node_modules/x.js", ".git/hooks/a.js", "vite.config.ts", "vitest.config.ts", "src/styles.css", "README.md"];
+    "coverage/ui/a.js", "node_modules/x/a.js", "src/node_modules/x.js", ".git/hooks/a.js", "vite.config.ts", "vitest.config.ts", "src/styles.css", "README.md",
+    // The review's cases: tools' config and the workflows' scripts aren't the window, so they can't lower its share.
+    "eslint.config.js", "postcss.config.cjs", "tailwind.config.mjs", "playwright.config.ts", ".github/x.js", ".github/scripts/label.js"];
   assert.deepEqual(counted.filter((path) => !isWindowFile(path)), []);
   assert.deepEqual(notCounted.filter((path) => isWindowFile(path)), []);
 });
@@ -128,7 +131,8 @@ test("vitest's coverage counts the same files as isWindowFile", async () => {
   const { default: config } = await import("../vitest.config.ts");
   assert.deepEqual(config.test.coverage.include, ["**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"]);
   assert.deepEqual(config.test.coverage.exclude, [
-    "node_modules/**", ".git/**", "test/**", "ui-test/**", "scripts/**", "src-tauri/**", "dist/**", "dist-ssr/**", "coverage/**", "**/node_modules/**", "vite.config.ts", "vitest.config.ts",
+    "node_modules/**", ".git/**", "dist/**", "dist-ssr/**", "coverage/**", "src-tauri/target/**", "src-tauri/gen/**",
+    "test/**", "ui-test/**", "scripts/**", "src-tauri/**", ".github/**", "**/node_modules/**", "*.config.{js,ts,mjs,cjs}",
   ]);
 });
 
@@ -195,4 +199,100 @@ test("coverage.py leaves out no line: a pragma split over two lines, or if TYPE_
   const report = pythonReport(measuring, out);
   assert.deepEqual(pythonFiles(report), [{ file: join(source, "hidden.py"), tested: 3, total: 9 }]);
   assert.deepEqual(report.files[join(source, "hidden.py")].excluded_lines, []);
+});
+
+/** A repository at a new temporary path with `files` ({ path: text }) and symbolic `links` ({ path: target }). */
+function repository(t, files, links = {}) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "sheepy-coverage-repo-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    writeFileSync(join(root, file), text);
+  }
+  for (const [file, target] of Object.entries(links)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true });
+    symlinkSync(target, join(root, file));
+  }
+  return root;
+}
+
+const LINKED = "a symbolic link: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+
+test("a symbolic link in the window's folders or among the helper's Python fails, named; in dependencies and build output it doesn't", (t) => {
+  const root = repository(t, { "src/real.js": "", "scripts/x.mjs": "", "src-tauri/src/agents.py": "", "node_modules/pkg/bin.js": "" }, {
+    "src/linked.js": "../scripts/x.mjs",
+    "shared": "src",
+    "src-tauri/src/helper.py": "agents.py",
+    "node_modules/.bin/pkg": "../pkg/bin.js",
+    "dist/latest": "..",
+    "scripts/alias.mjs": "x.mjs",
+  });
+  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src/linked.js: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`]);
+});
+
+const SOURCE_MAP = "a source map comment: the coverage tools remap the file through it, so it could fold the file's lines into a few; remove it";
+
+test("a source map comment in the window's code or the helper's Python fails, named: the tools remap through it", () => {
+  // The review's probe: a map that folds a 100-line file into one line.
+  assert.deepEqual(hiddenWindowCode([
+    { file: "src/smap.js", text: "run();\n//# sourceMappingURL=smap.js.map" },
+    { file: "src/inline.ts", text: "/*# sourceMappingURL=data:application/json;base64,e30= */" },
+    { file: "src/old.js", text: "x;\ny;\n//@ sourceMappingURL=old.js.map" },
+  ]), [`src/smap.js:2: ${SOURCE_MAP}`, `src/inline.ts:1: ${SOURCE_MAP}`, `src/old.js:3: ${SOURCE_MAP}`]);
+  assert.deepEqual(hiddenPythonCode([
+    { file: "src-tauri/src/agents.py", text: "x = 1\n# sourceMappingURL=agents.py.map\n" },
+    // Only source maps: the window's rules aren't Python's.
+    { file: "src-tauri/src/ok.py", text: "# v8 ignore next: not a hint here\nimport_meta_vitest = 1\n" },
+  ]), [`src-tauri/src/agents.py:2: ${SOURCE_MAP}`]);
+});
+
+test("a .map file outside dependencies and build output fails, named", (t) => {
+  const why = "a source map file: the coverage tools remap code through a map, so it could fold a file's lines into a few; remove it";
+  const root = repository(t, {
+    "src/smap.js.map": "{}", "docs/x.map": "{}", "src-tauri/src/a.py.map": "{}",
+    "dist/assets/index.js.map": "{}", "node_modules/pkg/i.js.map": "{}", "coverage/ui/a.map": "{}", "src-tauri/target/x.map": "{}", "src/node_modules/y.map": "{}",
+    "src/map.js": "", "src/mapping.json": "{}",
+  });
+  assert.deepEqual(sourceMapFiles(root), [`docs/x.map: ${why}`, `src-tauri/src/a.py.map: ${why}`, `src/smap.js.map: ${why}`]);
+});
+
+const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
+const SHIPPED_UNSEEN = "the window's build ships this module, but it isn't a file either suite's coverage can count (an inline <script>, a ?query import or a plugin's virtual module): put the code in a JS or TS file the window imports";
+
+test("a module the window's build ships that no report counts fails, named: from an excluded folder, outside the repository, inline or virtual", () => {
+  const root = "/r";
+  const ids = [
+    "/r/index.html", "/r/src/main.tsx", "/r/src/styles.css", "/r/assets/logo.svg", "\0vite/preload-helper.js", "\0vite/modulepreload-polyfill.js",
+    "/r/node_modules/react/index.js", "/r/node_modules/x/y.js?commonjs-entry",
+    // The review's cases.
+    "/r/scripts/shared.mjs", "/r/src-tauri/x.js", "/r/test/fixtures/data.js", "/elsewhere/lib.js", "/r/eslint.config.js",
+    "/r/index.html?html-proxy&index=0.js", "\0virtual:plugin-code", "/r/src/w.js?raw",
+  ];
+  assert.deepEqual(uncountedShipped(ids, root), [
+    `../elsewhere/lib.js: ${SHIPPED_UNCOUNTED}`,
+    `\\0virtual:plugin-code: ${SHIPPED_UNSEEN}`,
+    `eslint.config.js: ${SHIPPED_UNCOUNTED}`,
+    `index.html?html-proxy&index=0.js: ${SHIPPED_UNSEEN}`,
+    `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
+    `src-tauri/x.js: ${SHIPPED_UNCOUNTED}`,
+    `src/w.js?raw: ${SHIPPED_UNSEEN}`,
+    `test/fixtures/data.js: ${SHIPPED_UNCOUNTED}`,
+  ]);
+});
+
+test("the window's real build reads an import from scripts/ and an inline script, and both fail", async (t) => {
+  // The review's probe: src/ imports a module from scripts/, which vite bundles and neither suite counts.
+  const root = repository(t, {
+    "index.html": '<!doctype html><script type="module">console.log("inline")</script><script type="module" src="/src/main.js"></script>\n',
+    "src/main.js": 'import { shared } from "../scripts/shared.mjs";\nshared();\n',
+    "scripts/shared.mjs": "export function shared() {\n  console.log(1);\n}\n",
+  });
+  assert.deepEqual(uncountedShipped(await buildModules(root, false), root), [
+    `index.html?html-proxy&index=0.js: ${SHIPPED_UNSEEN}`,
+    `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
+  ]);
+});
+
+test("today's window build ships only code the window's coverage counts", async () => {
+  assert.deepEqual(uncountedShipped(await buildModules(ROOT), ROOT), []);
 });

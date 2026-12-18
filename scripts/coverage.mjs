@@ -8,8 +8,10 @@
 //     tests. Measured when `python3 -m coverage` is there, which CI requires.
 //     coverage.py's own exclusions are off, so every line counts.
 // It also fails, naming file:line, on what makes the window's tools leave
-// code out (their ignore hints and the names vitest skips), on a window file
-// missing from the report, and on a Python file coverage.py didn't report.
+// code out (their ignore hints, the names vitest skips, source maps), on a
+// window file missing from the report, on a Python file coverage.py didn't
+// report, on code the window's build ships that isn't counted as the
+// window's, and on a symbolic link in the window's folders or src-tauri/src.
 // The Rust side is measured in CI's rust job: cargo llvm-cov, then
 // scripts/rust-coverage.mjs, held to FLOORS.rust here.
 import { spawnSync } from "node:child_process";
@@ -18,28 +20,39 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import astV8ToIstanbul from "ast-v8-to-istanbul";
 import { parseAstAsync } from "vitest/node";
-import { isNotWindowFolder, isWindowFile } from "./window-files.mjs";
+import { build } from "vite";
+import { isNotSourceFolder, isNotWindowFolder, isScript, isWindowFile } from "./window-files.mjs";
 
 /** The least share of lines the tests must run, in percent, for each part. */
 export const FLOORS = { window: 90, helper: 90, rust: 90 };
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-/** The helper's Python. */
-const PY_SRC = join(ROOT, "src-tauri/src");
+/** The helper's Python, from the repository. */
+const PY_FOLDER = "src-tauri/src";
+const PY_SRC = join(ROOT, PY_FOLDER);
 const OUT = join(ROOT, "coverage");
 
+/**
+ * A source map comment. Both suites' coverage remaps a file through the map
+ * it points to (inline, or a .map file), so a map can fold a whole file into
+ * one line. The helper's Python is held to the same rule.
+ */
+const SOURCE_MAP = { pattern: /\bsourceMappingURL\b/g, why: "a source map comment: the coverage tools remap the file through it, so it could fold the file's lines into a few; remove it" };
 /**
  * What makes the window's coverage tools leave code out, matched over a
  * whole file. The ignore hints ast-v8-to-istanbul honors (its
  * src/ignore-hints.ts; it reads each comment whole, so the words may be on
- * different lines, between comment markers). And the code vitest's v8
- * provider skips with no comment (ignoreNode in its dist/provider.js):
+ * different lines, between comment markers). The code vitest's v8 provider
+ * skips with no comment (ignoreNode in its dist/provider.js):
  * `if (import.meta.vitest)`, `_ts_decorate(...)` and vite's generated names.
+ * And source maps.
  */
 const WINDOW_HIDING = [
   { pattern: /(?:istanbul|[cv]8|node:coverage)[\s*/]+ignore\b/g, why: "a coverage-ignore hint leaves code out of the measurement (a comment that only mentions one fails too: reword it, e.g. \"v8-ignore\")" },
   { pattern: /\bimport\s*\.\s*meta\s*\.\s*vitest\b|\b_ts_decorate\b|\b__vite_ssr_|\b__vite__cjsImport/g, why: "vitest's coverage leaves out code under import.meta.vitest, _ts_decorate(...) and vite's generated __vite_ssr_ and __vite__cjsImport names: don't use them in the window's code" },
+  SOURCE_MAP,
 ];
+const PYTHON_HIDING = [SOURCE_MAP];
 /**
  * A coverage.py exclusion pattern that never matches. As exclude_lines it
  * replaces coverage.py's defaults (`# pragma: no cover`, `if TYPE_CHECKING:`
@@ -48,6 +61,12 @@ const WINDOW_HIDING = [
 const EXCLUDE_NOTHING = "(?!)";
 const UNREPORTED = "coverage.py didn't measure this file (it skips names with characters such as . + # in them), so it can't be counted; rename it";
 const NOT_IN_WINDOW_REPORT = "the window's code, but in neither suite's coverage report: vitest.config.ts and scripts/coverage.mjs disagree on which files count";
+const LINKED = "a symbolic link: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+const MAP_FILE = "a source map file: the coverage tools remap code through a map, so it could fold a file's lines into a few; remove it";
+const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
+const SHIPPED_UNSEEN = "the window's build ships this module, but it isn't a file either suite's coverage can count (an inline <script>, a ?query import or a plugin's virtual module): put the code in a JS or TS file the window imports";
+/** Modules vite's build adds itself, and their code isn't the window's. */
+const BUILD_OWN_MODULES = ["\0vite/preload-helper.js", "\0vite/modulepreload-polyfill.js"];
 
 /**
  * The lines of one file's Istanbul coverage that hold a statement, each
@@ -140,13 +159,75 @@ export function pythonReport({ rc }, dir) {
   return JSON.parse(readFileSync(join(dir, "coverage.json"), "utf8"));
 }
 
-/** Every file under `dir`, as absolute paths, not looking inside the folders `isSkipped(path)` names. */
-export function filesUnder(dir, isSkipped = () => false) {
+/** Every entry under `dir`, as { path (absolute), entry (its Dirent) }, leaving out the ones `isSkipped(path)` names and what is inside them. Symbolic links aren't followed. */
+function entriesUnder(dir, isSkipped) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) return isSkipped(path) ? [] : filesUnder(path, isSkipped);
-    return entry.isFile() ? [path] : [];
+    if (isSkipped(path)) return [];
+    return [{ path, entry }, ...(entry.isDirectory() ? entriesUnder(path, isSkipped) : [])];
   });
+}
+
+/** Every file under `dir`, as absolute paths, not looking inside the folders `isSkipped(path)` names. */
+export function filesUnder(dir, isSkipped = () => false) {
+  return entriesUnder(dir, isSkipped).filter(({ entry }) => entry.isFile()).map(({ path }) => path);
+}
+
+/** "path: why" for each symbolic link under `dir`, not looking inside the folders `isSkipped(path)` names; paths relative to `root`. */
+export function symlinkProblems(root, dir, isSkipped = () => false) {
+  return entriesUnder(dir, isSkipped)
+    .filter(({ entry }) => entry.isSymbolicLink())
+    .map(({ path }) => `${relative(root, path)}: ${LINKED}`)
+    .sort();
+}
+
+/** "path: why" for each symbolic link in the window's folders or among the helper's Python under `root`. */
+export function linkedSources(root = ROOT) {
+  return [...symlinkProblems(root, root, (path) => isNotWindowFolder(relative(root, path))), ...symlinkProblems(root, join(root, PY_FOLDER))];
+}
+
+/** "path: why" for each source map file under `root`, outside dependencies and build output. */
+export function sourceMapFiles(root = ROOT) {
+  return filesUnder(root, (path) => isNotSourceFolder(relative(root, path)))
+    .filter((file) => file.endsWith(".map"))
+    .map((file) => `${relative(root, file)}: ${MAP_FILE}`)
+    .sort();
+}
+
+/** Every module the window's production build reads (vite build, nothing written): their ids, absolute paths or vite's virtual "\0..." ones. */
+export async function buildModules(root = ROOT, configFile = join(root, "vite.config.ts")) {
+  let ids = [];
+  const collect = {
+    name: "sheepy-coverage-modules",
+    buildEnd() {
+      ids = [...this.getModuleIds()];
+    },
+  };
+  await build({ root, configFile, logLevel: "silent", build: { write: false }, plugins: [collect] });
+  return ids;
+}
+
+/**
+ * Why no coverage report counts a module the window's build ships as the
+ * window's code, or null when one does or it isn't the window's: a
+ * dependency, vite's own, the page, styles or images. `root` is the repository.
+ */
+function uncountedWhy(id, root) {
+  if (id.startsWith("\0")) return BUILD_OWN_MODULES.includes(id) ? null : SHIPPED_UNSEEN;
+  const [file, query] = id.split("?");
+  const path = relative(root, file);
+  if (path.split("/").includes("node_modules")) return null;
+  if (query !== undefined) return SHIPPED_UNSEEN;
+  return isScript(path) && (path.startsWith("..") || !isWindowFile(path)) ? SHIPPED_UNCOUNTED : null;
+}
+
+/** "module: why" for each module the window's build ships (`ids`, from buildModules) that no coverage report counts as the window's code. */
+export function uncountedShipped(ids, root = ROOT) {
+  return ids
+    .map((id) => ({ shown: id.startsWith("\0") ? `\\0${id.slice(1)}` : relative(root, id), why: uncountedWhy(id, root) }))
+    .filter(({ why }) => why)
+    .map(({ shown, why }) => `${shown}: ${why}`)
+    .sort();
 }
 
 /** The window's code on disk: absolute paths. */
@@ -154,14 +235,20 @@ function windowSources() {
   return filesUnder(ROOT, (folder) => isNotWindowFolder(relative(ROOT, folder))).filter(isWindowPath);
 }
 
-/** "file:line: why" for each thing in [{ file, text }] that makes the window's tools leave code out, in file order. */
-export function hiddenWindowCode(sources) {
+/** "file:line: why" for each match of `rules` ([{ pattern, why }]) in [{ file, text }], in file order. */
+function hiddenCode(rules, sources) {
   return sources.flatMap(({ file, text }) =>
-    WINDOW_HIDING.flatMap(({ pattern, why }) => [...text.matchAll(pattern)].map((match) => ({ line: text.slice(0, match.index).split("\n").length, why })))
+    rules.flatMap(({ pattern, why }) => [...text.matchAll(pattern)].map((match) => ({ line: text.slice(0, match.index).split("\n").length, why })))
       .sort((a, b) => a.line - b.line)
       .map(({ line, why }) => `${file}:${line}: ${why}`),
   );
 }
+
+/** "file:line: why" for each thing in the window's [{ file, text }] that makes its tools leave code out, in file order. */
+export const hiddenWindowCode = (sources) => hiddenCode(WINDOW_HIDING, sources);
+
+/** "file:line: why" for each thing in the helper's Python [{ file, text }] that could change how its lines count. */
+export const hiddenPythonCode = (sources) => hiddenCode(PYTHON_HIDING, sources);
 
 /** "file: why" for each of the window's `sources` (absolute) in neither suite's report (`files`, from addCoverage). */
 export function unreportedWindow(files, sources) {
@@ -196,12 +283,17 @@ async function main() {
   for (const map of await logicCoverage(logic)) addCoverage(files, map);
   let ok = print("window", summary(windowFiles(files)));
   const window = windowSources();
-  const problems = [
-    ...hiddenWindowCode(window.map((file) => ({ file: relative(ROOT, file), text: readFileSync(file, "utf8") }))),
-    ...unreportedWindow(files, window),
-  ];
   // Real paths, as coverage.py reports them.
   const pythonSources = filesUnder(realpathSync(PY_SRC)).filter((file) => file.endsWith(".py"));
+  const textOf = (root) => (file) => ({ file: relative(root, file), text: readFileSync(file, "utf8") });
+  const problems = [
+    ...hiddenWindowCode(window.map(textOf(ROOT))),
+    ...unreportedWindow(files, window),
+    ...uncountedShipped(await buildModules()),
+    ...hiddenPythonCode(pythonSources.map(textOf(realpathSync(ROOT)))),
+    ...sourceMapFiles(),
+    ...linkedSources(),
+  ];
   if (measuring) {
     const report = pythonReport(measuring, python);
     problems.push(...unreportedPython(report, pythonSources));
