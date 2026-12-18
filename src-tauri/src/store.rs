@@ -129,8 +129,8 @@ impl Store {
         } else {
             "sheepy.db"
         };
-        let conn = std::env::var("HOME").ok().and_then(|home| {
-            let dir = std::path::Path::new(&home).join(".sheepy");
+        let conn = crate::hc::home().and_then(|home| {
+            let dir = home.join(".sheepy");
             std::fs::create_dir_all(&dir).ok()?;
             match open(&dir.join(name)) {
                 Ok(c) => Some(c),
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn a_store_on_disk_keeps_what_was_written() {
-        let dir = std::env::temp_dir().join(format!("sheepy-store-{}", std::process::id()));
+        let dir = crate::hc::fake::Folder::new();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
@@ -675,7 +675,6 @@ mod tests {
         }
         let c = open(&path).unwrap();
         assert_eq!(load(&c).unwrap()[0].state, "lost");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn timing(kind: &str, machine: Option<&str>, at: i64, ms: u64, ok: bool) -> Timing {
