@@ -1402,6 +1402,34 @@ test("a resumed Claude with no record: none when its folder or its transcript's 
   assert.deepEqual(told(hidden, 5000001), { located: null, sessions: [] }, "lsof can't see the process");
 });
 
+test("a Claude transcript that's gone between listing and reading it is passed over, never an error (as for Codex's logs)", (t) => {
+  // A link to nothing is listed by a folder's listing, but has no time: as a transcript deleted in between.
+  const gone = (m, path) => {
+    const file = join(m.home, path);
+    mkdirSync(dirname(file), { recursive: true });
+    symlinkSync(join(m.root, "deleted.jsonl"), file);
+  };
+  const m = claudeMachine(t, [
+    ...claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`),
+    ...claudeUnder(5000011, 5000012, `--resume ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" }),
+    ...claudeUnder(5000021, 5000022, "", { tty: "pts/3" }),
+  ]);
+  const own = transcript(m, CLAUDE.a, SINCE_START());
+  gone(m, `.claude/projects/-srv-old/${CLAUDE.a}.jsonl`); // another copy of it
+  gone(m, `.claude/projects/-srv-shop/${CLAUDE.c}.jsonl`); // another transcript in its folder
+  gone(m, `.claude/projects/-srv-api/${CLAUDE.b}.jsonl`); // the only copy of the second one's
+  const recorded = transcript(m, "s-recorded", SINCE_START(), "-srv-rec");
+  gone(m, ".claude/projects/-srv-gone/s-recorded.jsonl");
+  m.write(".claude/sessions/5000022.json", JSON.stringify({ pid: 5000022, sessionId: "s-recorded", cwd: "/srv/rec", kind: "interactive", entrypoint: "cli" }));
+  const byPid = (list) => [...list].sort((a, b) => a.pid - b.pid);
+  const { located, sessions } = told(m, 5000001);
+  assert.deepEqual({ located, sessions: byPid(sessions) }, { located: own, sessions: [
+    { agent: "claude", pid: 5000002, ancestors: [5000001, 1], cwd: m.folder("shop"), session: CLAUDE.a, log: own, title: null, status: null, app: null },
+    { agent: "claude", pid: 5000022, ancestors: [5000021, 1], cwd: "/srv/rec", session: "s-recorded", log: recorded, title: null, status: null, app: null },
+  ] }, "the copies still there; none for the one whose only copy is gone");
+  assert.equal(told(m, 5000011).located, null, "the one whose only copy is gone: none");
+});
+
 test("only the outermost agent under a pane counts: not a Claude a Codex or a Claude started", (t) => {
   const m = claudeMachine(t, [
     // A Codex pane, whose Codex runs claude -r X -p, and an interactive claude -r Y.

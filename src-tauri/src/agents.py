@@ -129,7 +129,8 @@ def meta_of(path):
     try:
         with open(path) as f:
             first = json.loads(f.readline())
-        return first.get("payload") if first.get("type") == "session_meta" else None
+        meta = first.get("payload") if first.get("type") == "session_meta" else None
+        return meta if isinstance(meta, dict) else None
     except Exception:
         return None
 
@@ -138,7 +139,7 @@ def claude_log(session):
     if not re.fullmatch(r"[0-9A-Za-z-]+", session):
         return None
     logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
-    return max(logs, key=os.path.getmtime, default=None)
+    return newest(logs)
 
 
 def command_line(pid):
@@ -176,10 +177,12 @@ def resumed_claude(pid, words):
     session = next((after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")), None)
     log = claude_log(session) if session else None
     start = started_at(pid)
-    if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
+    t = written(log) if log else None
+    if t is None or start is None or t < start - CLOCK_SLACK:
         return None
-    others = [path for path in glob.glob(os.path.join(os.path.dirname(log), "*.jsonl")) if path != log]
-    if any(os.path.getmtime(path) >= start - CLOCK_SLACK for path in others):
+    # Another transcript that's gone since the listing isn't being written.
+    others = [written(path) for path in glob.glob(os.path.join(os.path.dirname(log), "*.jsonl")) if path != log]
+    if any(other is not None and other >= start - CLOCK_SLACK for other in others):
         return None
     folder = cwd_of(pid)
     if folder is None or transcript_folder(log) != folder:
@@ -438,9 +441,24 @@ def session_logs(session):
             + glob.glob(os.path.join(days, "rollout-*%s_*.jsonl" % session)))
 
 
+def written(path):
+    """When `path` was last written, or None once it's gone: a log can go
+    between listing and reading it (Claude Code deletes old ones, Codex moves
+    the ones archived)."""
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+
 def newest(paths):
-    """The one written last, or None."""
-    return max(paths, key=os.path.getmtime) if paths else None
+    """The most recently written of `paths` that are still there, or None."""
+    best = None
+    for path in paths:
+        t = written(path)
+        if t is not None and (best is None or t > best[0]):
+            best = (t, path)
+    return best[1] if best else None
 
 
 def resumed_log(session, pid):
@@ -457,7 +475,8 @@ def resumed_log(session, pid):
     this is can't be told."""
     log = newest(session_logs(session))
     start = started_at(pid)
-    if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
+    t = written(log) if log else None
+    if t is None or start is None or t < start - CLOCK_SLACK:
         return None
     new = begun_with(pid)
     if new and new != log:
