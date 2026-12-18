@@ -433,9 +433,11 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// (`whence -p` in zsh, `type -P` in bash, `command -v` in a shell with
 /// neither, like dash: a name that isn't a path is then refused), since its
 /// PATH is the one the user has. The name goes to it in SHEEPY_PROGRAM, not
-/// as $1: startup files can reset a shell's arguments (`set --`).
-/// Prints the answer after SHEEPY-PATH:, or nothing.
-const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "${SHELL:-/bin/sh}" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
+/// as $1: startup files can reset a shell's arguments (`set --`). Without
+/// $SHELL (a Sheepy or herdr-core started by launchd), the shell the account
+/// database lists (getent on Linux, dscl on macOS), as the helper reads it,
+/// else /bin/sh. Prints the answer after SHEEPY-PATH:, or nothing.
+const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; unset IFS; s=${SHELL:-}; [ -n "$s" ] || s=$( { getent passwd "$(id -un)" || dscl . -read "/Users/$(id -un)" UserShell; } 2>/dev/null | sed -n '1s/.*[: ]//p'); [ -x "$s" ] || s=/bin/sh; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "$s" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
 /// The programs found so far, by machine and name, for the whole app. In
 /// tests, for the test's thread only, so one test's answers don't leak
@@ -2845,6 +2847,63 @@ mod tests {
             program_path(&found, "claude").as_deref(),
             Some(exe.to_str().unwrap())
         );
+    }
+
+    /// Sheepy started without $SHELL (by launchd, as herdr-core's server
+    /// can be): the account's own login shell is asked, as the helper does
+    /// (sheepy_agent.py login_shell), not /bin/sh, whose PATH lacks what
+    /// the person's startup files add.
+    #[test]
+    fn without_shell_the_accounts_login_shell_finds_the_program() {
+        let dir = hc::fake::Folder::new();
+        let tools = dir.join("tools");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = tools.join("codex");
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
+        let shell = dir.join("zsh");
+        hc::fake::write_program(
+            &shell,
+            &format!(
+                "#!/bin/sh\nexec /bin/sh -c \"PATH={}:/usr/bin:/bin; $2\"\n",
+                tools.display()
+            ),
+        );
+        // The account database, as getent (Linux) and dscl (macOS) print it.
+        hc::fake::write_program(
+            &bin.join("getent"),
+            &format!(
+                "#!/bin/sh\n[ \"$1 $2\" = \"passwd $(id -un)\" ] && echo \"me:x:501:20:Me Too:/Users/me:{}\"\n",
+                shell.display()
+            ),
+        );
+        hc::fake::write_program(
+            &bin.join("dscl"),
+            &format!("#!/bin/sh\necho 'UserShell: {}'\n", shell.display()),
+        );
+        let look = |path: String| {
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(PROGRAM_LOOK)
+                .arg("sh")
+                .arg("codex")
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", dir.path())
+                .output()
+                .unwrap();
+            program_path(&String::from_utf8_lossy(&out.stdout), "codex")
+        };
+        assert_eq!(
+            look(format!("{}:/usr/bin:/bin", bin.display())).as_deref(),
+            Some(exe.to_str().unwrap())
+        );
+        // No entry for the account: /bin/sh, as before.
+        std::fs::remove_file(bin.join("getent")).unwrap();
+        hc::fake::write_program(&bin.join("getent"), "#!/bin/sh\nexit 2\n");
+        hc::fake::write_program(&bin.join("dscl"), "#!/bin/sh\nexit 1\n");
+        assert_eq!(look(format!("{}:/usr/bin:/bin", bin.display())), None);
     }
 
     #[test]
