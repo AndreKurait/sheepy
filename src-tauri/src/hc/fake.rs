@@ -99,10 +99,6 @@
 //!   config (the account's own `~/.ssh` keys and known hosts, from the
 //!   password database), and a program run by absolute path.
 
-// The harness is where test programs are made: its own tools (`cp`, the
-// stand-in) and, in its tests, the system's `ps` and `kill` on purpose.
-#![allow(clippy::disallowed_methods)]
-
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -244,6 +240,7 @@ pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
 /// A program to run on this computer as Sheepy runs one in tests: with only
 /// the fake home's environment (`machine_env(home())`). For the programs a
 /// test starts itself; `hc::local_command` is this, for tokio.
+#[allow(clippy::disallowed_methods)] // The one place a test's programs are made.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.env_clear().envs(machine_env(&home()));
@@ -346,10 +343,8 @@ pub fn write_program(path: &Path, text: &str) {
     let mut source = path.as_os_str().to_owned();
     source.push(".text");
     std::fs::write(&source, text).unwrap();
-    let copied = std::process::Command::new("cp")
-        .arg(&source)
-        .arg(path)
-        .status();
+    // By its path: a home's PATH may not be there yet (this makes it).
+    let copied = command("/bin/cp").arg(&source).arg(path).status();
     assert!(
         copied.is_ok_and(|s| s.success()),
         "couldn't make {}",
@@ -969,7 +964,7 @@ mod tests {
     /// code, stdout and stderr.
     fn herdr_core(args: &[&str], input: &[u8]) -> (i32, String, String) {
         use std::io::Write;
-        let mut child = std::process::Command::new(bin())
+        let mut child = command(bin())
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1118,12 +1113,12 @@ mod tests {
     async fn processes_outside_the_test_run_are_out_of_reach() {
         let _home = Home::new();
         // Its parent exits at once: the sleep is no longer this run's.
-        let out = std::process::Command::new("sh")
+        let out = command("sh")
             .args(["-c", "sleep 30 > /dev/null 2>&1 & echo $!"])
             .output()
             .unwrap();
         let outside = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let mut ours = tokio::process::Command::new("sleep")
+        let mut ours = crate::hc::local_command("sleep")
             .arg("30")
             .kill_on_drop(true)
             .spawn()
@@ -1152,16 +1147,22 @@ mod tests {
         assert_eq!(one(&outside).await, (1, String::new()));
         // The real ps still sees it: it's alive, and only the test ends it.
         let real = |pid: &str| {
-            std::process::Command::new("ps")
-                .args(["-o", "pid=", "-p", pid])
+            command("/bin/sh")
+                .args([
+                    "-c",
+                    r#"for ps in /bin/ps /usr/bin/ps; do [ -x "$ps" ] && exec "$ps" -o pid= -p "$1"; done"#,
+                    "sh",
+                    pid,
+                ])
                 .output()
                 .unwrap()
                 .status
                 .success()
         };
         assert!(real(&outside), "it runs");
-        std::process::Command::new("kill")
-            .arg(&outside)
+        // The test ends it itself, by the pid it recorded (sh's own kill).
+        command("/bin/sh")
+            .args(["-c", r#"kill "$1""#, "sh", &outside])
             .status()
             .unwrap();
         ours.kill().await.unwrap();
@@ -1575,7 +1576,7 @@ mod tests {
         let p = dir.join("p");
         write_program(&p, "#!/bin/sh\necho ran\n");
         assert_eq!(mode(&p), 0o700);
-        let out = std::process::Command::new(&p).output().unwrap();
+        let out = command(&p).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
     }
 }
