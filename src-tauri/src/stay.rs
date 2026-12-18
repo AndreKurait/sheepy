@@ -48,15 +48,22 @@ pub fn decide(url: &Url, dev: bool) -> Go {
     }
 }
 
+/// Opens `url` in the person's browser. Reached only from a running app's
+/// window (tests can't make one), so the opener's environment is the app's.
+#[allow(clippy::disallowed_methods)]
+fn open_in_browser(url: &Url) {
+    if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
+        log::warn!("couldn't open {url} in the browser: {e}");
+    }
+}
+
 /// The plugin that checks every navigation of every window.
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     tauri::plugin::Builder::new("stay")
         .on_navigation(|_, url| match decide(url, cfg!(debug_assertions)) {
             Go::Load => true,
             Go::Browser => {
-                if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
-                    log::warn!("couldn't open {url} in the browser: {e}");
-                }
+                open_in_browser(url);
                 false
             }
             Go::Stay => {
