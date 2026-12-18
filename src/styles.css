@@ -813,7 +813,9 @@ html, body, .app { background: var(--sidebar); }
 .md pre { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; font-size: 12.5px; }
 .md pre code { font-size: inherit; padding: 0; background: none; }
 /* Tables: one rounded frame, light rules, a tinted head row. */
-.md table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; line-height: 1.5; margin: 0.8em 0; max-width: 100%; }
+/* A table is drawn as a block so a wide one scrolls sideways; as wide as its
+   columns, so the frame hugs the cells instead of running across the chat. */
+.md table { border-collapse: separate; border-spacing: 0; border: 1px solid var(--line); border-radius: 10px; font-size: 13px; line-height: 1.5; margin: 0.8em 0; width: max-content; max-width: 100%; }
 .md th, .md td { border: 0; border-right: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 7px 12px; }
 .md tr > :last-child { border-right: 0; }
 .md tbody tr:last-child > * { border-bottom: 0; }
