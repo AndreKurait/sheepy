@@ -10,7 +10,7 @@
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
 # it didn't start. Claude Code writes ~/.claude/sessions/<pid>.json for each.
 #
-#   python3 agents.py locate <pid>      -> a Codex log's path (exit 1: none yet)
+#   python3 agents.py locate <pid>      -> an agent log's path (exit 1: none yet)
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
@@ -84,6 +84,34 @@ def meta_of(path):
         return None
 
 
+def claude_log(session):
+    if not re.fullmatch(r"[0-9A-Za-z-]+", session):
+        return None
+    logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
+    return max(logs, key=os.path.getmtime, default=None)
+
+
+def resumed_claude(pid):
+    # Some Claude versions leave no PID JSON record. An explicit resume ID
+    # still identifies the transcript, even when it predates the process.
+    args = run("ps", "-o", "args=", "-p", str(pid)).strip().split()
+    if not args or os.path.basename(args[0]) != "claude":
+        return None
+    for flag, session in zip(args, args[1:]):
+        if flag in ("--resume", "-r"):
+            log = claude_log(session)
+            return (session, log) if log else None
+    return None
+
+
+def locate_transcript(root):
+    for pid in tree(root):
+        resumed = resumed_claude(pid)
+        if resumed:
+            return resumed[1]
+    return locate(root)
+
+
 def locate(root):
     for pid in tree(root):
         args = run("ps", "-o", "args=", "-p", str(pid)).strip()
@@ -145,7 +173,7 @@ def latest_turn(path):
 
 
 # What a session runs in, from the names of the processes above it.
-APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code", "VS Code"),
+APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code-insiders", "VS Code"), ("code", "VS Code"),
         ("cursor", "Cursor"), ("ghostty", "Ghostty"), ("wezterm", "WezTerm"), ("kitty", "kitty"),
         ("alacritty", "Alacritty"), ("warp", "Warp"), ("tmux", "tmux"), ("screen", "screen"),
         ("herdr", "herdr"), ("sshd", "ssh")]
@@ -176,7 +204,7 @@ def app_of(chain, procs):
     for p in chain:
         name = procs.get(p, (0, "", ""))[2].lower()
         for key, label in APPS:
-            if name.startswith(key):
+            if name == key or name.startswith(key + " ") or (key != "code" and name.startswith(key)):
                 return label
     return None
 
@@ -292,6 +320,7 @@ def codex_names():
 def discover():
     procs = processes()
     found = []
+    claude_pids = set()
     # Claude Code: its own record of each running session.
     for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
         try:
@@ -303,12 +332,31 @@ def discover():
         if pid not in procs or d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
-        logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % sid)) if sid else []
+        claude_pids.add(pid)
         chain = above(pid, procs)
-        app = "VS Code" if str(d.get("entrypoint", "")).endswith("vscode") else app_of(chain, procs)
+        app = app_of(chain, procs)
+        if app is None and str(d.get("entrypoint", "")).endswith("vscode"):
+            app = "VS Code"
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
-                      "session": sid, "log": max(logs, key=os.path.getmtime) if logs else None,
+                      "session": sid, "log": claude_log(sid) if sid else None,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
+    # Claude with no record of its own, started with --resume: deepest first,
+    # so wrappers on the same terminal are listed once.
+    claimed = claude_pids.copy()
+    for pid in claude_pids:
+        claimed.update(above(pid, procs))
+    candidates = [(pid, above(pid, procs)) for pid, (_, tty, name) in procs.items()
+                  if name == "claude" and tty not in ("?", "??", "-", "")]
+    for pid, chain in sorted(candidates, key=lambda item: len(item[1]), reverse=True):
+        if pid in claimed or claude_pids.intersection(chain):
+            continue
+        resumed = resumed_claude(pid)
+        if resumed:
+            session, log = resumed
+            claimed.update(chain)
+            found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": cwd_of(pid),
+                          "session": session, "log": log, "title": None, "status": None,
+                          "app": app_of(chain, procs)})
     # Codex: interactive codex processes (on a terminal), the outermost one,
     # named as Codex names the task.
     names = None
@@ -366,7 +414,7 @@ def codex_models(codex):
 if __name__ == "__main__":
     mode, rest = sys.argv[1], [int(a) for a in sys.argv[2:] if a.isdigit()]  # pids, for the modes that take them
     if mode == "locate":
-        found = locate(rest[0]) if rest else None
+        found = locate_transcript(rest[0]) if rest else None
         if not found:
             sys.exit(1)
         print(found)
