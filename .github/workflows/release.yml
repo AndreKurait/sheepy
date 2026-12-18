@@ -8,10 +8,11 @@
 #   committed.
 # - "Run workflow" (Actions tab): the same, now.
 #
-# Only main is released, and only from this workflow: a pushed tag
-# releases nothing, and a run started on another branch stops before it
-# builds. So what ships has been merged through a pull request and its
-# checks.
+# This file has no tag trigger, and its run stops unless it's on main.
+# GitHub runs the copy of this file in the commit or branch it starts
+# from, so that only holds for commits that have this version: a v* tag
+# pushed on an older commit, or "Run workflow" on an older branch, still
+# runs the older copy. Closing those needs a tag rule on the repository.
 #
 # Nothing is released unless the checks pass on the commit it's built from
 # (ci.yml: types, logic, screen and Rust tests, lint, format). Publishing
@@ -30,7 +31,9 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: release
+  # Per branch: a run started elsewhere (and stopped by the version step)
+  # can't take the place of a release waiting on main.
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   version:
