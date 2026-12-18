@@ -135,11 +135,14 @@ export function paletteVars(p) {
   };
 }
 
-/** The CSS for every palette: :root[data-theme="<id>"] { … }. */
+/**
+ * The CSS for every palette: :root[data-theme="<id>"] { … } for the window,
+ * and [data-theme-preview="<id>"] { … } for the theme gallery's pictures.
+ */
 export function themeCss() {
-  return PALETTES.map((p) => {
+  return PALETTES.flatMap((p) => {
     const vars = Object.entries(paletteVars(p)).map(([k, v]) => `${k}: ${v};`).join(" ");
-    return `:root[data-theme="${p.id}"] { ${vars} color-scheme: ${p.dark ? "dark" : "light"}; }`;
+    return [`:root[data-theme="${p.id}"] { ${vars} color-scheme: ${p.dark ? "dark" : "light"}; }`, `[data-theme-preview="${p.id}"] { ${vars} }`];
   }).join("\n");
 }
 
