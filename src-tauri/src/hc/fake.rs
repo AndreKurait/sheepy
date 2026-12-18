@@ -10,21 +10,27 @@
 //! - `hc::home()` is it: Rust code that reads the home folder (comments,
 //!   pasted images, a new session's folder, files from `~/…`, ssh's config)
 //!   reads it.
-//! - Every program Sheepy runs on this computer (`hc::exec(None, ..)`,
-//!   `hc::sh(None, ..)`, anything made with `hc::local_command`, so
-//!   `find_program`'s login shell, `setup::status`, agentd's inbox), and
-//!   every one a test starts itself with `fake::command`, runs with exactly
-//!   `HOME=<home>`, `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
-//!   `PATH=<home>/.harness/bin:<home>/bin:/usr/bin:/bin:/usr/sbin:/sbin` (no
-//!   `~/.local/bin`) and `SHEEPY_TEST_PROCESS=<the test's pid>`, and nothing
-//!   else of the test's environment. Scripts' `"$HOME"/.sheepy/…` land in
-//!   the fake home; a program put in `<home>/bin` is found first.
-//! - That `SHELL` is a login shell that reads `<home>/.profile` and never
-//!   the system's `/etc/profile`; `.harness/bin` holds a `ps` that lists
-//!   only the test's own processes (so nothing can find, or `kill`, any
-//!   other) and an `ssh` that reads only `<home>/.ssh/config`. A program
-//!   Sheepy finds outside a test's folder (`find_program`) counts as not
-//!   found, so no test runs a real `claude` or `codex`.
+//! - Every program Sheepy runs on this computer through `hc` (`hc::exec(None,
+//!   ..)`, `hc::sh(None, ..)`, anything made with `hc::local_command` (the
+//!   installers included), so `find_program`'s login shell,
+//!   `setup::status`, agentd's inbox), and every one a test starts itself
+//!   with `fake::command`, runs with exactly `HOME=<home>`,
+//!   `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
+//!   `PATH=<home>/.harness/bin:<home>/bin` and `SHEEPY_TEST_PROCESS=<the
+//!   test's pid>`, and nothing else of the test's environment. Scripts'
+//!   `"$HOME"/.sheepy/…` land in the fake home; a program put in
+//!   `<home>/bin` is found. (The pty's terminals and the opener need a
+//!   running app, which tests can't make.)
+//! - `.harness/bin` holds links to the computer's ordinary tools
+//!   (`SYSTEM_TOOLS`: `sh`, `cat`, `tar`, `curl`, `python3`…) and nothing
+//!   else of `/usr/bin` or `/bin`, so a real `codex` or `claude` there can't
+//!   be run by name; a `ps` that lists only the test's own processes (so
+//!   nothing can find, or `kill`, any other); and an `ssh` that reads only
+//!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
+//!   system's `/etc/profile`. A program `find_program` finds on this
+//!   computer outside a test's folder counts as not found, and so does one
+//!   a stand-in machine (`Herdr::machine`, which runs here) finds, whatever
+//!   its `.profile` says.
 //! - Downloads come from `file://<home>/downloads/<name>`, never the
 //!   internet: `herdr-core-install.sh` (herdr-core's installer, run with
 //!   `sh`), `encontra/` (a release: `encontra-<target>.tar.gz` and its
@@ -88,7 +94,8 @@
 //! - `Folder::new()` is a fresh private folder (0700, made new, never one
 //!   that was there) for anything else a test writes; homes and stand-ins
 //!   are made the same way. All three are removed, everything in them,
-//!   when dropped, a panic included.
+//!   when dropped, a panic included. Sheepy's own temporary folders
+//!   (`hc::PrivateDir::new`) go in the fake home's `.tmp`.
 //! - A stand-in's script must not leave processes running when its call
 //!   ends (no `&`): nothing stops them. The terminals of
 //!   `Herdr::with_terminals` are the exception: each records its program's
@@ -106,10 +113,6 @@
 //!   config (the account's own `~/.ssh` keys and known hosts, from the
 //!   password database), and a program run by absolute path.
 
-// The harness is where test programs are made: its own tools (`cp`, the
-// stand-in) and, in its tests, the system's `ps` and `kill` on purpose.
-#![allow(clippy::disallowed_methods)]
-
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -123,8 +126,100 @@ pub const NO_HOME: &str = "/dev/null/no-fake-home-on-this-thread";
 /// herdr-core for a thread whose test made no stand-in: can't exist either.
 pub const NO_HERDR: &str = "/dev/null/no-herdr-core-stand-in-on-this-thread";
 
-/// A test machine's PATH after its home's `bin`: the system's own folders.
+/// Where the system tools a test machine has (`SYSTEM_TOOLS`) are looked
+/// for. Never on its PATH itself.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+/// The computer's programs a test machine has, by name: linked into the
+/// harness's bin from `SYSTEM_PATH` (those this computer has), so these
+/// and nothing else of the computer's are on its PATH. No agent (`codex`,
+/// `claude`) can be among them. A program that runs others by name
+/// (`env`, `xargs`, `python3`) looks on that same PATH.
+const SYSTEM_TOOLS: &[&str] = &[
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "env",
+    "true",
+    "false",
+    "test",
+    "[",
+    "echo",
+    "printf",
+    "cat",
+    "ls",
+    "mkdir",
+    "rmdir",
+    "mv",
+    "rm",
+    "cp",
+    "ln",
+    "chmod",
+    "touch",
+    "head",
+    "tail",
+    "wc",
+    "tr",
+    "sort",
+    "uniq",
+    "cut",
+    "sed",
+    "grep",
+    "egrep",
+    "awk",
+    "mawk",
+    "gawk",
+    "find",
+    "xargs",
+    "stat",
+    "readlink",
+    "realpath",
+    "dirname",
+    "basename",
+    "mktemp",
+    "sleep",
+    "date",
+    "id",
+    "uname",
+    "whoami",
+    "hostname",
+    "kill",
+    "tee",
+    "od",
+    "dd",
+    "cmp",
+    "diff",
+    "du",
+    "df",
+    "seq",
+    "expr",
+    "base64",
+    "sha256sum",
+    "shasum",
+    "md5sum",
+    "gzip",
+    "gunzip",
+    "tar",
+    "curl",
+    "git",
+    "python3",
+    "perl",
+    "sqlite3",
+    "script",
+    "timeout",
+    "nohup",
+    "setsid",
+    "tty",
+    "stty",
+    "which",
+    "file",
+    "nproc",
+    "getconf",
+    "locale",
+    "iconv",
+    "lsof",
+];
 
 /// The most `exec -i` reads from stdin: `MAX_STDIN` in herdr-core's
 /// crates/herdr-core/src/exec.rs (v0.1.21 to v0.1.23).
@@ -141,16 +236,12 @@ pub(super) fn bin() -> PathBuf {
 }
 
 /// The whole environment of a program run on a test machine whose home is
-/// `home`. A home that isn't there (`NO_HOME`) has no harness `ps` to put
-/// first, so its PATH has no system folders either: nothing is found on it.
+/// `home`. Its PATH is the harness's bin and the home's `bin`, nothing
+/// else; for a home that isn't there (`NO_HOME`), nothing is found on it.
 pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
     let mut path = home.join(HARNESS_BIN).into_os_string();
     path.push(":");
     path.push(home.join("bin"));
-    if home.join(HARNESS_BIN).is_dir() {
-        path.push(":");
-        path.push(SYSTEM_PATH);
-    }
     [
         ("HOME", home.into()),
         ("SHELL", home.join(LOGIN_SHELL).into()),
@@ -163,6 +254,7 @@ pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
 /// A program to run on this computer as Sheepy runs one in tests: with only
 /// the fake home's environment (`machine_env(home())`). For the programs a
 /// test starts itself; `hc::local_command` is this, for tokio.
+#[allow(clippy::disallowed_methods)] // The one place a test's programs are made.
 pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut cmd = std::process::Command::new(program);
     cmd.env_clear().envs(machine_env(&home()));
@@ -170,7 +262,8 @@ pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
 }
 
 /// Where in a test machine's home the harness keeps its own programs,
-/// first on its PATH: `ps` and `ssh` that see only the test's own.
+/// first on its PATH: `ps` and `ssh` that see only the test's own, and
+/// links to the [`SYSTEM_TOOLS`].
 const HARNESS_BIN: &str = ".harness/bin";
 
 /// A test machine's login shell (its `SHELL`): reads the home's `.profile`
@@ -203,6 +296,8 @@ exec /bin/sh -c "$p$c" "$@"
 /// `ps` on a test machine: the system's, for the test process's
 /// descendants only; any other process is as if it weren't there, so no
 /// script a test runs can list or signal (`kill $(ps …)`) the developer's.
+/// The root is the whole test binary, not the one test: a test can still
+/// see the programs other tests running beside it started.
 const PS: &str = r#"#!/bin/sh
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
@@ -224,10 +319,13 @@ done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
 
-/// `ssh` on a test machine: the home's `~/.ssh/config` only (ssh finds the
-/// account's own through the password database, not `HOME`).
+/// `ssh` on a test machine: the home's `~/.ssh/config` only, or none when
+/// it has none (ssh finds the account's own through the password database,
+/// not `HOME`).
 const SSH: &str = r#"#!/bin/sh
-exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@"
+config=$HOME/.ssh/config
+[ -f "$config" ] || config=none
+exec /usr/bin/ssh -F "$config" "$@"
 "#;
 
 /// How a test's own folder is named in the temporary folder:
@@ -236,10 +334,17 @@ const TEST_FOLDER: &str = "sheepy-test";
 
 /// Whether `path` is inside a test's own folder (a fake home, a stand-in's,
 /// a `Folder`). In tests, a program found anywhere else counts as not
-/// found, so no test runs a real `claude` or `codex`.
+/// found, so no test runs a real `claude` or `codex`. Judged by where the
+/// path really leads, `..` and links followed: a link in the harness bin to
+/// a system tool isn't one, nor is a path that isn't there.
 pub fn is_test_path(path: &str) -> bool {
-    Path::new(path)
-        .strip_prefix(std::env::temp_dir())
+    let (Ok(path), Ok(temp)) = (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(std::env::temp_dir()),
+    ) else {
+        return false;
+    };
+    path.strip_prefix(temp)
         .ok()
         .and_then(|rest| rest.components().next())
         .and_then(|first| first.as_os_str().to_str())
@@ -265,10 +370,8 @@ pub fn write_program(path: &Path, text: &str) {
     let mut source = path.as_os_str().to_owned();
     source.push(".text");
     std::fs::write(&source, text).unwrap();
-    let copied = std::process::Command::new("cp")
-        .arg(&source)
-        .arg(path)
-        .status();
+    // By its path: a home's PATH may not be there yet (this makes it).
+    let copied = command("/bin/cp").arg(&source).arg(path).status();
     assert!(
         copied.is_ok_and(|s| s.success()),
         "couldn't make {}",
@@ -293,6 +396,15 @@ type Slot = &'static std::thread::LocalKey<Registry>;
 thread_local! {
     static HOMES: Registry = const { Registry(RefCell::new(Vec::new())) };
     static HERDRS: Registry = const { Registry(RefCell::new(Vec::new())) };
+    /// The stand-ins among `HERDRS` that play a machine (`Herdr::machine`).
+    static MACHINES: Registry = const { Registry(RefCell::new(Vec::new())) };
+}
+
+/// Whether the stand-in answering now plays a machine (`Herdr::machine`),
+/// whose programs run on this computer, so its paths are this computer's.
+pub fn stand_in_runs_here() -> bool {
+    let newest = HERDRS.with(|r| r.0.borrow().last().map(|e| e.path.clone()));
+    newest.is_some_and(|herdr| MACHINES.with(|r| r.0.borrow().iter().any(|e| e.path == herdr)))
 }
 
 fn newest(slot: Slot) -> Option<PathBuf> {
@@ -338,30 +450,58 @@ impl Drop for Registered {
     }
 }
 
+/// Processes a test started and means to see ended, by pid: killed
+/// (SIGKILL) if the test fails before they end, so a failed assertion
+/// leaves none of them running on the developer's computer. A test that
+/// passes has seen them end itself, so nothing is signalled then.
+#[derive(Default)]
+pub struct EndsOnPanic(RefCell<Vec<libc::pid_t>>);
+
+impl EndsOnPanic {
+    /// Adds the process whose pid is `pid` (as text, as a script wrote it).
+    pub fn add(&self, pid: &str) {
+        self.0
+            .borrow_mut()
+            .push(pid.trim().parse().expect("a pid is a number"));
+    }
+}
+
+impl Drop for EndsOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for &pid in self.0.borrow().iter() {
+                // SAFETY: kill takes two integers and touches no memory.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
 /// A fresh folder only this user can enter (0700), made new (never one
 /// that was there), and removed with everything in it when dropped, a
 /// panic included.
 #[must_use = "the folder is removed as soon as this is dropped"]
 pub struct Folder {
-    path: PathBuf,
+    dir: crate::hc::PrivateDir,
 }
 
 impl Folder {
+    /// One in the system's temporary folder (a fake home is one of these).
     pub fn new() -> Folder {
-        match crate::hc::private_temp_dir(TEST_FOLDER) {
-            Ok(path) => Folder { path },
+        match crate::hc::PrivateDir::new_in(&std::env::temp_dir(), TEST_FOLDER) {
+            Ok(dir) => Folder { dir },
             Err(e) => panic!("can't make a test folder: {e}"),
         }
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.dir
     }
 
     /// Writes `text` to `rel` inside it, making the folders on the way: its
     /// full path.
     pub fn write(&self, rel: &str, text: &str) -> PathBuf {
-        let path = self.path.join(rel);
+        let path = self.path().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, text).unwrap();
         path
@@ -371,19 +511,13 @@ impl Folder {
 impl std::ops::Deref for Folder {
     type Target = Path;
     fn deref(&self) -> &Path {
-        &self.path
+        self.path()
     }
 }
 
 impl AsRef<Path> for Folder {
     fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
+        self.path()
     }
 }
 
@@ -396,10 +530,19 @@ fn make_home(home: &Path) {
         dir.create(home).unwrap();
     }
     dir.create(home.join(".tmp")).unwrap();
-    dir.recursive(true).create(home.join(HARNESS_BIN)).unwrap();
+    let bin = home.join(HARNESS_BIN);
+    dir.recursive(true).create(&bin).unwrap();
     write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
-    write_program(&home.join(HARNESS_BIN).join("ps"), PS);
-    write_program(&home.join(HARNESS_BIN).join("ssh"), SSH);
+    write_program(&bin.join("ps"), PS);
+    write_program(&bin.join("ssh"), SSH);
+    for name in SYSTEM_TOOLS {
+        let real = std::env::split_paths(SYSTEM_PATH)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file());
+        if let Some(real) = real {
+            std::os::unix::fs::symlink(real, bin.join(name)).unwrap();
+        }
+    }
 }
 
 /// A fake home for this test's thread, until dropped (see the module's
@@ -449,6 +592,8 @@ impl AsRef<Path> for Home {
 #[must_use = "the stand-in is gone as soon as this is dropped"]
 pub struct Herdr {
     // Unregistered before its folder goes.
+    /// In `MACHINES` too, for one that plays a machine.
+    machine: Option<Registered>,
     registered: Registered,
     folder: Folder,
     /// Whether the test asked what it got.
@@ -469,6 +614,7 @@ impl Herdr {
         let program = folder.join("herdr-core");
         write_program(&program, &format!("{}{script}\n", preamble(&folder)));
         Herdr {
+            machine: None,
             registered: Registered::new(&HERDRS, program),
             folder,
             asked: Cell::new(false),
@@ -585,7 +731,7 @@ impl Herdr {
         let unreachable = unreachable_answer()
             .script()
             .replace("MACHINE", "'\"$on\"'");
-        Herdr::new(&format!(
+        let mut herdr = Herdr::new(&format!(
             r#"if [ -f "$d/drop-on" ] && [ ! -f "$d/drop-at" ]; then read -r drop_cmd drop_after < "$d/drop-on"; [ "$1" = "$drop_cmd" ] && echo $((n + drop_after)) > "$d/drop-at"; fi
 if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "$d/drop-on-argument"); for a in "$@"; do case $a in *"$drop_text"*) echo "$n" > "$d/drop-at"; break ;; esac; done; fi
 {before}if [ "$1" = exec ]; then
@@ -608,7 +754,16 @@ if [ -f "$d/drop-on-argument" ] && [ ! -f "$d/drop-at" ]; then drop_text=$(cat "
 fi
 {others}"#,
             ms = answer::MS,
-        ))
+        ));
+        herdr.machine = Some(Registered::new(&MACHINES, herdr.folder.join("herdr-core")));
+        herdr
+    }
+
+    /// From now on, an `exec -i` call reads none of its input and never
+    /// ends, its input left open: herdr-core still reaching the machine,
+    /// or stuck.
+    pub fn stall_before_reading(&self) {
+        std::fs::write(self.dir().join("stalls"), "").unwrap();
     }
 
     /// From call `call` on (counted from 0, as in `calls`), every call for a
@@ -755,15 +910,13 @@ fn end_terminals(dir: &Path) {
         let _ = std::fs::remove_file(t.join("keep"));
     }
     for t in &running {
-        if let Some(pid) = std::fs::read_to_string(t.join("pid"))
+        if let Some(group) = std::fs::read_to_string(t.join("pid"))
             .ok()
-            .and_then(|p| p.trim().parse::<u32>().ok())
+            .and_then(|p| p.trim().parse::<libc::pid_t>().ok())
             .filter(|p| *p > 1)
         {
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", "--", &format!("-{pid}")])
-                .stderr(std::process::Stdio::null())
-                .status();
+            // SAFETY: killpg takes two integers and touches no memory.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
         }
     }
     let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -1121,6 +1274,7 @@ if [ "${{1:-}}" = exec ]; then
     case $a in --) break ;; -i|--stdin) reads=1 ;; esac
   done
 fi
+if [ "$reads" = 1 ] && [ -e "$d/stalls" ]; then exec sleep 30; fi
 if [ "$reads" = 1 ]; then
   head -c {over} > "$w/stdin"
   mv "$w/stdin" "$d/stdin/$n"
@@ -1211,9 +1365,11 @@ pub mod answer {
         /// herdr-core's error: one line of JSON on stderr, nothing on
         /// stdout, the kind's exit code (crates/herdr-core/src/cli.rs,
         /// `fail`; the hint is always there, "" when it has none). A
-        /// cancelled with no message (Esc in its picker) prints nothing.
+        /// cancelled prints nothing, whatever its message, in the releases
+        /// v0.1.21 to v0.1.23 (`fail`'s `if err.kind == "cancelled"`); main
+        /// after v0.1.23 prints one that has a message.
         pub fn error(kind: Kind, message: &str, hint: &str) -> Answer {
-            if kind == Kind::Cancelled && message.is_empty() {
+            if kind == Kind::Cancelled {
                 return Answer {
                     stdout: String::new(),
                     stderr: String::new(),
@@ -1393,7 +1549,7 @@ mod tests {
     /// code, stdout and stderr.
     fn herdr_core(args: &[&str], input: &[u8]) -> (i32, String, String) {
         use std::io::Write;
-        let mut child = std::process::Command::new(bin())
+        let mut child = command(bin())
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -1437,6 +1593,19 @@ mod tests {
         assert_eq!(bin(), PathBuf::from(NO_HERDR));
     }
 
+    /// A test's own folder is one by where it really is: a path that climbs
+    /// out of one (`..`) isn't, nor is one that isn't there.
+    #[test]
+    fn a_test_path_is_one_where_it_really_is() {
+        let dir = Folder::new();
+        let program = dir.join("codex");
+        write_program(&program, "#!/bin/sh\n");
+        assert!(is_test_path(program.to_str().unwrap()));
+        let out = dir.join("../../bin/sh");
+        assert!(!is_test_path(out.to_str().unwrap()), "{}", out.display());
+        assert!(!is_test_path(dir.join("not-there").to_str().unwrap()));
+    }
+
     #[test]
     fn without_a_home_there_is_none_to_reach() {
         assert_eq!(home(), PathBuf::from(NO_HOME));
@@ -1460,6 +1629,40 @@ mod tests {
         assert_eq!((out.code, out.stdout.as_str()), (127, ""), "{}", out.stderr);
     }
 
+    /// Only a test's own folders are on a test program's PATH, here and on
+    /// a stand-in machine: a real `codex` or `claude` in `/usr/bin` or
+    /// `/bin` can't be run by name. The system tools tests need are links
+    /// in the harness's bin.
+    #[tokio::test]
+    async fn only_the_tests_own_folders_are_on_path() {
+        let home = Home::new();
+        let herdr = Herdr::machine("");
+        for h in [home.path().to_path_buf(), herdr.home()] {
+            assert!(is_test_path(h.to_str().unwrap()), "{}", h.display());
+            let [.., (_, path), _] = machine_env(&h);
+            for dir in std::env::split_paths(&path) {
+                assert!(dir.starts_with(&h), "{} on PATH", dir.display());
+            }
+        }
+        let found = crate::hc::sh(None, "command -v sh; command -v ls", &[], 5)
+            .await
+            .unwrap();
+        let bin = home.join(HARNESS_BIN);
+        assert_eq!(
+            found.stdout,
+            format!("{}/sh\n{}/ls\n", bin.display(), bin.display())
+        );
+        // Not on the list: not there, wherever the computer has it.
+        let argv = [
+            "sh",
+            "-c",
+            "command -v codex || command -v claude || echo none",
+        ]
+        .map(String::from);
+        let there = crate::hc::exec(Some("vps"), &argv, 5).await.unwrap();
+        assert_eq!(there.stdout, "none\n");
+    }
+
     #[tokio::test]
     async fn programs_run_here_see_the_fake_home_and_nothing_else() {
         let home = Home::new();
@@ -1470,7 +1673,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out.stdout),
             format!(
-                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
+                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
                 std::process::id()
             )
         );
@@ -1488,10 +1691,7 @@ mod tests {
         assert_eq!(
             (out.stdout.as_str(), out.stderr.as_str()),
             (
-                format!(
-                    "profile read\n{h}|{h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin|x\n"
-                )
-                .as_str(),
+                format!("profile read\n{h}|{h}/.harness/bin:{h}/bin|x\n").as_str(),
                 ""
             )
         );
@@ -1508,16 +1708,14 @@ mod tests {
     async fn processes_outside_the_test_run_are_out_of_reach() {
         let _home = Home::new();
         // Its parent exits at once: the sleep is no longer this run's.
-        let out = std::process::Command::new("sh")
+        let out = command("sh")
             .args(["-c", "sleep 30 > /dev/null 2>&1 & echo $!"])
             .output()
             .unwrap();
         let outside = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let mut ours = tokio::process::Command::new("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let started = EndsOnPanic::default();
+        started.add(&outside);
+        let mut ours = crate::hc::local_command("sleep").arg("30").spawn().unwrap();
         let mine = ours.id().unwrap().to_string();
         let listed = crate::hc::sh(None, "ps -e -o pid= -o args=", &[], 5)
             .await
@@ -1542,16 +1740,22 @@ mod tests {
         assert_eq!(one(&outside).await, (1, String::new()));
         // The real ps still sees it: it's alive, and only the test ends it.
         let real = |pid: &str| {
-            std::process::Command::new("ps")
-                .args(["-o", "pid=", "-p", pid])
+            command("/bin/sh")
+                .args([
+                    "-c",
+                    r#"for ps in /bin/ps /usr/bin/ps; do [ -x "$ps" ] && exec "$ps" -o pid= -p "$1"; done"#,
+                    "sh",
+                    pid,
+                ])
                 .output()
                 .unwrap()
                 .status
                 .success()
         };
         assert!(real(&outside), "it runs");
-        std::process::Command::new("kill")
-            .arg(&outside)
+        // The test ends it itself, by the pid it recorded (sh's own kill).
+        command("/bin/sh")
+            .args(["-c", r#"kill "$1""#, "sh", &outside])
             .status()
             .unwrap();
         ours.kill().await.unwrap();
@@ -1566,9 +1770,14 @@ mod tests {
             format!("{}/.harness/bin/ssh\n", home.display())
         );
         if !Path::new("/usr/bin/ssh").exists() {
-            eprintln!("no ssh here; the rest skipped");
+            eprintln!("SKIPPED: no /usr/bin/ssh here, so the fake ssh config isn't checked");
             return;
         }
+        // No config in the fake home: ssh's defaults, as with no ~/.ssh/config.
+        let none = crate::hc::sh(None, "ssh -G gh | grep '^user '", &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(none.code, 0, "{}", none.stderr);
         home.write(
             ".ssh/config",
             "Host gh\n  User git\nHost box\n  HostName box.example.com\n",
@@ -1641,7 +1850,7 @@ mod tests {
         assert_eq!(
             set_by_sheepy(&out),
             format!(
-                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
+                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
                 std::process::id()
             )
         );
@@ -1834,7 +2043,7 @@ mod tests {
         let h = local.display();
         assert_eq!(
             herdr.screen("t1"),
-            format!("{h}|{h}|{h}/.harness/login-sh|{h}/.harness/bin:{h}/bin:{SYSTEM_PATH}|x y\n")
+            format!("{h}|{h}|{h}/.harness/login-sh|{h}/.harness/bin:{h}/bin|x y\n")
         );
         assert!(!gone(pid), "listed by the harness's ps");
         let got = json(&run(&["get", "t1", "--json"]).await.unwrap());
@@ -2149,20 +2358,17 @@ mod tests {
         assert!(calls.iter().all(|c| c == &["ls", "x y"]), "{calls:?}");
     }
 
-    /// Calls are numbered in the order they came, and a long run of them
-    /// stays quick (each call finds its number from the count so far).
+    /// Calls are numbered in the order they came, every one of them, past
+    /// the first ten (where names sort differently from numbers). No clock:
+    /// a slow machine is no failure.
     #[test]
     fn many_calls_are_kept_in_order() {
         let herdr = Herdr::new("true");
-        let started = std::time::Instant::now();
-        for i in 0..400 {
+        for i in 0..120 {
             assert_eq!(herdr_core(&[&i.to_string()], b"").0, 0);
         }
-        let took = started.elapsed();
-        let calls = herdr.calls();
-        let want: Vec<Vec<String>> = (0..400).map(|i| vec![i.to_string()]).collect();
-        assert_eq!(calls, want);
-        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
+        let want: Vec<Vec<String>> = (0..120).map(|i| vec![i.to_string()]).collect();
+        assert_eq!(herdr.calls(), want);
     }
 
     #[test]
@@ -2193,12 +2399,23 @@ mod tests {
             (out.code, out.stdout, out.stderr),
             (9, String::new(), e.stderr)
         );
-        // Esc in herdr-core's picker: nothing printed, only the code.
-        let esc = Answer::error(Kind::Cancelled, "", "");
-        assert_eq!(
-            (esc.stdout.as_str(), esc.stderr.as_str(), esc.code),
-            ("", "", 130)
-        );
+        // A cancelled is never printed, only its code: Esc in the picker,
+        // or a send the core cancelled (crates/herdr-core/src/server.rs).
+        for (message, hint) in [
+            ("", ""),
+            ("send cancelled before typing", "send again if still needed"),
+        ] {
+            let cancelled = Answer::error(Kind::Cancelled, message, hint);
+            assert_eq!(
+                (
+                    cancelled.stdout.as_str(),
+                    cancelled.stderr.as_str(),
+                    cancelled.code
+                ),
+                ("", "", 130),
+                "{message}"
+            );
+        }
         let codes: Vec<(&str, i32)> = [
             Kind::Usage,
             Kind::NotFound,
@@ -2308,7 +2525,7 @@ mod tests {
         let p = dir.join("p");
         write_program(&p, "#!/bin/sh\necho ran\n");
         assert_eq!(mode(&p), 0o700);
-        let out = std::process::Command::new(&p).output().unwrap();
+        let out = command(&p).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "ran\n");
     }
 }

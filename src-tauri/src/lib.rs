@@ -425,7 +425,7 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
-        .filter(|p| hc::program_allowed(p))
+        .filter(|p| hc::program_allowed(machine, p))
 }
 
 /// Finds an executable file on PATH, skipping shell functions and aliases:
@@ -510,10 +510,11 @@ async fn ssh_hosts() -> Vec<String> {
         set.spawn(async move {
             let out = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                hc::local_command("ssh")
-                    .args(["-G", "--", &host])
-                    .stdin(std::process::Stdio::null())
-                    .output(),
+                hc::output_local(
+                    hc::local_command("ssh")
+                        .args(["-G", "--", &host])
+                        .stdin(std::process::Stdio::null()),
+                ),
             )
             .await;
             let resolved = match out {
@@ -2251,12 +2252,13 @@ async fn machine_login(machine: String) -> Result<String, String> {
         return Err("not a machine name".into());
     }
     let bin = hc::bin();
-    let run = hc::local_command("script")
-        .args(["-q", "/dev/null"])
-        .arg(&bin)
-        .args(["machine", "login", &machine])
-        .stdin(std::process::Stdio::null())
-        .output();
+    let run = hc::output_local(
+        hc::local_command("script")
+            .args(["-q", "/dev/null"])
+            .arg(&bin)
+            .args(["machine", "login", &machine])
+            .stdin(std::process::Stdio::null()),
+    );
     let out = tokio::time::timeout(std::time::Duration::from_secs(45), run)
         .await
         .map_err(|_| format!("{machine} is still asking for a login: run `herdr-core machine login {machine}` in a terminal"))?
@@ -2702,13 +2704,16 @@ mod tests {
     async fn stop_ends_what_the_process_started_too() {
         let _home = hc::fake::Home::new();
         // A launcher (sh) whose real program (sleep) runs below it.
-        let mut child = hc::local_command("sh")
-            .args(["-c", "sleep 30 & echo $! ; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Started in a group of its own: ended, sleep and all, if the test
+        // fails before STOP ends it.
+        let mut child = hc::spawn_local(
+            hc::local_command("sh")
+                .args(["-c", "sleep 30 & echo $! ; wait"])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let pid = child.id().unwrap().to_string();
-        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
         let mut kid = String::new();
         tokio::io::AsyncBufReadExt::read_line(&mut out, &mut kid)
             .await
@@ -2770,7 +2775,7 @@ mod tests {
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
         let _home = hc::fake::Home::new();
-        let mut child = hc::local_command("sleep").arg("30").spawn().unwrap();
+        let child = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
@@ -2916,10 +2921,21 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
     async fn programs_are_found_only_in_the_fake_home() {
         let home = hc::fake::Home::new();
         assert_eq!(
-            find_program(None, "sh").await,
+            find_program(None, "nice").await,
             None,
-            "the system's: not found"
+            "the system's: not on PATH"
         );
+        // Found outside the test's folders anyway (its .profile adds the
+        // system's): taken for not found.
+        if ["/usr/bin/nice", "/bin/nice"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+        {
+            home.write(".profile", "PATH=/usr/bin:/bin:$PATH");
+            assert_eq!(find_program(None, "nice").await, None, "found outside");
+        } else {
+            eprintln!("no nice in /usr/bin or /bin: the found-outside check skipped");
+        }
         let on_path = home.join("bin/claude");
         std::fs::create_dir_all(on_path.parent().unwrap()).unwrap();
         hc::fake::write_program(&on_path, "#!/bin/sh\n");
@@ -2939,6 +2955,48 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             from_profile.to_str(),
             "through the login shell"
         );
+    }
+
+    /// Another machine's programs are its own: a path there is taken as
+    /// production takes it, tests or not.
+    #[tokio::test]
+    async fn a_program_on_another_machine_is_found_where_it_is() {
+        use hc::fake::answer::Exec;
+        let herdr = hc::fake::Herdr::answering(
+            &Exec::exited(0, "SHEEPY-PATH:/home/me/.local/bin/claude\n", "").answer(),
+        );
+        assert_eq!(
+            find_program(Some("vps"), "claude").await.as_deref(),
+            Some("/home/me/.local/bin/claude")
+        );
+        assert_eq!(herdr.calls().len(), 1);
+    }
+
+    /// A stand-in machine runs its programs on this computer, so a program
+    /// it finds outside a test's folders counts as not found, as here,
+    /// whatever its `.profile` puts on PATH: no test runs a real `codex`.
+    #[tokio::test]
+    async fn a_stand_in_machine_finds_no_program_outside_the_tests_folders() {
+        let _home = hc::fake::Home::new();
+        let herdr = hc::fake::Herdr::machine("");
+        // A folder like /usr/bin: not a test's own.
+        let system = hc::PrivateDir::new_in(&std::env::temp_dir(), "sheepy-not-a-test").unwrap();
+        let ran = system.join("ran");
+        hc::fake::write_program(
+            &system.join("codex"),
+            &format!(
+                "#!/bin/sh\necho \"$0 $*\" >> {}\necho '{{\"models\": [{{\"slug\": \"the-real-codex\", \"visibility\": \"list\"}}]}}'\n",
+                hc::fake::quote(ran.to_str().unwrap())
+            ),
+        );
+        std::fs::write(
+            herdr.home().join(".profile"),
+            format!("PATH={}:$PATH\n", system.display()),
+        )
+        .unwrap();
+        assert_eq!(find_program(Some("vps"), "codex").await, None);
+        let models = codex_models(Some("vps".into())).await;
+        assert!(!ran.exists(), "it ran: {models:?}");
     }
 
     #[test]
@@ -3204,6 +3262,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn a_login_shell_whose_startup_files_reset_its_arguments_still_finds_the_program() {
+        let _home = hc::fake::Home::new();
         let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -3214,7 +3273,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         hc::fake::write_program(
             &shell,
             &format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
         );
@@ -3223,7 +3282,6 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("claude")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();
@@ -3305,6 +3363,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
 
     #[test]
     fn a_login_shell_without_whence_or_type_p_still_finds_the_program() {
+        let _home = hc::fake::Home::new();
         let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -3315,7 +3374,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
         hc::fake::write_program(
             &shell,
             &format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
         );
@@ -3324,7 +3383,6 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("codex")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();

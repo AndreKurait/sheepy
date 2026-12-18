@@ -222,6 +222,26 @@ fn runs(home: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// A python3 that can't run (macOS's own before its developer tools are
+/// in), first on the PATH of the programs herdr-core starts on `home`'s
+/// computer: it says `why` and exits 1. Its path.
+fn python3_that_fails(herdr: &Herdr, home: &Path, why: &str) -> PathBuf {
+    let python3 = home.join("first/python3");
+    std::fs::create_dir_all(python3.parent().unwrap()).unwrap();
+    fake::write_program(&python3, &format!("#!/bin/sh\necho '{why}' >&2\nexit 1\n"));
+    let path = fake::machine_env(home)
+        .into_iter()
+        .find(|(k, _)| *k == "PATH")
+        .unwrap()
+        .1;
+    herdr.terminal_path(&format!(
+        "{}:{}",
+        home.join("first").display(),
+        path.to_str().unwrap()
+    ));
+    python3
+}
+
 /// The helper's key in a `run` that started one (its `sheepy.helper` label).
 fn key_of(call: &[String]) -> String {
     call.iter()
@@ -629,11 +649,8 @@ async fn a_retry_after_it_was_continued_starts_no_second_session() {
 async fn a_retry_after_it_went_on_in_a_terminal_starts_no_second_session() {
     let home = Home::new();
     agents_in(&home);
-    fake::write_program(
-        &home.join("bin/python3"),
-        "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n",
-    );
     let herdr = Herdr::with_terminals("");
+    let python3 = python3_that_fails(&herdr, &home, "xcrun: error: invalid active developer path");
     let outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let w = home.join("w");
     let first = take_over_of(None, &outside, "claude", SID, &w).await;
@@ -643,7 +660,7 @@ async fn a_retry_after_it_went_on_in_a_terminal_starts_no_second_session() {
         format!("Claude Code (stand-in) resumed {SID}\n")
     );
     // The chat could start now: it still mustn't.
-    std::fs::remove_file(home.join("bin/python3")).unwrap();
+    std::fs::remove_file(python3).unwrap();
     let again = take_over_of(None, &outside, "claude", SID, &w).await;
     assert_eq!(
         again,
@@ -702,11 +719,12 @@ async fn without_python3_on_the_machine_it_goes_on_in_a_terminal_at_once() {
 async fn a_helper_that_ends_before_its_first_word_is_seen_at_once() {
     let home = Home::new();
     agents_in(&home);
-    fake::write_program(
-        &home.join("bin/python3"),
-        "#!/bin/sh\necho 'xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)' >&2\nexit 1\n",
-    );
     let herdr = Herdr::with_terminals("");
+    python3_that_fails(
+        &herdr,
+        &home,
+        "xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools)",
+    );
     let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
     let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
     assert_eq!(r.as_deref(), Ok("t2"), "in a terminal");

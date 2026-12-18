@@ -113,14 +113,15 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
         }
         None => {
             use tokio::io::AsyncWriteExt;
-            let mut child = hc::local_command("sh")
-                .args(["-c", SEND, "sh", key, &name])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let mut stdin = child.stdin.take().ok_or("no stdin")?;
+            let mut child = hc::spawn_local(
+                hc::local_command("sh")
+                    .args(["-c", SEND, "sh", key, &name])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stdin = child.stdin().ok_or("no stdin")?;
             stdin
                 .write_all(input.as_bytes())
                 .await

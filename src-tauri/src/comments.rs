@@ -143,12 +143,13 @@ pub async fn append(
 /// The person's name, as macOS has it for their account (`id -F`: the
 /// full name), or None when there isn't one.
 pub async fn user_name() -> Option<String> {
-    let out = hc::local_command("id")
-        .arg("-F")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
+    let out = hc::output_local(
+        hc::local_command("id")
+            .arg("-F")
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .ok()?;
     if !out.status.success() {
         return None;
     }
