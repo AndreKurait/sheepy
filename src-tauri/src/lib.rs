@@ -7250,6 +7250,24 @@ mod tests {
         }
     }
 
+    /// What a Codex has loaded besides a conversation is all its own when
+    /// each descends from it through sub-agents also loaded; one whose
+    /// parent isn't loaded, or a loop of parents, isn't. An `L` line cut
+    /// short says nothing.
+    #[test]
+    fn a_codexs_other_conversations_are_its_own_only_through_sub_agents() {
+        assert!(sub_agents_only(&[], "X"));
+        assert!(sub_agents_only(&[("W", "Z"), ("Z", "X")], "X"));
+        assert!(
+            !sub_agents_only(&[("W", "Z")], "X"),
+            "its parent not loaded"
+        );
+        assert!(!sub_agents_only(&[("A", "B"), ("B", "A")], "X"), "a loop");
+        assert!(!sub_agents_only(&[("Y", "")], "X"), "no parent");
+        let cut = "U 7\nA 90 7 codex\x1f\nF 90 /h/SID.lock\nL 90\nL x Y \n";
+        assert_eq!(held_of(cut, &[90]), [90]);
+    }
+
     /// RESUMERS lists each process with `app-server` in its command line,
     /// and reads which of them has this conversation loaded (its writer
     /// lock), on Linux and macOS: Codex's shared background server, which
