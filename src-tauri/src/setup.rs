@@ -321,12 +321,17 @@ mod tests {
         } else {
             "x86_64-unknown-linux-musl"
         };
-        assert_eq!(
-            out,
-            format!(
-                "couldn't install encontra on your computer: curl: (37) Couldn't open file {}/downloads/encontra/encontra-{target}.tar.gz",
-                home.display()
-            )
+        // Sheepy's words, curl's exit code (37: couldn't read the file) and
+        // the file; curl's own wording differs between versions ("Couldn't
+        // open file", "Could not open file").
+        let file = format!(
+            "{}/downloads/encontra/encontra-{target}.tar.gz",
+            home.display()
+        );
+        assert!(
+            out.starts_with("couldn't install encontra on your computer: curl: (37) ")
+                && out.ends_with(&file),
+            "{out}"
         );
     }
 }
