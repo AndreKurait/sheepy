@@ -163,7 +163,7 @@ function machine(t, procs = []) {
     return { code: done.status, out: done.stdout };
   };
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  return { root, home, bin, write, run, holds, noProc };
+  return { root, home, bin, env, write, run, holds, noProc };
 }
 
 const lines = (...records) => records.map((r) => JSON.stringify(r) + "\n").join("");
@@ -788,6 +788,14 @@ test("locate: a folder reached through a link is the folder", (t) => {
     const { m, paths } = newCodex(t, { logs: [["a", 3]], ...options });
     assert.deepEqual(m.run("locate", "5000001"), found(paths.a), note);
   }
+});
+
+test("locate: a Codex's start is read in ps's C words whatever the locale agents.py runs in", (t) => {
+  // Without LANG, LC_ALL or LC_CTYPE, Python starts in the C locale, which it changes from the
+  // environment: then LC_TIME (German here) names its months.
+  const { m, paths } = newCodex(t, { logs: [["a", 3]] });
+  Object.assign(m.env, { LANG: undefined, LC_ALL: undefined, LC_CTYPE: undefined });
+  assert.deepEqual(m.run("locate", "5000001"), found(paths.a));
 });
 
 test("discover: a folder lsof can't read isn't a folder", (t) => {

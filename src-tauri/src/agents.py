@@ -58,6 +58,8 @@ LSOF_LIMIT = 5
 # screen (shown before the thread starts: tui/src/lib.rs:1472, 2043;
 # startup.rs:665, 803) waits longer has none.
 NEW_SESSION_START = 30
+# The months as ps writes them in the C locale.
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 # Codex's options that take a value: codex-rs/utils/cli/src/shared_options.rs,
 # config_override.rs:26-33, tui/src/cli.rs:87, cli/src/main.rs:345, 956-970.
 # --image (-i) takes any number of files, so it isn't here: its first file is
@@ -437,12 +439,16 @@ def log_session(path):
 @once_per_run
 def started_at(pid):
     """When process `pid` started (a time.time(), to the second), or None: ps's
-    start time, in the C locale's words, not its age, which is older by the
-    time it's used."""
-    began = run("ps", "-o", "lstart=", "-p", str(pid), env=dict(os.environ, LC_ALL="C"))
+    start time, not its age, which is older by the time it's used. ps is asked
+    in the C locale's words ("Fri Dec 18 10:00:00 2026"), and they're read
+    without this Python's locale, which may name months otherwise (Python
+    takes LC_TIME from the environment when it starts in the C locale)."""
+    began = run("ps", "-o", "lstart=", "-p", str(pid), env=dict(os.environ, LC_ALL="C")).split()
     try:
-        return time.mktime(time.strptime(" ".join(began.split()), "%a %b %d %H:%M:%S %Y"))
-    except ValueError:
+        _, month, day, clock, year = began
+        hour, minute, second = (int(part) for part in clock.split(":"))
+        return time.mktime((int(year), MONTHS.index(month) + 1, int(day), hour, minute, second, 0, 0, -1))
+    except (ValueError, OverflowError):
         return None
 
 
