@@ -557,6 +557,31 @@ mod tests {
         );
     }
 
+    /// On this computer, a command lands whole in the helper's inbox in the
+    /// (fake) home, under the name command_name gave it, and nothing else
+    /// (no half-written file) is left there.
+    #[tokio::test]
+    async fn a_command_here_lands_in_the_inbox_under_home() {
+        let home = hc::fake::Home::new();
+        command(None, "abc12345", &json!({ "c": "interrupt" }))
+            .await
+            .unwrap();
+        let inbox = home.join(".sheepy/agents/abc12345/inbox");
+        let names: Vec<String> = std::fs::read_dir(&inbox)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        let [name] = names.as_slice() else {
+            panic!("one command, whole: {names:?}");
+        };
+        let sent = name.strip_suffix(".json").unwrap();
+        command_file(&[sent.to_string()]);
+        assert_eq!(
+            std::fs::read_to_string(inbox.join(name)).unwrap(),
+            r#"{"c":"interrupt"}"#
+        );
+    }
+
     #[tokio::test]
     async fn only_a_command_for_a_helpers_key_is_sent() {
         let herdr = Herdr::new("");

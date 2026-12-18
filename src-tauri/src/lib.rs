@@ -4413,6 +4413,41 @@ mod tests {
         assert_eq!(std::fs::read(saved).unwrap(), png);
     }
 
+    /// Here, the image lands in the (fake) home's `.sheepy/images`, by its
+    /// full path; nothing asks herdr-core.
+    #[tokio::test]
+    async fn a_pasted_image_is_saved_here_in_the_home_folder() {
+        use base64::Engine as _;
+        let home = hc::fake::Home::new();
+        let herdr = Herdr::new("");
+        let png = b"\x89PNG\r\n\x1a\n here";
+        let data = base64::engine::general_purpose::STANDARD.encode(png);
+        let path = save_image(None, "png".into(), data).await.unwrap();
+        let dir = home.join(".sheepy/images");
+        let name = std::path::Path::new(&path)
+            .strip_prefix(&dir)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            name.starts_with("pasted-") && name.ends_with(".png"),
+            "{name}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), png);
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
+    }
+
+    /// Here, a home where the images' folder can't be made: the reason.
+    #[tokio::test]
+    async fn a_pasted_image_that_cant_be_saved_here_says_why() {
+        let home = hc::fake::Home::new();
+        home.write(".sheepy", "a file, not a folder");
+        assert_eq!(
+            save_image(None, "png".into(), "iVBORw0K".into()).await,
+            Err("Not a directory (os error 20)".to_string())
+        );
+    }
+
     #[tokio::test]
     async fn an_image_that_cant_be_saved_or_isnt_one_says_so() {
         let herdr = Herdr::answering(
@@ -5040,6 +5075,231 @@ mod tests {
         );
         assert_eq!(herdr.calls(), vec![stopping("tw", "5150", "codex")]);
         assert_eq!(timings_kept(&app), [], "nothing was resumed");
+    }
+
+    // ---- Commands on this computer, in the fake home ----
+
+    /// An agent's settings here are its file in the home folder: read as
+    /// it is, written whole, and a file that doesn't parse isn't written.
+    #[tokio::test]
+    async fn an_agents_settings_here_are_its_file_in_the_home_folder() {
+        let home = hc::fake::Home::new();
+        let path = home.join(".claude/settings.json");
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            agent_settings_read(None, "claude".into()).await,
+            Ok(json!({ "path": path, "text": "", "exists": false }))
+        );
+        let text = "{\n  \"model\": \"opus\"\n}\n";
+        assert_eq!(
+            agent_settings_write(None, "claude".into(), text.into()).await,
+            Ok(path.to_string())
+        );
+        assert_eq!(
+            agent_settings_read(None, "claude".into()).await,
+            Ok(json!({ "path": path, "text": text, "exists": true }))
+        );
+        assert_eq!(
+            agent_settings_write(None, "claude".into(), "[1]".into()).await,
+            Err("settings.json has to be a JSON object ({ … })".to_string())
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text, "kept");
+        assert_eq!(
+            agent_settings_read(None, "kiro".into()).await,
+            Err("Sheepy doesn't edit kiro's settings".to_string())
+        );
+    }
+
+    /// A file here, by its path from the home folder: its text, size and
+    /// time; asked again with those, no text (unchanged).
+    #[tokio::test]
+    async fn a_file_here_is_read_from_the_home_folder() {
+        let home = hc::fake::Home::new();
+        let file = home.write("notes/plan.md", "# Plan\n");
+        let mtime = std::fs::metadata(&file)
+            .unwrap()
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let read = |known| read_file(None, "~/notes/plan.md".into(), known, None);
+        let full = file.to_str().unwrap();
+        assert_eq!(
+            serde_json::to_value(read(None).await.unwrap()).unwrap(),
+            json!({ "path": full, "size": 7, "mtime": mtime, "text": "# Plan\n", "data": null })
+        );
+        let known = files::Known { size: 7, mtime };
+        assert_eq!(
+            serde_json::to_value(read(Some(known)).await.unwrap()).unwrap(),
+            json!({ "path": full, "size": 7, "mtime": mtime, "text": null, "data": null })
+        );
+        assert_eq!(
+            read_file(None, "~/notes/gone.md".into(), None, None)
+                .await
+                .err(),
+            Some(format!(
+                "There's no file at {}",
+                home.join("notes/gone.md").display()
+            ))
+        );
+    }
+
+    /// A file an agent named by a relative path is looked for under the
+    /// folders it worked in, here.
+    #[tokio::test]
+    async fn a_file_written_elsewhere_is_found_in_the_folders_worked_in() {
+        let _home = hc::fake::Home::new();
+        let work = hc::fake::Folder::new();
+        let found = work.write("api/docs/plan.md", "x");
+        let empty = hc::fake::Folder::new();
+        assert_eq!(
+            find_written(
+                None,
+                vec![
+                    empty.to_str().unwrap().into(),
+                    work.to_str().unwrap().into()
+                ],
+                "docs/plan.md".into()
+            )
+            .await,
+            Ok(vec![found.to_str().unwrap().to_string()])
+        );
+        assert_eq!(
+            find_written(
+                None,
+                vec![empty.to_str().unwrap().into()],
+                "docs/plan.md".into()
+            )
+            .await,
+            Ok(vec![])
+        );
+    }
+
+    /// Comments here are appended to their file in the home's
+    /// ~/.sheepy/comments, one JSON line each.
+    #[tokio::test]
+    async fn comments_here_are_appended_to_their_file_in_the_home_folder() {
+        let home = hc::fake::Home::new();
+        let name = "0123456789abcdef.jsonl";
+        let file = home.join(".sheepy/comments").join(name);
+        let append = |records| comments_append(None, name.into(), records);
+        assert_eq!(
+            append(vec![json!({ "id": "c1", "text": "Why?" })]).await,
+            Ok(file.display().to_string())
+        );
+        assert_eq!(
+            append(vec![json!({ "id": "c2", "text": "Fixed" })]).await,
+            Ok(file.display().to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "{\"id\":\"c1\",\"text\":\"Why?\"}\n{\"id\":\"c2\",\"text\":\"Fixed\"}\n"
+        );
+        assert_eq!(
+            comments_append(None, "../x.jsonl".into(), vec![json!({})]).await,
+            Err("../x.jsonl isn't a comments file's name".to_string())
+        );
+    }
+
+    /// The setup screen's facts about this computer: herdr-core's version
+    /// (the stand-in's), and only the programs in the fake home.
+    #[tokio::test]
+    async fn the_setup_screen_sees_what_this_computer_has() {
+        let home = hc::fake::Home::new();
+        let claude = home.join("bin/claude");
+        std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
+        hc::fake::write_program(&claude, "#!/bin/sh\n");
+        let herdr = Herdr::answering(&Answer {
+            stdout: "herdr-core 0.1.21\n".into(),
+            stderr: String::new(),
+            code: 0,
+        });
+        assert_eq!(
+            setup_status().await,
+            json!({
+                "herdr_core": { "installed": true, "version": "herdr-core 0.1.21" },
+                "encontra": { "installed": false, "path": null },
+                "claude": claude.to_str().unwrap(),
+                "codex": null,
+                "arch": std::env::consts::ARCH,
+            })
+        );
+        assert_eq!(herdr.calls(), calls(&[&["--version"]]));
+    }
+
+    /// encontra already on a machine (a stand-in one, whose home has it):
+    /// nothing to do.
+    #[tokio::test]
+    async fn encontra_already_on_a_machine_is_left_as_it_is() {
+        let herdr = Herdr::machine("");
+        let encontra = herdr.home().join(".local/bin/encontra");
+        std::fs::create_dir_all(encontra.parent().unwrap()).unwrap();
+        hc::fake::write_program(&encontra, "#!/bin/sh\n[ \"$1\" = stats ]\n");
+        assert_eq!(ensure_encontra(Some("vps".into())).await, Ok(None));
+        assert_eq!(herdr.calls().len(), 1, "one look");
+    }
+
+    /// A new Codex session here with no folder starts in the (fake) home.
+    #[tokio::test]
+    async fn a_new_session_here_without_a_folder_starts_in_the_home_folder() {
+        let home = hc::fake::Home::new();
+        let codex = home.join("bin/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        hc::fake::write_program(&codex, "#!/bin/sh\n");
+        let herdr = core_answering(&[(r#""run "*"#, started_as("t2"))]);
+        let r = start_session(
+            &mut timing::Clock::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("codex".into()),
+            Some(false),
+            None,
+        )
+        .await;
+        assert_eq!(r, Ok("t2".to_string()));
+        assert_eq!(
+            herdr.calls(),
+            [argv(&[
+                "run",
+                "--bg",
+                "--json",
+                "--no-parent",
+                "--keep",
+                "--cwd",
+                home.to_str().unwrap(),
+                "--",
+                codex.to_str().unwrap(),
+            ])]
+        );
+    }
+
+    /// The hosts a new session can go to: the fake home's ssh config's,
+    /// without git servers. Without ssh here (`ssh -G` can't run), a git
+    /// server is known by its name only.
+    #[tokio::test]
+    async fn ssh_hosts_are_the_configs_without_git_servers() {
+        let home = hc::fake::Home::new();
+        home.write(
+            ".ssh/config",
+            "Host devdesk\n  HostName devdesk.example.com\n  User me\nHost github.com\n  User git\nHost code\n  HostName gitlab.example.com\n",
+        );
+        let ssh = ["/usr/bin/ssh"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists());
+        assert_eq!(
+            ssh_hosts().await,
+            if ssh {
+                vec!["devdesk"]
+            } else {
+                vec!["code", "devdesk"]
+            },
+            "github.com by its name; code by its HostName, which ssh -G gives"
+        );
     }
 
     // ---- Commands that hand a machine's question to another module ----

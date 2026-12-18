@@ -745,6 +745,33 @@ mod tests {
         );
     }
 
+    /// The bottom panel's shell here starts in the (fake) home when it's
+    /// given no folder, or one that isn't there, with only that home's
+    /// environment and the terminal's own variables.
+    #[tokio::test]
+    async fn a_shell_here_starts_in_the_home_folder() {
+        let home = hc::fake::Home::new();
+        let herdr = hc::fake::Herdr::new("");
+        for cwd in [None, Some("/no/such/folder".to_string())] {
+            let cmd = shell_command(None, cwd).await.unwrap();
+            assert_eq!(cmd.get_argv()[1], std::ffi::OsString::from("-l"));
+            assert_eq!(cmd.get_cwd(), Some(&home.as_os_str().to_owned()));
+            assert_eq!(cmd.get_env("HOME"), Some(home.as_os_str()));
+            assert_eq!(cmd.get_env("TERM"), Some("xterm-256color".as_ref()));
+            assert_eq!(cmd.get_env("COLORTERM"), Some("truecolor".as_ref()));
+        }
+        let folder = hc::fake::Folder::new();
+        let cmd = shell_command(None, folder.to_str().map(String::from))
+            .await
+            .unwrap();
+        assert_eq!(cmd.get_cwd(), Some(&folder.as_os_str().to_owned()));
+        assert_eq!(
+            herdr.calls(),
+            Vec::<Vec<String>>::new(),
+            "herdr-core isn't asked"
+        );
+    }
+
     /// A program run in a pseudo-terminal the way a view runs hc attach:
     /// its output comes back, what's written reaches it.
     #[test]
