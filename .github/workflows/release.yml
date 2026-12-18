@@ -34,11 +34,12 @@ on:
 permissions:
   contents: write
 concurrency:
-  # Main keeps the queue every older copy of this file uses, so a run of an
-  # older copy and main's run never publish at once (the second would
-  # replace the first's files). Other branches get their own queue, so a run
-  # started there (and stopped by the version step) can't take the place of
-  # a release waiting on main.
+  # Main keeps the queue name older copies of this file use (every copy
+  # since 9b21e3f; the first one, in v0.1.0 and v0.2.0, has no queue), so a
+  # run of one of those and main's run don't publish at once: the second
+  # would replace the first's files. A run of this copy on another branch
+  # gets its own queue, so it can't take the place of a release waiting on
+  # main; a run of an older copy on an older branch still can.
   group: ${{ github.ref == 'refs/heads/main' && 'release' || format('release-{0}', github.ref) }}
   cancel-in-progress: false
 jobs:

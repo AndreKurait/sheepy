@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -60,8 +60,9 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", t
     const bin = join(dir, "bin");
     mkdirSync(bin);
     // `gh release view --json tagName -q .tagName`: the latest release's tag, or a failure when there's none.
+    // It records each question, so a test can tell a changed question from "no release yet".
     const asked = '"$*" = "release view --repo o/r --json tagName -q .tagName"';
-    writeFileSync(join(bin, "gh"), `#!/bin/sh\n[ ${asked} ] || { echo "unexpected gh $*" >&2; exit 2; }\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\n[ ${asked} ] || exit 2\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
     mkdirSync(join(dir, "src-tauri"));
     writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: base }));
     // No system or user git config, so the machine's settings can't change the result.
@@ -78,7 +79,8 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", t
     const script = release.jobs.version.steps.find((s) => s.id === "v").run;
     const env = { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, GITHUB_REF: ref, GITHUB_REPOSITORY: "o/r", GITHUB_OUTPUT: output };
     const r = spawnSync("bash", ["-c", script], { cwd: dir, env, encoding: "utf8" });
-    return { status: r.status, log: r.stdout + r.stderr, outputs: readFileSync(output, "utf8") };
+    const calls = existsSync(join(dir, "gh-calls")) ? readFileSync(join(dir, "gh-calls"), "utf8") : "";
+    return { status: r.status, log: r.stdout + r.stderr, outputs: readFileSync(output, "utf8"), calls };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -92,6 +94,7 @@ test("a run started anywhere but main stops before it decides a version", () => 
     assert.equal(r.status, 1, ref);
     assert.match(r.log, new RegExp(`Releases are built from main only, not ${ref}\\.`));
     assert.equal(r.outputs, "", `${ref}: no tag or version is handed on`);
+    assert.equal(r.calls, "", `${ref}: it stops before asking GitHub anything`);
   }
 });
 
@@ -108,6 +111,7 @@ test("on main: the next version, or nothing when main hasn't changed since the l
     const r = versionStep("refs/heads/main", given);
     assert.equal(r.status, 0, `${why}: ${r.log}`);
     assert.equal(r.outputs, outputs(want), why);
+    assert.equal(r.calls, "release view --repo o/r --json tagName -q .tagName\n", `${why}: asks for the latest release, once`);
   }
 });
 
