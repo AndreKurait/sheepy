@@ -895,12 +895,21 @@ async fn restart_timed(
                 .collect()
         })
         .unwrap_or_default();
-    // Before anything ends: a refusal then leaves it running as it was.
+    // Before anything ends: a refusal then leaves it running as it was. A
+    // Codex started again as it was rejoins the conversation Codex's
+    // shared background server runs; with another model or effort it
+    // would meet the server's hold on it (pr-79-round10.md, defect 2).
+    let served = if flags.is_empty() {
+        IfServed::Rejoin
+    } else {
+        IfServed::Refuse
+    };
     nothing_else_runs(
         machine.as_deref(),
         &session,
         &own_processes(&t),
-        &LEFT_AS_IT_WAS,
+        &LEFT_IN_ITS_TERMINAL,
+        served,
     )
     .await?;
     clock.step("look");
@@ -1005,6 +1014,115 @@ async fn fork_timed(
     Ok(new)
 }
 
+/// Codex's options before a subcommand that take the next word as their
+/// value (codex-rs at rust-v0.179.0: utils/cli/src/shared_options.rs,
+/// config_override.rs and cloud_options.rs; cli/src/main.rs:1008-1030,
+/// `--enable`, `--disable`, `--remote` and `--remote-auth-token-env`),
+/// between spaces: for `codex_first_word`, and the shell's `app_servers`
+/// (`process_tools`).
+macro_rules! codex_options_with_value {
+    () => {
+        "--enable --disable --remote --remote-auth-token-env -c --config -i --image -m --model \
+         --local-provider -p --profile -s --sandbox -a --ask-for-approval -C --cd --add-dir --env"
+    };
+}
+
+/// Options of node and bun that take the next word as their value, so it
+/// isn't the entry point (`node --require /x/hook.js /x/claude.js`). From
+/// `node --help` (22) and `bun --help` (1.2): bun's `-c` is `--config`,
+/// node's (`--check`) takes none and runs nothing either way. Between
+/// spaces: for `program_at`, and the shell's `app_servers`
+/// (`process_tools`).
+macro_rules! runtime_options_with_value {
+    () => {
+        "-r --require --import --loader --experimental-loader --max-old-space-size --stack-size \
+         --title --inspect-port -C --conditions --env-file --env-file-if-exists --input-type \
+         --watch-path --disable-warning --redirect-warnings --preload --cwd -c --config -d \
+         --define -l"
+    };
+}
+
+/// Shell functions for scripts that read processes (STOP, RESUMERS).
+///
+/// `argv <args>`: a macOS command line, as ps joins its words with spaces,
+/// split again (\037 between them). Its program comes first; a path to it
+/// may hold spaces of its own (an app's folder), so it's the shortest start
+/// of the line that is a file, and else its first word.
+///
+/// `app_servers`: the Codex app-servers among the processes of the `A <pid>
+/// <uid> <argv>` lines on stdin (argv split by \037, else at spaces), each
+/// once, as `codex_first_word` and `codex_shared_server` tell them: `<pid>
+/// <uid> shared` for Codex's shared background server, `<pid> <uid> other`
+/// for another (an editor's, the desktop app's, Sheepy's chats'). That is
+/// Codex's own program, or node or bun running it, with `app-server` the
+/// first word past Codex's options.
+macro_rules! process_tools {
+    () => {
+        concat!(
+            "codex_takes='",
+            codex_options_with_value!(),
+            "'\nruntime_takes='",
+            runtime_options_with_value!(),
+            "'\n",
+            r#"argv() {
+  prog=${1%% *}
+  case $1 in /*)
+    part= left=$1
+    while [ -n "$left" ]; do
+      case $left in
+      *' '*) part=$part${left%% *}; left=${left#* } ;;
+      *) part=$part$left; left= ;;
+      esac
+      [ -f "$part" ] && { prog=$part; break; }
+      part="$part "
+    done ;;
+  esac
+  printf '%s\037' "$prog"
+  printf '%s' "${1#"$prog"}" | tr ' ' '\037'
+}
+app_servers() {
+  awk -v codex_takes="$codex_takes" -v runtime_takes="$runtime_takes" '
+  function name(w) { sub(/.*\//, "", w); w = tolower(w); sub(/\.(js|mjs|cjs)$/, "", w); return w }
+  BEGIN {
+    us = sprintf("%c", 31)
+    k = split(codex_takes, t, " "); for (i = 1; i <= k; i++) ctakes[t[i]] = 1
+    k = split(runtime_takes, t, " "); for (i = 1; i <= k; i++) rtakes[t[i]] = 1
+  }
+  /^A / {
+    line = substr($0, 3)
+    pid = line; sub(/ .*/, "", pid); line = substr(line, length(pid) + 2)
+    uid = line; sub(/ .*/, "", uid); line = substr(line, length(uid) + 2)
+    k = index(line, us) ? split(line, part, us) : split(line, part)
+    n = 0
+    for (i = 1; i <= k; i++) if (part[i] != "") w[++n] = part[i]
+    if (n == 0) next
+    at = 1; rt = name(w[1])
+    if (rt == "node" || rt == "nodejs" || rt == "bun") {
+      for (at = 2; at <= n; at++) {
+        if (w[at] in rtakes) { at++; continue }
+        if (w[at] !~ /^-/ && w[at] != "run") break
+      }
+      if (at > n) next
+      if (rt == "bun" && w[at] !~ /\// && w[at] !~ /\.(js|mjs|cjs)$/) next
+    }
+    p = name(w[at])
+    if (p != "codex" && p !~ /^codex-(x86_64|aarch64)-/) next
+    for (i = at + 1; i <= n; i++) {
+      if (w[i] in ctakes) { i++; continue }
+      if (w[i] !~ /^-/) break
+    }
+    if (i > n || w[i] != "app-server") next
+    kind = "other"
+    for (i = 1; i <= n; i++)
+      if (w[i] == "--managed-daemon" || (w[i] == "--listen" && i < n && index(w[i + 1], "unix://") == 1)) kind = "shared"
+    if (!seen[pid]++) print pid, uid, kind
+  }'
+}
+"#
+        )
+    };
+}
+
 /// Where STOP reads a Linux machine's processes (`$proc`): its /proc. In
 /// tests, a folder of links made for this run to just the processes the
 /// test itself started (the test binary's descendants, as the harness's
@@ -1047,10 +1165,18 @@ for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 /// there (or a ps that lists nothing for it) is. $3, when given, is the
 /// start time (/proc/<pid>/stat field 22) the look for copies saw it with:
 /// another start is another process that got the pid since (exit 3).
+/// Never Codex's shared background server (`app_servers`), nor anything
+/// below it, whichever move ends a process it's under: it runs other
+/// terminals' conversations, and the terminal `codex` that started it is
+/// its parent (codex-rs at rust-v0.179.0:
+/// app-server-daemon/src/backend/pid_start.rs:130-241, a `setsid` and no
+/// second fork; pr-79-round10.md, defect 1).
 /// Exit 0: stopped (or already gone); 3: it's something else now; 4:
-/// something still runs; 5: its processes can't be read.
+/// something still runs; 5: its processes can't be read; 6: it's Codex's
+/// shared background server.
 const STOP: &str = concat!(
     stop_root!(),
+    process_tools!(),
     r#"pid=$1 want=$2 started=${3-}
 if [ "$(uname -s)" = Linux ]; then
   [ -r "$proc/self/stat" ] || { echo "/proc can't be read" >&2; exit 5; }
@@ -1071,17 +1197,32 @@ if [ "$(uname -s)" = Linux ]; then
   tree=$(printf '%s\n' "$proc"/[0-9]*/stat | xargs cat 2>/dev/null)
   [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
   tree=$(printf '%s\n' "$tree" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/\1 \2/p')
+  found=$(printf '%s\n' "$proc"/[0-9]*/cmdline | xargs grep -lF -- app-server 2>/dev/null)
+  [ $? -lt 124 ] || { echo "/proc can't be read" >&2; exit 5; }
+  servers=$(printf '%s\n' "$found" | sed -n 's|^.*/\([0-9]*\)/cmdline$|\1|p' | while read -r p; do
+    printf 'A %s - %s\n' "$p" "$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline")"
+  done | app_servers)
   alive() { if s=$(statline "$1"); then [ "${s%% *}" != Z ]; else [ -d "$proc/$1" ]; fi; }
 else
   ps -o pid= -p $$ > /dev/null 2>&1 || { echo "ps can't list processes" >&2; exit 5; }
   a=$(ps -o args= -p "$pid" 2>/dev/null) || { echo gone; exit 0; }
-  tree=$(ps -A -o pid= -o ppid=) || { echo "ps can't list processes" >&2; exit 5; }
+  listed=$(ps -ww -A -o pid= -o ppid= -o args=) || { echo "ps can't list processes" >&2; exit 5; }
+  tree=$(printf '%s\n' "$listed" | awk '{ print $1, $2 }')
+  servers=$(printf '%s\n' "$listed" | grep -F -- app-server | while read -r p _ args; do
+    printf 'A %s - %s\n' "$p" "$(argv "$args")"
+  done | app_servers)
   alive() { kill -0 "$1" 2>/dev/null && case "$(ps -o stat= -p "$1" 2>/dev/null)" in Z*) false ;; *) true ;; esac; }
 fi
 case "$a" in *"$want"*) ;; *) echo "not $want"; exit 3 ;; esac
+# Codex's shared background servers: never signalled, nor what's below one.
+servers=" $(printf '%s\n' "$servers" | awk '$3 == "shared" { printf "%s ", $1 }')"
+case $servers in *" $pid "*)
+  echo "process $pid is Codex's shared background server, which runs other conversations too" >&2
+  exit 6 ;;
+esac
 all=$pid; next=$pid
 while [ -n "$next" ]; do
-  kids=$(printf '%s\n' "$tree" | awk -v want=" $next " 'index(want, " " $2 " ") { print $1 }' | tr '\n' ' ')
+  kids=$(printf '%s\n' "$tree" | awk -v want=" $next " -v servers="$servers" 'index(want, " " $2 " ") && !index(servers, " " $1 " ") { print $1 }' | tr '\n' ' ')
   all="$all $kids"; next=$(echo $kids)
 done
 any() { for p in $all; do alive "$p" && return 0; done; return 1; }
@@ -1457,8 +1598,9 @@ struct TakingOver {
 /// The look's sighting of `pid` running the conversation as `agent`
 /// (`Copies::held`), before a move ends it; else nothing ends, and the
 /// person reads why: a Codex that runs other conversations too
-/// (`Copies::busy`), or one whose conversation Codex's shared background
-/// server runs (`Copies::served`); else that Sheepy can't confirm it (the
+/// (`Copies::busy`), or work it can't tie to one (`Copies::untied`), or
+/// one whose conversation Codex's shared background server runs
+/// (`Copies::served`); else that Sheepy can't confirm it (the
 /// pid may have been given to another program since the window saw it, or
 /// the agent gone on with another conversation). With what `then` left,
 /// and the way on, which looking again isn't.
@@ -1487,6 +1629,14 @@ fn still_runs_it<'a>(
                      {way}.",
                     then.left
                 )
+            } else if codex && copies.untied.contains(&pid) {
+                format!(
+                    "Process {pid} on {place} has Codex work besides this conversation that \
+                     Sheepy can't tie to it yet (a sub-agent still starting, or a conversation \
+                     /new started there), so Sheepy can't end just this one, and {}: {} in a \
+                     moment, or {way}.",
+                    then.left, then.again
+                )
             } else if codex && copies.served {
                 in_codex_server(machine, then)
             } else {
@@ -1501,17 +1651,16 @@ fn still_runs_it<'a>(
 
 /// Why a move stopped short of a conversation that Codex's shared
 /// background server runs (`Elsewhere::CodexServer`), and the way on:
-/// quit it in its terminal; the server lets go of it a minute after its
-/// last terminal left it, or after the turn it runs ends, whichever is
-/// later (codex-rs at rust-v0.179.0: thread_unload_delay, 60 s by default,
-/// core/src/config/mod.rs:4487-4488; the timer,
-/// app-server/src/request_processors/thread_lifecycle.rs:75-91).
+/// quit it in its terminal, wait, then what `then` says; the server lets go
+/// of it a minute after its last terminal left it, or after the turn it
+/// runs ends, whichever is later (codex-rs at rust-v0.179.0:
+/// thread_unload_delay, 60 s by default, core/src/config/mod.rs:4487-4488;
+/// the timer, app-server/src/request_processors/thread_lifecycle.rs:75-91).
 fn in_codex_server(machine: Option<&str>, then: &Then) -> String {
     let quit = match then.after_quit {
         Some(next) => format!(
-            "quit it in its terminal (/quit), then {next}. Codex lets go of it a minute after \
-             it's quit, or after the answer it's writing ends, so if it still has it, try \
-             again in a minute"
+            "quit it in its terminal (/quit), wait about a minute (Codex lets go of it a \
+             minute after it's quit, or once the answer it's writing ends), then {next}"
         ),
         None => "quit it in its terminal (/quit)".into(),
     };
@@ -1567,12 +1716,22 @@ const TAKING_OVER: Then = Then {
     after_quit: Some("resume it from Archived (⌘⇧F)"),
 };
 
-/// A move that would end a copy of it to start it again, before it ends
-/// anything.
+/// A chat's move that would end it to start it again (Open in terminal, a
+/// helper's restart), before it ends anything.
 const LEFT_AS_IT_WAS: Then = Then {
     left: "it was left running as it was",
     again: "try again",
     after_quit: Some("try again"),
+};
+
+/// A move of a terminal's agent that would end it to start it again
+/// (Restart, Back to Sheepy's chat), before it ends anything. Once it's
+/// quit in that terminal the move can't be tried again, but the
+/// conversation can be resumed (pr-79-round10.md, defect 2).
+const LEFT_IN_ITS_TERMINAL: Then = Then {
+    left: "it was left running as it was",
+    again: "try again",
+    after_quit: Some("resume it from Archived (⌘⇧F)"),
 };
 
 /// Ending a second copy outside Sheepy (`end_outside`), before it ends it.
@@ -1979,22 +2138,25 @@ macro_rules! proc_root {
 /// 484-487).
 ///
 /// Lines: `U <uid>`, this account's; `R <pid> <record>`, each record of it;
-/// `A <pid> <uid> <argv>` for each process with the id or a record (Linux:
-/// argv split by \037). Linux: `S <stat>` (/proc/<pid>/stat) for each of
-/// those; macOS: none, but its arguments split again (`argv`) and `O <pid>`
-/// for each whose record it wrote itself (`own`). With `$2` (a process to
-/// leave out), also `P <pid> <ppid>` for every process, which `copies_in`
-/// follows to leave out the ones under it. For each process named (`$3`),
-/// and each with `app-server` in its command line (Codex's shared
-/// background server, `codex_shared_server`, and others), its Codex writer
-/// locks (`locks`): `F <pid> <path>` for this conversation's; for those
-/// named, `L <pid> <id> <parent>` for each other conversation's. Exit 3:
-/// its processes couldn't be read; 4: xargs, which reads them on Linux,
-/// isn't installed.
+/// `A <pid> <uid> <argv>` for each process with the id, a record or
+/// `app-server` in its command line (Linux: argv split by \037). Linux:
+/// `S <stat>` (/proc/<pid>/stat) for each of those; macOS: none, but its
+/// arguments split again (`argv`) and `O <pid>` for each whose record it
+/// wrote itself (`own`). With `$2` (a process to leave out), also `P <pid>
+/// <ppid>` for every process, which `copies_in` follows to leave out the
+/// ones under it. For each process named (`$3`), and each Codex app-server
+/// of this account's (`app_servers`: Codex's shared background server, an
+/// editor's, the desktop app's), its Codex writer locks (`locks`): `F <pid>
+/// <path>` for this conversation's; for those named, `L <pid> <id>
+/// <parent>` for each other conversation's. Only those are read: on macOS
+/// with one lsof for them all (pr-79-round10.md, defect 3). Exit 3: its
+/// processes couldn't be read; 4: xargs, which reads them on Linux, isn't
+/// installed.
 const RESUMERS: &str = concat!(
     "proc=",
     proc_root!(),
     "\n",
+    process_tools!(),
     r#"sid=$1 tree=$2 named=${3-}
 me=$(id -u) || exit 3
 printf 'U %s\n' "$me"
@@ -2019,27 +2181,37 @@ record() {
 # log is first written until it lets go of it, named by the conversation's
 # id, which the new log of an edited prompt keeps (codex-rs at
 # rust-v0.179.0: rollout/src/writer_lock.rs:81-101,
-# thread-store/src/local/live_writer.rs:72-100). F <pid> <path> for this
+# thread-store/src/local/live_writer.rs:72-100). Any other file there
+# (.coordination.lock, which Codex takes around a lock's changes) is no
+# conversation's (pr-79-round10.md, defect 5). F <pid> <path> for this
 # conversation's. With $2, L <pid> <id> <parent> for each other's, with
 # the conversation it's a sub-agent of (session_meta's parent_thread_id,
 # protocol/src/protocol.rs:3648) as the first line of its log says, if
-# the process has that log open; else no parent.
+# the process has that log open: `-` for none, a conversation of its own;
+# `?` when its log isn't open (not written yet: a sub-agent starting, a
+# conversation /new started).
 locks() {
   files=$(sed 's/ (deleted)$//')
   printf '%s\n' "$files" | while read -r t; do
     case $t in */thread-writer-locks/*.lock) ;; *) continue ;; esac
     id=${t##*/}; id=${id%.lock}
+    case $id in ''|*[!0-9A-Za-z-]*) continue ;; esac
     [ "$id" = "$sid" ] && { printf 'F %s %s\n' "$1" "$t"; continue; }
     [ -n "${2-}" ] || continue
-    case $id in ''|*[!0-9A-Za-z-]*) id=- ;; esac
     # Its log: rollout-<time>-<id>.jsonl, or after an edited prompt
     # rollout-<time>-<id>_<rollout>.jsonl (rollout/src/rollout_file_name.rs).
     log=$(printf '%s\n' "$files" | grep -e "/rollout-[^/]*-$id\.jsonl\$" -e "/rollout-[^/]*-${id}_[^/]*\.jsonl\$" | sed -n 1p)
-    parent=
-    [ -f "$log" ] && parent=$(head -n 1 "$log" 2>/dev/null | sed -n 's/.*"parent_thread_id":"\([0-9A-Za-z-]*\)".*/\1/p')
+    parent='?'
+    if [ -f "$log" ]; then
+      parent=$(head -n 1 "$log" 2>/dev/null | sed -n 's/.*"parent_thread_id":"\([0-9A-Za-z-]*\)".*/\1/p')
+      parent=${parent:--}
+    fi
     printf 'L %s %s %s\n' "$1" "$id" "$parent"
   done
 }
+# This account's Codex app-servers among the processes of the A lines on
+# stdin (`app_servers`).
+mine() { app_servers | awk -v me="$me" '$2 == me { print $1 }'; }
 case $(uname -s) in
 Linux)
   set -- "$proc"/[0-9]*/stat
@@ -2054,46 +2226,25 @@ Linux)
     [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
     printf '%s\n' "$stats" | sed -n 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/P \1 \2/p'
   fi
-  hits=$(each cmdline grep -lF -- "$sid")
+  hits=$(each cmdline grep -lF -e "$sid" -e app-server)
   [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
   hits=$(printf '%s\n' "$hits" | sed 's|/cmdline$||; s|.*/||')
-  servers=$(each cmdline grep -lF -- app-server)
-  [ $? -lt 124 ] || { echo "$proc can't be read" >&2; exit 3; }
-  servers=$(printf '%s\n' "$servers" | sed 's|/cmdline$||; s|.*/||')
-  for p in $recs $hits $named $servers; do
+  seen=$(for p in $recs $hits $named; do
     a=$(tr '\000\n' '\037 ' 2>/dev/null < "$proc/$p/cmdline") || continue
     s=$(cat "$proc/$p/stat" 2>/dev/null) || continue
     u=$(sed -n 's/^Uid:[[:space:]]*\([0-9]*\).*/\1/p' "$proc/$p/status" 2>/dev/null)
     printf 'S %s\n' "$s"
     printf 'A %s %s %s\n' "$p" "$u" "$a"
     record "$p"
-  done
+  done)
+  [ -z "$seen" ] || printf '%s\n' "$seen"
+  servers=$(printf '%s\n' "$seen" | mine)
   opened() { ls -l "$proc/$1/fd" 2>/dev/null | sed -n 's/.* -> //p'; }
   for p in $named; do opened "$p" | locks "$p" others; done
   for p in $servers; do opened "$p" | locks "$p"; done ;;
 *)
   all=$(ps -ww -A -o pid= -o ppid= -o uid= -o args=) || exit 3
   [ -z "$tree" ] || printf '%s\n' "$all" | sed -n 's/^ *\([0-9]*\) *\([0-9]*\) .*/P \1 \2/p'
-  # Command line $1, as ps joins its words with spaces, split again (\037
-  # between them). Its program comes first; a path to it may hold spaces of
-  # its own (an app's folder), so it's the shortest start of the line that
-  # is a file, and else its first word.
-  argv() {
-    prog=${1%% *}
-    case $1 in /*)
-      part= left=$1
-      while [ -n "$left" ]; do
-        case $left in
-        *' '*) part=$part${left%% *}; left=${left#* } ;;
-        *) part=$part$left; left= ;;
-        esac
-        [ -f "$part" ] && { prog=$part; break; }
-        part="$part "
-      done ;;
-    esac
-    printf '%s\037' "$prog"
-    printf '%s' "${1#"$prog"}" | tr ' ' '\037'
-  }
   # Whether process $1's record was written since it started, so by that
   # process: a pid used again leaves only an older one. Its age is ps's
   # etime, [[dd-]hh:]mm:ss, in whole seconds, and the time is read after
@@ -2113,26 +2264,31 @@ Linux)
     case $at in ''|*[!0-9]*) return 1 ;; esac
     [ "$up" -gt $((now - at)) ]
   }
-  # The files process $1 has open, as lsof names them, given 5 s (lsof
-  # can hang on a mount that doesn't answer): then none.
+  # The files the processes $@ have open, as lsof names them (`p<pid>`
+  # before each one's), with one lsof for them all, given 5 s (lsof can
+  # hang on a mount that doesn't answer): then none.
   opened() {
-    lsof -w -n -P -p "$1" -Fn 2>/dev/null & l=$!
+    [ $# -gt 0 ] || return 0
+    lsof -w -n -P -p "$(echo "$@" | tr ' ' ,)" -Fn 2>/dev/null & l=$!
     (sleep 5; kill "$l") > /dev/null 2>&1 & w=$!
     wait "$l"
     kill "$w" 2>/dev/null
   }
+  # Of those, process $1's.
+  of() { printf '%s\n' "$open" | awk -v p="p$1" '/^p/ { on = ($0 == p); next } on && /^n/ { print substr($0, 2) }'; }
   pids() { printf '%s\n' "$all" | grep -F -- "$1" | sed 's/^ *\([0-9]*\).*/\1/'; }
-  hits=$(pids "$sid")
-  servers=$(pids app-server)
-  for p in $hits $recs $named $servers; do
+  seen=$(for p in $(pids "$sid") $recs $named $(pids app-server); do
     printf '%s\n' "$all" | grep "^ *$p " | while read -r _ _ u a; do
       printf 'A %s %s %s\n' "$p" "$u" "$(argv "$a")"
     done
     record "$p"
     own "$p" && printf 'O %s\n' "$p"
-  done
-  for p in $named; do opened "$p" | sed -n 's/^n//p' | locks "$p" others; done
-  for p in $servers; do opened "$p" | sed -n 's/^n//p' | locks "$p"; done ;;
+  done)
+  [ -z "$seen" ] || printf '%s\n' "$seen"
+  servers=$(printf '%s\n' "$seen" | mine)
+  open=$(opened $named $servers)
+  for p in $named; do of "$p" | locks "$p" others; done
+  for p in $servers; do of "$p" | locks "$p"; done ;;
 esac
 exit 0"#
 );
@@ -2166,7 +2322,9 @@ async fn look_for_copies(
 /// What a look for other copies found (`look_for_copies`).
 #[derive(Debug, PartialEq, Eq)]
 struct Copies {
-    /// The lowest pid of another copy, if any.
+    /// The lowest pid of another copy, if any: an agent that runs it, or a
+    /// Codex app-server of this account's with it loaded (an editor's, the
+    /// desktop app's; pr-79-round10.md, defect 4) but the shared server.
     found: Option<u64>,
     /// Whether Codex's shared background server (`codex_shared_server`)
     /// has the conversation loaded (its writer lock): the server runs it,
@@ -2182,6 +2340,10 @@ struct Copies {
     /// another conversation loaded too that isn't one of its sub-agents
     /// (after /new or /resume in it): ending one would end that too.
     busy: Vec<u64>,
+    /// Those of `except`, interactive Codex with it loaded, that have
+    /// other work loaded too that Sheepy can't tie to it or to another
+    /// conversation (`Besides::Untied`; pr-79-round10.md, defect 7).
+    untied: Vec<u64>,
 }
 
 impl Copies {
@@ -2327,16 +2489,19 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
     // was left by another (pr-79-round9.md, defect 4).
     let trusted =
         |pid: u64| record_of(pid).filter(|_| started(&pid).is_some() || own.contains(&pid));
+    // A Codex app-server's that has it loaded, the shared server's aside,
+    // runs it too.
     let runs: Vec<u64> = agents
         .iter()
-        .filter(|&&(pid, _, resumes_it, _)| runs_it(pid, resumes_it))
+        .filter(|&&(pid, _, resumes_it, _)| {
+            runs_it(pid, resumes_it) || (locks.contains(&pid) && !servers.contains(&pid))
+        })
         .map(|&(pid, ..)| pid)
         .collect();
-    // An interactive Codex with it loaded, and what else it has loaded
-    // that isn't its own sub-agents'.
+    // An interactive Codex with it loaded, and what else it has loaded.
     let loaded = |pid: u64, interactive: bool| interactive && locks.contains(&pid);
-    let alone =
-        |pid: u64| sub_agents_only(others.get(&pid).map_or(&[][..], Vec::as_slice), session);
+    let besides = |pid: u64| besides(others.get(&pid).map_or(&[][..], Vec::as_slice), session);
+    let alone = |pid: u64| besides(pid) == Besides::SubAgents;
     let held = except
         .iter()
         .filter_map(|&e| {
@@ -2354,15 +2519,22 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
             })
         })
         .collect();
-    let busy = except
-        .iter()
-        .copied()
-        .filter(|&e| {
-            agents.iter().any(|&(pid, agent, _, interactive)| {
-                pid == e && agent == Agent::Codex && loaded(pid, interactive) && !alone(pid)
+    // Those of `except` that have it loaded with `what` besides.
+    let loaded_with = |what: Besides| -> Vec<u64> {
+        except
+            .iter()
+            .copied()
+            .filter(|&e| {
+                agents.iter().any(|&(pid, agent, _, interactive)| {
+                    pid == e
+                        && agent == Agent::Codex
+                        && loaded(pid, interactive)
+                        && besides(pid) == what
+                })
             })
-        })
-        .collect();
+            .collect()
+    };
+    let (busy, untied) = (loaded_with(Besides::Others), loaded_with(Besides::Untied));
     let served = servers.iter().any(|pid| locks.contains(pid));
     // Whether `p` is `of` or below it, at most 64 levels.
     let under = |mut p: u64, of: u64| {
@@ -2400,25 +2572,48 @@ fn copies_in(listing: &str, session: &str, except: &[u64]) -> Copies {
         left_out,
         held,
         busy,
+        untied,
     }
 }
 
-/// Whether every conversation in `others` (each with the one it's a
-/// sub-agent of, or "") descends from conversation `session`, through
-/// sub-agents of sub-agents among them: what a Codex runs for it.
-fn sub_agents_only(others: &[(&str, &str)], session: &str) -> bool {
-    others.iter().all(|&(id, _)| {
+/// What a Codex has loaded besides a conversation (`besides`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Besides {
+    /// Nothing but its sub-agents, and theirs: what it runs for it.
+    SubAgents,
+    /// Another conversation of its own (after /new or /resume in it).
+    Others,
+    /// Work Sheepy can't tie to it or to another: a conversation whose log
+    /// isn't open yet (a sub-agent starting, one /new started), or whose
+    /// parent isn't loaded.
+    Untied,
+}
+
+/// What `others` are besides conversation `session`: the other
+/// conversations a Codex has loaded, each with the one it's a sub-agent
+/// of, as RESUMERS' `L` lines give it (`-` for none, `?` or nothing for
+/// not known). `Others` when one descends from no conversation, through
+/// sub-agents of sub-agents among them; else `Untied` when one can't be
+/// tied; else `SubAgents`.
+fn besides(others: &[(&str, &str)], session: &str) -> Besides {
+    let each = others.iter().map(|&(id, _)| {
         let mut at = id;
         // At most one step per conversation: a loop never reaches it.
         for _ in 0..others.len() {
             match others.iter().find(|&&(o, _)| o == at) {
-                Some(&(_, parent)) if parent == session => return true,
-                Some(&(_, parent)) if !parent.is_empty() => at = parent,
-                _ => return false,
+                Some(&(_, parent)) if parent == session => return Besides::SubAgents,
+                Some(&(_, "-")) => return Besides::Others,
+                Some(&(_, "?" | "")) | None => return Besides::Untied,
+                Some(&(_, parent)) => at = parent,
             }
         }
-        false
-    })
+        Besides::Untied
+    });
+    let each: Vec<Besides> = each.collect();
+    [Besides::Others, Besides::Untied]
+        .into_iter()
+        .find(|b| each.contains(b))
+        .unwrap_or(Besides::SubAgents)
 }
 
 /// A process's pid, parent's pid and start time (field 22) from its
@@ -2466,36 +2661,9 @@ fn proven_same(record: &Value, started: Option<&str>) -> bool {
 /// The JavaScript runtimes an agent's npm install runs under.
 const INTERPRETERS: &[&str] = &["node", "nodejs", "bun"];
 
-/// Options of node and bun that take the next word as their value, so it
-/// isn't the entry point (`node --require /x/hook.js /x/claude.js`). From
-/// `node --help` (22) and `bun --help` (1.2): bun's `-c` is `--config`,
-/// node's (`--check`) takes none and runs nothing either way.
-const OPTIONS_WITH_VALUE: &[&str] = &[
-    "-r",
-    "--require",
-    "--import",
-    "--loader",
-    "--experimental-loader",
-    "--max-old-space-size",
-    "--stack-size",
-    "--title",
-    "--inspect-port",
-    "-C",
-    "--conditions",
-    "--env-file",
-    "--env-file-if-exists",
-    "--input-type",
-    "--watch-path",
-    "--disable-warning",
-    "--redirect-warnings",
-    "--preload",
-    "--cwd",
-    "-c",
-    "--config",
-    "-d",
-    "--define",
-    "-l",
-];
+/// Options of node and bun that take the next word as their value
+/// (`runtime_options_with_value`).
+const OPTIONS_WITH_VALUE: &str = runtime_options_with_value!();
 
 /// The extensions of a JavaScript program's file.
 const JS_EXTENSIONS: [&str; 3] = [".js", ".mjs", ".cjs"];
@@ -2521,7 +2689,7 @@ fn program_at(args: &[&str]) -> Option<usize> {
     }
     let mut i = 1;
     while let Some(w) = args.get(i) {
-        if OPTIONS_WITH_VALUE.contains(w) {
+        if one_of(OPTIONS_WITH_VALUE, w) {
             i += 1;
         } else if !w.starts_with('-') && *w != "run" {
             let a_file = w.contains('/') || JS_EXTENSIONS.iter().any(|x| w.ends_with(x));
@@ -2588,32 +2756,13 @@ const CODEX_NOT_INTERACTIVE: &[&str] = &[
 ];
 
 /// Codex's options before a subcommand that take the next word as their
-/// value (codex-rs at rust-v0.179.0: utils/cli/src/shared_options.rs,
-/// config_override.rs and cloud_options.rs; cli/src/main.rs:1008-1030,
-/// `--enable`, `--disable`, `--remote` and `--remote-auth-token-env`).
-const CODEX_OPTIONS_WITH_VALUE: &[&str] = &[
-    "--enable",
-    "--disable",
-    "--remote",
-    "--remote-auth-token-env",
-    "-c",
-    "--config",
-    "-i",
-    "--image",
-    "-m",
-    "--model",
-    "--local-provider",
-    "-p",
-    "--profile",
-    "-s",
-    "--sandbox",
-    "-a",
-    "--ask-for-approval",
-    "-C",
-    "--cd",
-    "--add-dir",
-    "--env",
-];
+/// value (`codex_options_with_value`).
+const CODEX_OPTIONS_WITH_VALUE: &str = codex_options_with_value!();
+
+/// Whether `word` is one of `options` (words between spaces).
+fn one_of(options: &str, word: &str) -> bool {
+    options.split(' ').any(|o| o == word)
+}
 
 /// The architectures Codex's release binaries are built for, the start of
 /// the target triple in their names (`codex-aarch64-apple-darwin`:
@@ -2638,7 +2787,7 @@ fn codex_first_word<'a>(args: &[&'a str]) -> Option<&'a str> {
     }
     let mut rest = args[at + 1..].iter();
     while let Some(w) = rest.next() {
-        if CODEX_OPTIONS_WITH_VALUE.contains(w) {
+        if one_of(CODEX_OPTIONS_WITH_VALUE, w) {
             rest.next();
         } else if !w.starts_with('-') {
             return Some(w);
@@ -2660,7 +2809,8 @@ fn interactive_codex(args: &[&str]) -> bool {
 /// rust-v0.179.0: app-server-daemon/src/backend/pid.rs:401-413), with
 /// `--managed-daemon` where it knows it (pid_start.rs:147-165). Not the
 /// `codex app-server` of an editor or of Sheepy's own chats, which talks
-/// to that one program alone.
+/// to that one program alone. The shell's `app_servers` (`process_tools`)
+/// tells them the same way, for STOP and RESUMERS.
 fn codex_shared_server(args: &[&str]) -> bool {
     let listens_on_socket = args
         .windows(2)
@@ -2669,19 +2819,35 @@ fn codex_shared_server(args: &[&str]) -> bool {
         && (listens_on_socket || args.contains(&"--managed-daemon"))
 }
 
+/// What a move does when Codex's shared background server has the
+/// conversation loaded (`Copies::served`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IfServed {
+    /// Stops short: what it starts would meet the server's hold on it.
+    Refuse,
+    /// Goes ahead: it starts a plain `codex resume`, which Codex hands to
+    /// the conversation the server has loaded, so one agent runs it still
+    /// (codex-rs at rust-v0.179.0:
+    /// app-server/src/request_processors/thread_processor.rs:596-607).
+    Rejoin,
+}
+
 /// That no process on `machine` runs conversation `session` before a move
-/// starts it (`look_for_copies`), `except` and those under them left out:
-/// the processes left out, for a later look. Else why not, as `then` says.
+/// starts it (`look_for_copies`), `except` and those under them left out,
+/// Codex's shared background server as `served` says: the processes left
+/// out, for a later look. Else why not, as `then` says.
 async fn nothing_else_runs(
     machine: Option<&str>,
     session: &str,
     except: &[u64],
     then: &Then,
+    served: IfServed,
 ) -> Result<Vec<u64>, String> {
     let copies = look_for_copies(machine, session, except)
         .await
         .map_err(|e| cant_tell(machine, &e, then))?;
     match copies.elsewhere() {
+        Some(Elsewhere::CodexServer) if served == IfServed::Rejoin => Ok(copies.left_out),
         Some(elsewhere) => Err(runs_already(machine, elsewhere, then)),
         None => Ok(copies.left_out),
     }
@@ -2696,7 +2862,7 @@ async fn before_ending(
     address: &str,
 ) -> Result<Vec<u64>, String> {
     let mine = processes_of(address).await?;
-    nothing_else_runs(machine, session, &mine, &LEFT_AS_IT_WAS).await
+    nothing_else_runs(machine, session, &mine, &LEFT_AS_IT_WAS, IfServed::Refuse).await
 }
 
 /// Why a move stopped short: something on `machine` runs the conversation
@@ -3718,7 +3884,8 @@ async fn agent_from_terminal(
         machine.as_deref(),
         &session,
         &own_processes(&t),
-        &LEFT_AS_IT_WAS,
+        &LEFT_IN_ITS_TERMINAL,
+        IfServed::Refuse,
     )
     .await?;
     stop_agent(
@@ -6668,6 +6835,7 @@ mod tests {
                     started: None
                 }],
                 busy: vec![],
+                untied: vec![],
             }
         );
         let another = format!("{launched}A 30 7 claude --resume X\n");
@@ -6985,7 +7153,12 @@ mod tests {
         // 20 runs Y now; 21's record isn't its own (another start): its
         // command line counts.
         assert_eq!(copy_in(&out, "SID", &[]), Some(21));
-        assert_eq!(copies_in(&out, "SID", &[21]).found, None);
+        assert_eq!(copies_in(&out, "SID", &[21, 90]).found, None);
+        assert_eq!(
+            copies_in(&out, "SID", &[21]).found,
+            Some(90),
+            "a Codex with it loaded runs it"
+        );
         let codex_with_its_log = Held {
             pid: 90,
             agent: Agent::Codex,
@@ -7143,10 +7316,20 @@ mod tests {
         for pid in [91, 92, 93, 94, 95, 97, 80] {
             assert_eq!(held(pid), [], "{pid}");
         }
+        let unloaded: String = listing
+            .lines()
+            .filter(|l| !l.starts_with("F "))
+            .map(|l| format!("{l}\n"))
+            .collect();
         assert_eq!(
-            copy_in(&listing, "SID", &[81, 82, 92, 98]),
+            copy_in(&unloaded, "SID", &[81, 82, 92, 98]),
             None,
             "80 runs Y"
+        );
+        assert_eq!(
+            copy_in(&listing, "SID", &[81, 82, 92, 98]),
+            Some(90),
+            "a Codex with it loaded runs it, whatever it is"
         );
     }
 
@@ -7198,7 +7381,26 @@ mod tests {
         let sub = log("Z", Some("SID"));
         // Its sub-agent's, whose prompt was edited.
         let subs_sub = log("W_0199bbbb-0000-7000-8000-000000000000", Some("Z"));
+        // A sub-agent with its log from before an edited prompt open too.
+        let (before, after) = (
+            log("V", Some("SID")),
+            log("V_0199cccc-0000-7000-8000-000000000000", Some("SID")),
+        );
+        // A conversation of its own whose later lines name this one.
+        let mentions = log("Q", None);
+        let meta = std::fs::read_to_string(&mentions).unwrap();
+        let first = meta.lines().next().unwrap();
+        let later = r#"{"type":"event_msg","payload":{"parent_thread_id":"SID"}}"#;
+        std::fs::write(&mentions, format!("{first}\n{later}\n")).unwrap();
         let opened = [
+            // Codex's coordination file and another that isn't a lock of a
+            // conversation's (pr-79-round10.md, defect 5).
+            (
+                87,
+                vec![lock("SID"), own.clone(), lock(".coordination"), lock("x y")],
+            ),
+            (88, vec![lock("SID"), own.clone(), lock("V"), before, after]),
+            (89, vec![lock("SID"), own.clone(), lock("Q"), mentions]),
             (90, vec![lock("SID"), edited]),
             (91, vec![lock("SID"), own.clone(), lock("NEW")]),
             (92, vec![lock("SID"), own.clone(), lock("Y"), other]),
@@ -7223,7 +7425,7 @@ mod tests {
         fake::processes(home.path(), &listed);
         for os in ["Linux", "Darwin"] {
             fake::runs_on(home.path(), os);
-            let (out, code) = look_named("90 91 92 93");
+            let (out, code) = look_named("87 88 89 90 91 92 93");
             assert_eq!(code, Some(0), "{os}");
             let lines: Vec<&str> = out
                 .lines()
@@ -7232,39 +7434,70 @@ mod tests {
             assert_eq!(
                 lines,
                 [
+                    format!("F 87 {}", lock("SID")),
+                    format!("F 88 {}", lock("SID")),
+                    "L 88 V SID".into(),
+                    format!("F 89 {}", lock("SID")),
+                    "L 89 Q -".into(),
                     format!("F 90 {}", lock("SID")),
                     format!("F 91 {}", lock("SID")),
-                    "L 91 NEW ".into(),
+                    "L 91 NEW ?".into(),
                     format!("F 92 {}", lock("SID")),
-                    "L 92 Y ".into(),
+                    "L 92 Y -".into(),
                     format!("F 93 {}", lock("SID")),
                     "L 93 Z SID".into(),
                     "L 93 W Z".into(),
                 ],
                 "{os}"
             );
+            assert_eq!(held_of(&out, &[87]), [87], "{os}: no other conversation's");
+            assert_eq!(held_of(&out, &[88]), [88], "{os}: a sub-agent's two logs");
+            assert_eq!(
+                held_of(&out, &[89]),
+                [0; 0],
+                "{os}: only the first line tells"
+            );
             assert_eq!(held_of(&out, &[90]), [90], "{os}: an edited prompt's log");
             assert_eq!(held_of(&out, &[91]), [0; 0], "{os}: after /new");
             assert_eq!(held_of(&out, &[92]), [0; 0], "{os}: after /resume Y");
             assert_eq!(held_of(&out, &[93]), [93], "{os}: with its sub-agents");
+            let copies = copies_in(&out, "SID", &[89, 91, 92]);
+            assert_eq!(
+                (copies.busy, copies.untied),
+                (vec![89, 92], vec![91]),
+                "{os}"
+            );
         }
     }
 
     /// What a Codex has loaded besides a conversation is all its own when
-    /// each descends from it through sub-agents also loaded; one whose
-    /// parent isn't loaded, or a loop of parents, isn't. An `L` line cut
-    /// short says nothing.
+    /// each descends from it through sub-agents also loaded; another
+    /// conversation's when one descends from none (`-`); else, when one
+    /// can't be tied (its log not open yet, its parent not loaded, a loop
+    /// of parents), Sheepy can't tell (pr-79-round10.md, defect 7). An `L`
+    /// line cut short says nothing.
     #[test]
     fn a_codexs_other_conversations_are_its_own_only_through_sub_agents() {
-        assert!(sub_agents_only(&[], "X"));
-        assert!(sub_agents_only(&[("W", "Z"), ("Z", "X")], "X"));
-        assert!(
-            !sub_agents_only(&[("W", "Z")], "X"),
-            "its parent not loaded"
+        use Besides::*;
+        assert_eq!(besides(&[], "X"), SubAgents);
+        assert_eq!(besides(&[("W", "Z"), ("Z", "X")], "X"), SubAgents);
+        assert_eq!(besides(&[("W", "Z")], "X"), Untied, "its parent not loaded");
+        assert_eq!(besides(&[("A", "B"), ("B", "A")], "X"), Untied, "a loop");
+        assert_eq!(besides(&[("Y", "?")], "X"), Untied, "its log not open");
+        assert_eq!(besides(&[("Y", "")], "X"), Untied, "cut short");
+        assert_eq!(besides(&[("Y", "-")], "X"), Others, "of its own");
+        assert_eq!(
+            besides(&[("W", "Y"), ("Y", "-")], "X"),
+            Others,
+            "a sub-agent of it"
         );
-        assert!(!sub_agents_only(&[("A", "B"), ("B", "A")], "X"), "a loop");
-        assert!(!sub_agents_only(&[("Y", "")], "X"), "no parent");
-        let cut = "U 7\nA 90 7 codex\x1f\nF 90 /h/SID.lock\nL 90\nL x Y \n";
+        assert_eq!(
+            besides(&[("N", "?"), ("Y", "-")], "X"),
+            Others,
+            "another, whatever else"
+        );
+        assert_eq!(besides(&[("N", "?"), ("Z", "X")], "X"), Untied);
+        let cut = "U 7\nA 90 7 codex\x1f\nF 90 /h/SID.lock\nL 90\nL x Y -\n";
         assert_eq!(held_of(cut, &[90]), [90]);
     }
 
@@ -7306,14 +7539,16 @@ mod tests {
 
     /// Ending a Codex whose conversation Codex's shared background server
     /// runs (pr-79-round9.md, defect 1), or that runs other conversations
-    /// too (defect 2), ends nothing, and says why and what works.
+    /// too (defect 2), or work Sheepy can't tie to one yet (round 10,
+    /// defect 7), ends nothing, and says why and what works.
     #[tokio::test]
     async fn ending_a_codex_it_cant_end_alone_says_why() {
         let lock = format!("/h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock");
         let listing = format!(
             "U 7\nA 106 7 codex\x1fresume\x1f{CLAUDE_SESSION}\n\
              A 50 7 codex\x1fapp-server\x1f--listen\x1funix://\x1f--analytics-default-enabled\n\
-             F 50 {lock}\nA 107 7 codex\x1f\nF 107 {lock}\nL 107 NEW \n"
+             F 50 {lock}\nA 107 7 codex\x1f\nF 107 {lock}\nL 107 Y -\n\
+             A 108 7 codex\x1f\nF 108 {lock}\nL 108 NEW ?\n"
         );
         let herdr = core_answering(&[(
             FINDS_PROCESSES,
@@ -7345,6 +7580,16 @@ mod tests {
                     .to_string()
             )
         );
+        assert_eq!(
+            end(108).await,
+            Err(
+                "Process 108 on eo has Codex work besides this conversation that Sheepy can't tie \
+                 to it yet (a sub-agent still starting, or a conversation /new started there), so \
+                 Sheepy can't end just this one, and it was left running: end it again in a \
+                 moment, or quit it where it runs."
+                    .to_string()
+            )
+        );
         // A Claude Code the window names isn't Codex's to run.
         let as_claude = end_outside(
             Some("eo".into()),
@@ -7362,7 +7607,7 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            [106, 107, 106].map(|pid| looking_for_processes("eo", CLAUDE_SESSION, &[pid])),
+            [106, 107, 108, 106].map(|pid| looking_for_processes("eo", CLAUDE_SESSION, &[pid])),
             "only looked"
         );
     }
@@ -7396,9 +7641,9 @@ mod tests {
             Err(
                 "It runs in Codex's shared background server on rp, which runs all of Codex's \
                  conversations there, so Sheepy can't end just this one, and nothing was \
-                 started: quit it in its terminal (/quit), then resume it again. Codex lets go \
-                 of it a minute after it's quit, or after the answer it's writing ends, so if it \
-                 still has it, try again in a minute."
+                 started: quit it in its terminal (/quit), wait about a minute (Codex lets go of \
+                 it a minute after it's quit, or once the answer it's writing ends), then resume \
+                 it again."
                     .to_string()
             )
         );
@@ -7406,20 +7651,25 @@ mod tests {
 
     /// Codex's shared background server is a Codex `app-server` of this
     /// account listening on a socket, or managed as Codex's daemon; the
-    /// conversation is the server's when it has its writer lock. Not a
-    /// Codex app-server of one program alone (an editor's, Sheepy's chats').
+    /// conversation is the server's when it has its writer lock. A Codex
+    /// app-server of one program alone (an editor's, the desktop app's)
+    /// with its lock is another copy of it (pr-79-round10.md, defect 4);
+    /// another account's is neither.
     #[test]
     fn only_codexs_shared_server_runs_the_conversations_of_terminals() {
         let lock = format!("F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n");
-        for line in [
-            "A 50 7 codex\x1fapp-server\n",
-            "A 50 7 codex\x1fapp-server\x1f--listen\x1fws://127.0.0.1:4000\n",
-            "A 50 8 codex\x1fapp-server\x1f--listen\x1funix://\n",
+        for (line, elsewhere) in [
+            ("A 50 7 codex\x1fapp-server\n", Some(Elsewhere::Process(50))),
+            (
+                "A 50 7 codex\x1fapp-server\x1f--listen\x1fws://127.0.0.1:4000\n",
+                Some(Elsewhere::Process(50)),
+            ),
+            ("A 50 8 codex\x1fapp-server\x1f--listen\x1funix://\n", None),
         ] {
             let listing = format!("U 7\n{line}{lock}");
             assert_eq!(
                 copies_in(&listing, CLAUDE_SESSION, &[]).elsewhere(),
-                None,
+                elsewhere,
                 "{line}"
             );
         }
@@ -7435,6 +7685,157 @@ mod tests {
             );
             let unloaded = format!("U 7\n{line}");
             assert_eq!(copies_in(&unloaded, CLAUDE_SESSION, &[]).elsewhere(), None);
+        }
+    }
+
+    /// The shell's test of which processes are Codex app-servers, and which
+    /// of them its shared background server (`app_servers`, which STOP and
+    /// RESUMERS use), is `codex_first_word`'s and `codex_shared_server`'s,
+    /// for every option with a value, runtime, extension and architecture,
+    /// and each form of a command line (pr-79-round10.md, defects 1 and 3).
+    #[test]
+    fn the_shells_codex_server_test_is_sheepys() {
+        let mut lines: Vec<String> = [
+            "codex\x1fapp-server",
+            "codex\x1fapp-server\x1f--listen\x1fws://127.0.0.1:4000",
+            // After one with more words: none of its words counts.
+            "codex\x1fapp-server\x1f--listen\x1funix://",
+            "codex\x1fapp-server\x1f--listen",
+            "codex\x1f--listen\x1funix://\x1fapp-server",
+            "codex\x1f--\x1fapp-server\x1f--managed-daemon",
+            "codex\x1f\x1fapp-server\x1f\x1f--listen\x1funix://\x1f",
+            "codex app-server --listen unix://",
+            "CODEX\x1fapp-server\x1f--managed-daemon",
+            "codex\x1fexec\x1fapp-server",
+            "codex\x1fapp-server\x1fdaemon\x1fpid-update-loop",
+            "codex\x1f-c\x1fapp-server",
+            "codex-linux-sandbox\x1fapp-server\x1f--managed-daemon",
+            "claude\x1fapp-server\x1f--managed-daemon",
+            "sh\x1f-c\x1fcodex app-server --listen unix://",
+            "node\x1f--require\x1f/x/hook.js\x1f/x/codex.js\x1fapp-server\x1f--listen\x1funix://",
+            "node",
+            "/opt/My Apps/codex\x1fapp-server\x1f--managed-daemon",
+        ]
+        .map(String::from)
+        .to_vec();
+        for o in CODEX_OPTIONS_WITH_VALUE.split(' ') {
+            lines.push(format!(
+                "codex\x1f{o}\x1fv\x1fapp-server\x1f--listen\x1funix://"
+            ));
+            lines.push(format!("codex\x1f{o}\x1fapp-server\x1f--managed-daemon"));
+        }
+        for rt in INTERPRETERS {
+            for o in OPTIONS_WITH_VALUE.split(' ') {
+                lines.push(format!(
+                    "{rt}\x1f{o}\x1fv\x1f/x/codex.js\x1fapp-server\x1f--managed-daemon"
+                ));
+            }
+            for x in JS_EXTENSIONS {
+                lines.push(format!("/usr/bin/{rt}\x1frun\x1f/x/Codex{x}\x1fapp-server"));
+                lines.push(format!(
+                    "{rt}\x1fcodex{x}\x1fapp-server\x1f--managed-daemon"
+                ));
+            }
+            lines.push(format!("{rt}\x1fcodex\x1fapp-server\x1f--managed-daemon"));
+        }
+        for a in CODEX_ARCHITECTURES {
+            lines.push(format!(
+                "/x/codex-{a}unknown-linux-musl\x1fapp-server\x1f--listen\x1funix:///s"
+            ));
+            lines.push(format!("codex-{}\x1fapp-server", a.trim_end_matches('-')));
+        }
+        let mut listing: String = lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| format!("A {i} 7 {l}\n"))
+            .collect();
+        // A process listed twice is told once.
+        listing.push_str(&format!("A 0 7 {}\n", lines[0]));
+        let expected: Vec<String> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                // As `copies_in` splits them.
+                let args: Vec<&str> = if l.contains('\x1f') {
+                    l.split('\x1f').filter(|a| !a.is_empty()).collect()
+                } else {
+                    l.split_whitespace().collect()
+                };
+                let kind = if codex_shared_server(&args) {
+                    "shared"
+                } else {
+                    "other"
+                };
+                (codex_first_word(&args) == Some("app-server")).then(|| format!("{i} 7 {kind}"))
+            })
+            .collect();
+        let kinds = |k: &str| expected.iter().filter(|e| e.ends_with(k)).count();
+        assert!(kinds(" shared") > 60 && kinds(" other") > 3 && expected.len() + 6 < lines.len());
+        let home = fake::Home::new();
+        home.write("listing", &listing);
+        let out = fake::command("sh")
+            .args([
+                "-c",
+                concat!(process_tools!(), r#"app_servers < "$1""#),
+                "sh",
+            ])
+            .arg(home.join("listing"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+    }
+
+    /// On macOS the look reads open files with one lsof for all it asks
+    /// about: the processes named and this account's Codex app-servers,
+    /// told by their command lines first; never another account's, nor a
+    /// program that only names app-server (pr-79-round10.md, defect 3). An
+    /// editor's app-server with the conversation loaded is another copy of
+    /// it (defect 4), told before the shared server (mutant B). Linux
+    /// reads /proc, with no lsof.
+    #[test]
+    fn a_look_asks_lsof_once_and_only_of_codexs_app_servers() {
+        let home = fake::Home::new();
+        let me = fake::my_uid();
+        let lock = format!("{}/.codex/thread-writer-locks/SID.lock", home.display());
+        let open = [lock.as_str()];
+        let with_it = |uid: u32, pid: u64, args: &'static str| {
+            let mut p = fake::Process::new(uid, pid, 1, args);
+            p.open = &open;
+            p
+        };
+        fake::processes(
+            home.path(),
+            &[
+                with_it(me, 94, "codex resume SID"),
+                with_it(me, 95, "codex app-server --listen unix://"),
+                with_it(
+                    me,
+                    96,
+                    "/Applications/Editor.app/codex app-server --analytics-default-enabled",
+                ),
+                with_it(me + 1, 97, "codex app-server --listen unix://"),
+                with_it(me, 98, "grep app-server"),
+                with_it(me, 99, "codex exec app-server"),
+            ],
+        );
+        for os in ["Linux", "Darwin"] {
+            fake::runs_on(home.path(), os);
+            let before = fake::lsof_calls(home.path()).len();
+            let (out, code) = look_named("94");
+            assert_eq!(code, Some(0), "{os}");
+            let asked: &[&str] = if os == "Darwin" {
+                &["-w -n -P -p 94,95,96 -Fn"]
+            } else {
+                &[]
+            };
+            assert_eq!(fake::lsof_calls(home.path())[before..], *asked, "{os}");
+            let held: Vec<&str> = out.lines().filter(|l| l.starts_with("F ")).collect();
+            let expected = [94, 95, 96].map(|pid| format!("F {pid} {lock}"));
+            assert_eq!(held, expected, "{os}");
+            let copies = copies_in(&out, "SID", &[94]);
+            assert_eq!((copies.found, copies.served), (Some(96), true), "{os}");
+            assert_eq!(copies.elsewhere(), Some(Elsewhere::Process(96)), "{os}");
         }
     }
 
@@ -7820,6 +8221,168 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The look on a machine whose Codex shared background server (50) has
+    /// conversation CLAUDE_SESSION loaded, shown by the terminal `codex`
+    /// 4242 (Codex's default).
+    fn codexs_server_runs_it() -> (&'static str, String) {
+        let listing = format!(
+            "U 7\nP 1 0\nP 4242 1\nP 50 1\nA 4242 7 codex\x1fresume\x1f{CLAUDE_SESSION}\n\
+             A 50 7 codex\x1fapp-server\x1f--listen\x1funix://\n\
+             F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n"
+        );
+        (
+            FINDS_PROCESSES,
+            Exec::exited(0, &listing, "").answer().script(),
+        )
+    }
+
+    /// A move of a Codex conversation that Codex's shared background server
+    /// has loaded (pr-79-round10.md, defects 2 and 8). A Restart as it was
+    /// goes ahead: its `codex resume` rejoins what the server runs. Else
+    /// it ends and starts nothing, and the person reads the step that
+    /// works: a Restart with another effort, or Back to Sheepy's chat, once
+    /// quit in its terminal, by resuming it from Archived; a chat's move
+    /// (Open in terminal, a helper's restart) by trying again.
+    #[tokio::test]
+    async fn a_move_of_what_codexs_shared_server_runs_says_what_works() {
+        let log = format!(
+            "/home/me/.codex/sessions/2026/12/01/rollout-2026-12-01T15-45-27-{CLAUDE_SESSION}.jsonl"
+        );
+        let refused = |left: &str, next: &str| {
+            format!(
+                "It runs in Codex's shared background server on sx, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and {left}: quit it in \
+                 its terminal (/quit), wait about a minute (Codex lets go of it a minute after \
+                 it's quit, or once the answer it's writing ends), then {next}."
+            )
+        };
+        let in_terminal = refused(
+            "it was left running as it was",
+            "resume it from Archived (⌘⇧F)",
+        );
+        let in_chat = refused("it was left running as it was", "try again");
+        for (mv, said) in [
+            ("restart xhigh", &in_terminal),
+            ("back", &in_terminal),
+            ("helper restart", &in_chat),
+            ("to a terminal", &in_chat),
+        ] {
+            let mut cases = vec![codexs_server_runs_it()];
+            cases.extend(helper_stops("abc12345"));
+            cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+            cases.push((STOPS_A_PROCESS, stop_said(0, "stopped\n", "")));
+            let herdr = core_answering(&cases);
+            let at = |s: &str| s.to_string();
+            let r = match mv {
+                "restart xhigh" => {
+                    restart_timed(
+                        &mut timing::Clock::new(),
+                        at("sx/t3"),
+                        log.clone(),
+                        None,
+                        Some(at("xhigh")),
+                    )
+                    .await
+                }
+                "back" => {
+                    let codex = at("codex");
+                    let to = at("/srv/shop");
+                    agent_from_terminal(
+                        at("sx/t3"),
+                        4242,
+                        codex,
+                        at(CLAUDE_SESSION),
+                        to,
+                        None,
+                        None,
+                    )
+                    .await
+                }
+                "helper restart" => {
+                    let (key, codex, to) = (at("abc12345"), at("codex"), at("/srv/shop"));
+                    agent_restart(at("sx/t3"), key, codex, at(CLAUDE_SESSION), to, None, None).await
+                }
+                _ => {
+                    let (key, codex, to) = (at("abc12345"), at("codex"), at("/srv/shop"));
+                    agent_to_terminal(at("sx/t3"), key, codex, at(CLAUDE_SESSION), to, None, None)
+                        .await
+                }
+            };
+            assert_eq!(r.as_ref(), Err(said), "{mv}");
+            assert_eq!(
+                herdr.calls(),
+                [
+                    argv(&["get", "sx/t3", "--json"]),
+                    looking_for_processes("sx", CLAUDE_SESSION, &[4242])
+                ],
+                "{mv}: it looked, and ended and started nothing"
+            );
+        }
+        let mut cases = vec![codexs_server_runs_it()];
+        cases.extend(closes_running("codex", "sx/t3", "/srv/shop", labels(&[])));
+        cases.push((LOOKS_FOR_PROGRAM, program_found("codex")));
+        cases.push((r#""run "*"#, started_as("sx/t5")));
+        let herdr = core_answering(&cases);
+        let mut clock = timing::Clock::new();
+        let restarted = restart_timed(&mut clock, "sx/t3".into(), log, None, None).await;
+        assert_eq!(restarted, Ok("sx/t5".to_string()), "a Restart as it was");
+        let run = herdr.calls().last().cloned().unwrap();
+        assert_eq!(run[run.len() - 2..], ["resume", CLAUDE_SESSION]);
+    }
+
+    /// A resume whose chat doesn't start, of a conversation Codex's shared
+    /// background server has loaded meanwhile: no terminal starts, and the
+    /// person reads the step that works (pr-79-round10.md, defect 8).
+    #[tokio::test]
+    async fn a_resume_falling_back_beside_codexs_shared_server_starts_no_terminal() {
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
+            "cannot start \"python3\": No such file or directory (os error 2)",
+            "check the program name and cwd",
+        )
+        .script();
+        let listing = format!(
+            "U 7\nA 50 7 codex\x1fapp-server\x1f--listen\x1funix://\n\
+             F 50 /h/.codex/thread-writer-locks/{CLAUDE_SESSION}.lock\n"
+        );
+        let server = Exec::exited(0, &listing, "").answer().script();
+        let mut cases = vec![(
+            FINDS_PROCESSES,
+            format!(
+                r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {server}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                Exec::exited(0, "", "").answer().script()
+            ),
+        )];
+        cases.extend(nothing_open());
+        cases.extend([
+            (LOOKS_FOR_PROGRAM, program_found("codex")),
+            (r#""run "*"#, spawn_failed),
+        ]);
+        let herdr = core_answering(&cases);
+        let r = resume_timed(
+            &mut timing::Clock::new(),
+            Some("sx".into()),
+            "/srv/shop".into(),
+            CLAUDE_SESSION.into(),
+            None,
+            Some("codex".into()),
+        )
+        .await;
+        assert_eq!(
+            r,
+            Err(
+                "It runs in Codex's shared background server on sx, which runs all of Codex's \
+                 conversations there, so Sheepy can't end just this one, and nothing else was \
+                 started: quit it in its terminal (/quit), wait about a minute (Codex lets go of \
+                 it a minute after it's quit, or once the answer it's writing ends), then resume \
+                 it from Archived (⌘⇧F)."
+                    .to_string()
+            )
+        );
+        let runs = herdr.calls().into_iter().filter(|c| c[0] == "run").count();
+        assert_eq!(runs, 1, "the chat's only");
     }
 
     /// A move that ended the agent and whose chat then can't start looks
@@ -10131,7 +10694,7 @@ esac
         hc::fake::write_program(
             &ps,
             &format!(
-                "#!/bin/sh\n[ \"$*\" = \"-A -o pid= -o ppid=\" ] && exit 1\nexec {} \"$@\"\n",
+                "#!/bin/sh\n[ \"$*\" = \"-ww -A -o pid= -o ppid= -o args=\" ] && exit 1\nexec {} \"$@\"\n",
                 harness.display()
             ),
         );
@@ -10222,6 +10785,18 @@ esac
         let r = stop(vec![pid.clone(), "sleep".into(), start.into()]).await;
         let none = "xargs isn't installed (findutils has it)";
         assert_eq!(said(&r), (5, "".into(), none.into()), "no xargs");
+        // The read of which are Codex's shared background server failing
+        // (pr-79-round10.md, defect 1): what's below might be one.
+        hc::fake::write_program(
+            &xargs.0,
+            &format!(
+                "#!/bin/sh\n[ \"$1\" = grep ] && exit 125\nexec {} \"$@\"\n",
+                xargs.1.display()
+            ),
+        );
+        let r = stop(vec![pid.clone(), "sleep".into(), start.into()]).await;
+        assert_eq!(said(&r), (5, "".into(), "/proc can't be read".into()));
+        std::fs::remove_file(&xargs.0).unwrap();
         std::os::unix::fs::symlink(&xargs.1, &xargs.0).unwrap();
 
         // Not this test's: as if it weren't there, never read. (A program
@@ -10264,10 +10839,13 @@ esac
         std::fs::remove_file(&tr).unwrap();
         drop(sleeper);
 
-        // A child that exits under a parent that never reaps it.
+        // A child that exits under a parent that never reaps it: only once
+        // its parent is sleep, as a shell that hadn't gone on to it yet
+        // could reap it first (pr-79-round10.md, take note 1).
+        let child = r#"until [ "$(cat /proc/$PPID/comm)" = sleep ]; do sleep 0.01; done"#;
         let mut parent = hc::spawn_local(
             hc::local_command("sh")
-                .args(["-c", "sh -c 'exit 0' & echo $!; exec sleep 30"])
+                .args(["-c", &format!("sh -c '{child}' & echo $!; exec sleep 30")])
                 .stdout(std::process::Stdio::piped()),
         )
         .unwrap();
@@ -10328,6 +10906,90 @@ esac
             registered, allowed,
             "capabilities/default.json vs generate_handler!"
         );
+    }
+
+    /// STOP never ends Codex's shared background server, nor what runs
+    /// below it, when it's below the process STOP ends: the terminal
+    /// `codex` that started it is its parent (pr-79-round10.md, defect 1).
+    /// The rest below that process ends. Asked to end the server itself,
+    /// it ends nothing and says why. Through /proc and through ps (macOS's
+    /// way); Linux's own /proc tells what still runs, so Linux only.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stop_never_ends_codexs_shared_server_below_what_it_ends() {
+        let home = hc::fake::Home::new();
+        // Codex's program as its command line shows it: a shell named
+        // codex, whose `-c` is one of Codex's options with a value.
+        let codex = home.join("stand-in/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", &codex).unwrap();
+        // Whether process `pid` runs (not ended, not waiting to be reaped),
+        // whoever its parent is now.
+        let runs = |pid: &str| {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            stat.rsplit(") ")
+                .next()
+                .is_some_and(|f| !f.is_empty() && !f.starts_with('Z'))
+        };
+        for os in ["Linux", "Darwin"] {
+            hc::fake::runs_on(&home, os);
+            // A terminal's codex that started the server, its child, as
+            // Codex does, and a tool of its own. No word of the server's or
+            // the terminal's has a space in it: macOS's ps joins their
+            // words with spaces.
+            let terminal = home.join("stand-in/terminal");
+            let server = "sleep${IFS}30&echo${IFS}below${IFS}$!;wait";
+            let script = format!(
+                "'{}' -c '{server}' app-server --listen unix:// --analytics-default-enabled &\n\
+                 echo \"server $!\"\nsleep 30 & echo \"tool $!\"\nwait\n",
+                codex.display()
+            );
+            std::fs::write(&terminal, script).unwrap();
+            let mut child = hc::spawn_local(
+                hc::local_command(&codex)
+                    .args(["-c", &format!(".${{IFS}}{}", terminal.display())])
+                    .args(["resume", "X"])
+                    .stdout(std::process::Stdio::piped()),
+            )
+            .unwrap();
+            let pid = child.id().unwrap().to_string();
+            let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
+            let mut said = std::collections::HashMap::new();
+            while said.len() < 3 {
+                let mut line = String::new();
+                tokio::io::AsyncBufReadExt::read_line(&mut out, &mut line)
+                    .await
+                    .unwrap();
+                let (what, pid) = line.trim().split_once(' ').unwrap();
+                said.insert(what.to_string(), pid.to_string());
+            }
+            let (server, below, tool) = (&said["server"], &said["below"], &said["tool"]);
+            // While it's still this test's (below its terminal), which is
+            // all STOP reaches in a test.
+            let r = hc::sh(None, STOP, &[server, "codex"], 20).await.unwrap();
+            let why = format!(
+                "process {server} is Codex's shared background server, which runs other \
+                 conversations too"
+            );
+            assert_eq!((r.code, r.stderr.trim()), (6, why.as_str()), "{os}");
+            assert!(runs(server) && runs(below), "{os}");
+            let r = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
+            assert_eq!(
+                (r.code, r.stdout.trim()),
+                (0, "stopped"),
+                "{os}: {}",
+                r.stderr
+            );
+            let _ = child.wait().await;
+            assert!(!runs(tool), "{os}: what the terminal's codex ran ended");
+            assert!(
+                runs(server) && runs(below),
+                "{os}: the server and all it runs go on"
+            );
+            // This test's own processes, by the pids they gave.
+            let kill = hc::sh(None, r#"kill "$@""#, &[server, below], 10).await;
+            assert_eq!(kill.unwrap().code, 0, "{os}");
+        }
     }
 
     #[tokio::test]

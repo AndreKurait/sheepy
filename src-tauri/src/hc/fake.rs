@@ -342,27 +342,37 @@ done
 
 /// `lsof` on a test machine, which answers only what the test states and
 /// never asks the system's, so no test reads the computer's processes. Of
-/// a process the test states (`lsof -p <pid> -Fn`): the files it has open
-/// (`Process::open`), as lsof prints them, `p<pid>`, then `f<fd>` and
-/// `n<path>` for each; with `-d cwd` (agents.py, where it works), its
-/// folder (`Process::cwd`). Anything else fails, saying why.
+/// the processes the test states (`lsof -p <pid>[,<pid>…] -Fn`): the files
+/// each has open (`Process::open`), as lsof prints them, `p<pid>`, then
+/// `f<fd>` and `n<path>` for each; with `-d cwd` (agents.py, where it
+/// works), one's folder (`Process::cwd`). Of any other process, nothing,
+/// and it fails at the end, as lsof does; anything else fails, saying why.
+/// Each call's arguments are noted, a line each (`lsof_calls`).
 const LSOF: &str = r#"#!/bin/sh
-pid= prev= only=
+printf '%s\n' "$*" >> "$HOME/.harness/lsof-calls"
+pids= prev= only=
 for a in "$@"; do
-  [ "$prev" = -p ] && pid=$a
+  [ "$prev" = -p ] && pids=$a
   [ "$prev" = -d ] && only=$a
   prev=$a
 done
-dir=$HOME/.harness/proc/$pid
 no() { echo "lsof (the test harness's): $*" >&2; exit 1; }
-[ -n "$pid" ] && [ -d "$dir" ] || no "process ${pid:-?} isn't one the test states"
+[ -n "$pids" ] || no "no process asked"
 case $only in
-'') printf 'p%s\n' "$pid"
-    for fd in "$dir"/fd/*; do
-      [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
-    done ;;
-cwd) [ -L "$dir/cwd" ] || no "process $pid's folder isn't stated"
-    printf 'p%s\nfcwd\nn%s\n' "$pid" "$(readlink "$dir/cwd")" ;;
+'') unknown=
+    for pid in $(printf '%s' "$pids" | tr , ' '); do
+      dir=$HOME/.harness/proc/$pid
+      [ -d "$dir" ] || { unknown="$unknown $pid"; continue; }
+      printf 'p%s\n' "$pid"
+      for fd in "$dir"/fd/*; do
+        [ -L "$fd" ] && printf 'f%s\nn%s\n' "${fd##*/}" "$(readlink "$fd")"
+      done
+    done
+    [ -z "$unknown" ] || no "not processes the test states:$unknown" ;;
+cwd) dir=$HOME/.harness/proc/$pids
+    [ -d "$dir" ] || no "process $pids isn't one the test states"
+    [ -L "$dir/cwd" ] || no "process $pids's folder isn't stated"
+    printf 'p%s\nfcwd\nn%s\n' "$pids" "$(readlink "$dir/cwd")" ;;
 *) no "-d $only isn't answered" ;;
 esac
 exit 0
@@ -379,6 +389,15 @@ if [ "$*" = -s ] && [ -f "$HOME/.harness/os" ]; then exec cat "$HOME/.harness/os
 for real in /bin/uname /usr/bin/uname; do [ -x "$real" ] && exec "$real" "$@"; done
 exit 127
 "#;
+
+/// The calls to `home`'s machine's `lsof` so far, each one's arguments.
+pub fn lsof_calls(home: &Path) -> Vec<String> {
+    std::fs::read_to_string(home.join(".harness/lsof-calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
 
 /// From now on, `home`'s machine's `ps` takes `secs` seconds to tell a
 /// process's age (`Process::began`).
@@ -2139,16 +2158,19 @@ mod tests {
     }
 
     /// `lsof` on a test machine answers the files the test states for its
-    /// processes, and where one works (`-d cwd`); anything else fails,
-    /// saying why, and never reaches the system's lsof, which reads the
-    /// computer's processes (pr-79-round9.md, defect 9).
+    /// processes, one or a list of them, and where one works (`-d cwd`);
+    /// anything else fails, saying why, and never reaches the system's
+    /// lsof, which reads the computer's processes (pr-79-round9.md, defect
+    /// 9). Each call is noted.
     #[test]
     fn lsof_answers_only_what_a_test_states() {
         let home = Home::new();
         let mut p = Process::new(my_uid(), 40, 1, "codex");
         p.open = &["/h/a.jsonl", "/h/b b.md"];
         p.cwd = Some("/h/w");
-        processes(&home, &[p, Process::new(my_uid(), 42, 1, "codex")]);
+        let mut q = Process::new(my_uid(), 41, 1, "codex");
+        q.open = &["/h/c.lock"];
+        processes(&home, &[p, q, Process::new(my_uid(), 42, 1, "codex")]);
         let lsof = |args: &[&str]| {
             let out = command(home.join(".harness/bin/lsof"))
                 .args(args)
@@ -2169,6 +2191,14 @@ mod tests {
             )
         );
         assert_eq!(
+            lsof(&["-w", "-p", "41,40,42", "-Fn"]),
+            (
+                "p41\nf3\nn/h/c.lock\np40\nf3\nn/h/a.jsonl\nf4\nn/h/b b.md\np42\n".into(),
+                String::new(),
+                Some(0)
+            )
+        );
+        assert_eq!(
             lsof(&["-a", "-d", "cwd", "-p", "40", "-Fn"]),
             ("p40\nfcwd\nn/h/w\n".into(), String::new(), Some(0))
         );
@@ -2182,11 +2212,18 @@ mod tests {
         let this_one = std::process::id().to_string();
         assert_eq!(
             lsof(&["-p", &this_one, "-Fn"]),
-            refused(&format!("process {this_one} isn't one the test states"))
+            refused(&format!("not processes the test states: {this_one}"))
         );
+        let (out, why, code) = lsof(&["-p", &format!("41,{this_one}"), "-Fn"]);
         assert_eq!(
-            lsof(&["-Fn"]),
-            refused("process ? isn't one the test states")
+            (out.as_str(), code),
+            ("p41\nf3\nn/h/c.lock\n", Some(1)),
+            "{why}"
+        );
+        assert_eq!(lsof(&["-Fn"]), refused("no process asked"));
+        assert_eq!(
+            lsof(&["-a", "-d", "cwd", "-p", &this_one, "-Fn"]),
+            refused(&format!("process {this_one} isn't one the test states"))
         );
         assert_eq!(
             lsof(&["-a", "-d", "cwd", "-p", "42", "-Fn"]),
@@ -2196,6 +2233,9 @@ mod tests {
             lsof(&["-d", "txt", "-p", "40"]),
             refused("-d txt isn't answered")
         );
+        let calls = lsof_calls(&home);
+        assert_eq!(calls.len(), 9);
+        assert_eq!(calls[1], "-w -p 41,40,42 -Fn");
     }
 
     /// A process this test run didn't start is invisible to what a test

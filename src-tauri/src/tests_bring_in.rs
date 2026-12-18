@@ -2816,9 +2816,9 @@ async fn a_take_over_of_a_codex_its_shared_server_runs_ends_nothing() {
         Err(
             "It runs in Codex's shared background server on this computer, which runs all of \
              Codex's conversations there, so Sheepy can't end just this one, and it was left \
-             running there: quit it in its terminal (/quit), then resume it from Archived (⌘⇧F). \
-             Codex lets go of it a minute after it's quit, or after the answer it's writing \
-             ends, so if it still has it, try again in a minute."
+             running there: quit it in its terminal (/quit), wait about a minute (Codex lets go \
+             of it a minute after it's quit, or once the answer it's writing ends), then resume \
+             it from Archived (⌘⇧F)."
                 .to_string()
         )
     );
