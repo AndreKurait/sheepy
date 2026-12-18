@@ -302,10 +302,13 @@ done
 "$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
 "#;
 
-/// `ssh` on a test machine: the home's `~/.ssh/config` only (ssh finds the
-/// account's own through the password database, not `HOME`).
+/// `ssh` on a test machine: the home's `~/.ssh/config` only, or none when
+/// it has none (ssh finds the account's own through the password database,
+/// not `HOME`).
 const SSH: &str = r#"#!/bin/sh
-exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@"
+config=$HOME/.ssh/config
+[ -f "$config" ] || config=none
+exec /usr/bin/ssh -F "$config" "$@"
 "#;
 
 /// How a test's own folder is named in the temporary folder:
@@ -1177,9 +1180,14 @@ mod tests {
             format!("{}/.harness/bin/ssh\n", home.display())
         );
         if !Path::new("/usr/bin/ssh").exists() {
-            eprintln!("no ssh here; the rest skipped");
+            eprintln!("SKIPPED: no /usr/bin/ssh here, so the fake ssh config isn't checked");
             return;
         }
+        // No config in the fake home: ssh's defaults, as with no ~/.ssh/config.
+        let none = crate::hc::sh(None, "ssh -G gh | grep '^user '", &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(none.code, 0, "{}", none.stderr);
         home.write(
             ".ssh/config",
             "Host gh\n  User git\nHost box\n  HostName box.example.com\n",
