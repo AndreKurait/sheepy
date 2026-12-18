@@ -97,17 +97,11 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
-    if out.code == NO_PYTHON {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't look for sessions")
-            .to_string()
-    })
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| agents_failed("discover", on, &out, "couldn't look for sessions"))
 }
 
 /// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
@@ -115,17 +109,11 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
-    if out.code == NO_PYTHON {
+    if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't read Codex's tasks")
-            .to_string()
-    })
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| agents_failed("codex-tasks", on, &out, "couldn't read Codex's tasks"))
 }
 
 /// The models Codex offers on `on` (its program at `codex`), with their
@@ -133,25 +121,39 @@ pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't ask Codex for its models")
-            .to_string()
+        agents_failed(
+            "codex-models",
+            on,
+            &out,
+            "couldn't ask Codex for its models",
+        )
     })
 }
 
-/// PYTHON's exit code when the machine has no python3: a shell's "command
-/// not found". A Python error exits 1, so it can't be taken for this.
-const NO_PYTHON: i32 = 127;
+/// Why agents.py `what` on `on` gave no answer: the last line of what it
+/// said (a traceback's error), or `otherwise`. All it said is logged, so a
+/// crash's traceback is kept.
+fn agents_failed(what: &str, on: Option<&str>, out: &hc::Out, otherwise: &str) -> String {
+    let said = out.stderr.trim();
+    log::warn!(
+        "agents.py {what} on {}: {}",
+        on.unwrap_or("this computer"),
+        if said.is_empty() { otherwise } else { said }
+    );
+    said.lines().last().unwrap_or(otherwise).to_string()
+}
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
-/// run in); nothing without it.
+/// run in); without one that runs Python, exit 127 as a shell's for a
+/// program it can't find, told from agents.py failing (1). A python3 that
+/// can't run a line of Python (macOS's stand-in without the Command Line
+/// Tools, which asks for them and fails) counts as none.
 const AGENTS_PY: &str = include_str!("agents.py");
+const PYTHON_MISSING: i32 = 127;
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
+python3 -I -c pass >/dev/null 2>&1 || exit 127
 py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
@@ -1524,6 +1526,85 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             .unwrap();
         assert_eq!(crash.status.code(), Some(1));
         assert_eq!(String::from_utf8_lossy(&crash.stderr), "broken\n");
+    }
+
+    /// macOS's /usr/bin/python3 without the Command Line Tools: a stand-in
+    /// for the real Python that asks for them and fails (its words and code
+    /// inferred: there's no such Mac here). It can't run Python, so it's
+    /// python3 missing, as on main (where its exit 1 with nothing printed
+    /// read so).
+    #[test]
+    fn a_python3_that_cant_run_python_is_none() {
+        let _home = crate::hc::fake::Home::new();
+        let bin = crate::hc::fake::Folder::new();
+        crate::hc::fake::write_program(
+            &bin.join("python3"),
+            "#!/bin/sh\necho 'xcode-select: note: No developer tools were found, requesting install.' >&2\nexit 1\n",
+        );
+        let out = crate::hc::fake::command("/bin/sh")
+            .args(["-c", PYTHON, "sh", "print('ran')"])
+            .env("PATH", bin.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                out.stdout.as_slice(),
+                out.stderr.as_slice()
+            ),
+            (Some(127), &b""[..], &b""[..])
+        );
+    }
+
+    /// What's logged at warn or above, by every test in this binary (the
+    /// logger is the process's own): a test looks for the lines naming its
+    /// own machine.
+    struct Warnings(std::sync::Mutex<Vec<String>>);
+
+    impl log::Log for Warnings {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+                kept.push(record.args().to_string());
+            }
+        }
+        fn flush(&self) {}
+    }
+
+    static WARNINGS: Warnings = Warnings(std::sync::Mutex::new(Vec::new()));
+
+    /// The warnings logged so far that mention `text`, the logger set first.
+    fn warnings_about(text: &str) -> Vec<String> {
+        if log::set_logger(&WARNINGS).is_ok() {
+            log::set_max_level(log::LevelFilter::Warn);
+        }
+        let kept = WARNINGS.0.lock().unwrap_or_else(|p| p.into_inner());
+        kept.iter().filter(|w| w.contains(text)).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn agents_pys_own_error_is_logged_whole() {
+        assert_eq!(warnings_about("crashbox"), Vec::<String>::new());
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", TRACEBACK).answer());
+        let last = "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'";
+        assert_eq!(discover(Some("crashbox-1")).await.unwrap_err(), last);
+        assert_eq!(codex_tasks(Some("crashbox-2")).await.unwrap_err(), last);
+        assert_eq!(
+            codex_models(Some("crashbox-3"), "codex").await.unwrap_err(),
+            last
+        );
+        let traceback = TRACEBACK.trim();
+        assert_eq!(
+            warnings_about("crashbox"),
+            [
+                format!("agents.py discover on crashbox-1: {traceback}"),
+                format!("agents.py codex-tasks on crashbox-2: {traceback}"),
+                format!("agents.py codex-models on crashbox-3: {traceback}"),
+            ]
+        );
     }
 
     /// agents.py's call for `what` (and its arguments) on vps.
