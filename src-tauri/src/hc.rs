@@ -68,18 +68,28 @@ pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 /// everything it started, a pipeline's programs and ones it left running
 /// included (unless they made a session of their own).
 pub struct LocalChild {
-    child: Option<tokio::process::Child>,
-    /// Its process group, while it may still be running.
-    group: Option<u32>,
+    child: tokio::process::Child,
+    /// Its process group (the program's pid), until the program is reaped.
+    group: Option<libc::pid_t>,
 }
 
 /// Starts `cmd` (made with `local_command`) as a `LocalChild`.
 pub fn spawn_local(cmd: &mut Command) -> std::io::Result<LocalChild> {
     let child = cmd.process_group(0).kill_on_drop(true).spawn()?;
     Ok(LocalChild {
-        group: child.id(),
-        child: Some(child),
+        group: child.id().and_then(|id| libc::pid_t::try_from(id).ok()),
+        child,
     })
+}
+
+/// All of `pipe`, to its end (nothing if there's none).
+async fn read_all(pipe: Option<impl tokio::io::AsyncRead + Unpin>) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut all = Vec::new();
+    if let Some(mut pipe) = pipe {
+        pipe.read_to_end(&mut all).await?;
+    }
+    Ok(all)
 }
 
 /// Starts `cmd` (made with `local_command`) now, as tokio's `output` does,
@@ -95,42 +105,54 @@ pub fn output_local(
 impl LocalChild {
     /// Its stdin, when it was made piped.
     pub fn stdin(&mut self) -> Option<tokio::process::ChildStdin> {
-        self.child.as_mut()?.stdin.take()
+        self.child.stdin.take()
+    }
+
+    /// Its stdout, when it was made piped.
+    pub fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Its pid (and its group's id), until it's reaped.
+    pub fn id(&self) -> Option<u32> {
+        self.child.id()
     }
 
     /// Waits for it to end: what it printed (its stdout and stderr piped).
+    /// Both are read to their end before the program is reaped, so until
+    /// then its group's id can't be another's.
     pub async fn output(mut self) -> std::io::Result<std::process::Output> {
-        let child = self.child.take().expect("a LocalChild is waited for once");
-        let out = child.wait_with_output().await;
-        self.group = None;
-        out
+        let (stdout, stderr) = (self.child.stdout.take(), self.child.stderr.take());
+        let (stdout, stderr) = tokio::try_join!(read_all(stdout), read_all(stderr))?;
+        let status = self.reap().await?;
+        Ok(std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
     }
 
     /// Waits for it to end.
     pub async fn wait(mut self) -> std::io::Result<std::process::ExitStatus> {
-        let status = self
-            .child
-            .as_mut()
-            .expect("a LocalChild is waited for once")
-            .wait()
-            .await;
+        self.reap().await
+    }
+
+    async fn reap(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.child.wait().await?;
         self.group = None;
-        status
+        Ok(status)
     }
 }
 
 impl Drop for LocalChild {
-    #[allow(clippy::disallowed_methods)] // sh's own `kill`: no program is looked up.
     fn drop(&mut self) {
         if let Some(group) = self.group {
-            // std has no killpg. The group's leader isn't reaped yet (its
-            // Child is dropped after this), so the group's id is still its.
-            let _ = std::process::Command::new("/bin/sh")
-                .args(["-c", r#"kill -s KILL -- "-$1""#, "sh", &group.to_string()])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            // Not reaped yet (that clears `group`), so the program, a zombie
+            // at most, still holds its pid and with it the group's id: the
+            // signal can reach no one else's. Its Child, dropped after this,
+            // reaps it.
+            // SAFETY: killpg takes two integers and touches no memory.
+            unsafe { libc::killpg(group, libc::SIGKILL) };
         }
     }
 }
