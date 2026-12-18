@@ -332,10 +332,12 @@ test("Claude Code: a resumed session's name is the person's latest own from its 
 });
 
 test("Claude Code: Sheepy's commands become its control requests and messages; ones it can't take are errors", async (t) => {
-  const s = chat(t, "claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } });
+  const s = chat(t, "claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } },
+    { args: ["--model", "opus"] });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "model", model: "claude-sonnet-9" });
   await s.event("the refused model", (e) => e.t === "error");
+  assert.equal(s.state().model, "opus", "a model Claude Code refused isn't the session's: still the one in use");
   await s.command({ c: "model", model: "claude-sonnet-4-5" });
   await s.command({ c: "mode", mode: "plan" });
   await s.command({ c: "send", text: "/rename Checkout fix" });
@@ -365,7 +367,7 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
     control(7, "mcp_reconnect", { serverName: "github" }),
   ]);
   assert.deepEqual(s.events("ready", "commands", "mcp", "error"), [
-    { t: "ready", session: null, log: null, model: null },
+    { t: "ready", session: null, log: null, model: "opus" },
     COMMANDS,
     { t: "mcp", servers: [] },
     { t: "error", text: "Model claude-sonnet-9 isn't available" },
