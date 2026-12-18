@@ -153,7 +153,10 @@ const MOVING_KEYS = ["tab", "up", "down", "left", "right", "home", "end", "pageu
  * The ways a key press can be read: by what it types (`typed`, most likely
  * first), and by where the key is on a US keyboard (`at`), for when what it
  * types has no shortcut.
- * - A letter or a digit is what it types ("z" on a German keyboard's Y key).
+ * - A letter or a digit is what it types ("z" on a German keyboard's Y key),
+ *   and so is a key that types a sign no US key has (ü, ù, é): no other key
+ *   of that keyboard types it. With ⌥, what these type changes, so then
+ *   they're only where the key is.
  * - A sign is itself, without the ⇧ or ⌥ some keyboards need to type it
  *   ("/" is ⇧7 on a German keyboard, "]" is ⌥6; a US keyboard's ⌥ signs
  *   aren't ASCII). On its own US key, a sign typed with ⇧ is that key with
@@ -177,7 +180,7 @@ function readings(e) {
   const sign = k.length === 1 && /[!-~]/.test(k) && !/[a-z0-9]/i.test(k) ? k : null;
   const key = placed(code);
   const byPlace = key ? chord(held, key) : null;
-  if (!sign) return { typed: [], at: byPlace };
+  if (!sign) return { typed: ownSign(k) && !e.altKey ? [chord(held, k.toLowerCase())] : [], at: byPlace };
   const plain = held.filter((m) => m !== "shift" && m !== "alt");
   /** @type {string[]} */
   const typed = [];
@@ -192,6 +195,11 @@ function readings(e) {
 
 function chord(mods, key) {
   return [...mods, key].join("+");
+}
+
+// A sign no US key types, as a key types it ("ü", "ù"; not "Dead").
+function ownSign(k) {
+  return [...k].length === 1 && k > "~" && /\S/.test(k);
 }
 
 /**
@@ -242,7 +250,8 @@ export function normalChord(text) {
 }
 
 function isKey(k) {
-  return Object.values(NAMED).includes(k) || /^f([1-9]|1[0-9])$/.test(k) || (k.length === 1 && /[!-~]/.test(k) && !/[A-Z]/.test(k));
+  return Object.values(NAMED).includes(k) || /^f([1-9]|1[0-9])$/.test(k) || (k.length === 1 && /[!-~]/.test(k) && !/[A-Z]/.test(k))
+    || (ownSign(k) && k === k.toLowerCase());
 }
 
 /** How a shortcut is shown: "shift+cmd+f" → "⇧⌘F". */
@@ -450,6 +459,28 @@ export function setChord(changes, id, chord, { replace = true, also = [], action
   if (locked) return { error: locked };
   const warning = DIALOG_KEYS[c] ? `${formatChord(c)} ${DIALOG_KEYS[c]}; set here, it runs this action there instead.` : undefined;
   return { changes: tidy(next, actions), took, warning };
+}
+
+/** Why a press can't be set: once set, it wouldn't run the action again. */
+export const UNUSABLE = "That key can't be used here; try another.";
+
+/**
+ * Setting the shortcut a key press makes for action `id`, as the panel
+ * records it: the press as it's read first (chordOf), taking the other ways
+ * it's read from other actions too (setChord's `also`). Refused when the
+ * press, once set, wouldn't run `id` (UNUSABLE): Stop on a key read only by
+ * where it is. null for a modifier on its own.
+ * @param {Keys} changes
+ * @param {string} id
+ * @param {KeyboardEvent} e
+ * @param {{ replace?: boolean, actions?: { id: string, keys: string[] }[] }} [options]
+ */
+export function recordPress(changes, id, e, { replace = true, actions = ACTIONS } = {}) {
+  const [chord, ...also] = chordsOf(e);
+  if (!chord) return null;
+  const r = setChord(changes, id, chord, { replace, also, actions });
+  if (r.changes && pressed(e, keysOf(r.changes, actions))?.id !== id) return { error: UNUSABLE };
+  return r;
 }
 
 /**

@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useReturnFocus } from "./focus";
-import { ACTIONS, chordsOf, formatChord, keysOf, parseKeys, setChord, removeChord, resetAction, changed, filterActions, shortcutHint } from "../lib/keys.js";
+import { ACTIONS, CANCEL, chordOf, formatChord, keysOf, parseKeys, recordPress, removeChord, resetAction, changed, filterActions, shortcutHint } from "../lib/keys.js";
 import { commandList } from "../lib/commands.js";
 
 type Changes = Record<string, string[]>;
@@ -74,11 +74,11 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
     const press = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
-      if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) { setSetting(null); return; }
-      // The press is recorded as it's read first; the other ways it's read leave other actions too.
-      const [chord, ...also] = chordsOf(e);
-      if (!chord) return;
-      const r = setChord(changesNow.current, setting.id, chord, { replace: !setting.add, also, actions: all });
+      const chord = chordOf(e);
+      // Esc and ⌘. cancel, as in every Mac dialog.
+      if ((e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) || chord === CANCEL) { setSetting(null); return; }
+      const r = recordPress(changesNow.current, setting.id, e, { replace: !setting.add, actions: all });
+      if (!r) return;
       if (r.error !== undefined || !r.changes || !r.took) { setNote({ text: r.error ?? "That isn't a shortcut.", error: true }); return; }
       if (r.warning && warned !== chord) { warned = chord; setNote({ text: `${r.warning} Press it again to set it.`, error: true }); return; }
       onChange(r.changes);

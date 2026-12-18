@@ -91,8 +91,11 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   terminal only ⌘ ones and ⌃\`. On any keyboard, a shortcut works by the
   sign the keys type: ⌘/ is ⇧⌘7 on a German keyboard, ⌘] is ⌥⌘6 there
   and ⌥⇧⌘) on a French one, and ⇧⌘[ is ⌥⌘8 or ⌥⌘( (they type {). A digit
-  key is its digit too (⌘& is ⌘1 on a French keyboard), and a key that
-  types no sign (ü, é, a dead key) is the key a US keyboard has there.
+  key is its digit too (⌘& is ⌘1 on a French keyboard), a key that
+  types a letter no US key has is that letter (⌘ü, ⌘ù), and a dead key
+  is the key a US keyboard has there; a key that wouldn't run the action
+  once set (a dead key, for *Stop the agent*) is refused. While the list
+  waits for a key, Esc or ⌘. cancels.
   ⌃\` is the key left of 1 on every keyboard. The number pad's + zooms
   in too.
 

@@ -597,3 +597,106 @@ describe("the shortcuts panel, from the keyboard and against lockouts", () => {
   });
 });
 
+
+describe("⌘. is Cancel in every dialog, and while the panel waits for a key", () => {
+  const stops = () => { const seen = { n: 0 }; window.addEventListener("sheepy:stop", () => seen.n++); return seen; };
+  const cmdDot = (target: any = window) => press(".", { metaKey: true, code: "Period" }, target);
+  const openTune = async () => {
+    withUnread("t1");
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    return messageBox();
+  };
+
+  it("closes ⌘K, New session and Agent settings from the field that has the keyboard, and stops nothing", async () => {
+    const seen = stops();
+    await openTune();
+    press("k", { metaKey: true });
+    const find = within(await screen.findByRole("dialog", { name: "Commands" })).getByRole("combobox");
+    await waitFor(() => expect(document.activeElement).toBe(find));
+    cmdDot(find);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Commands" })).toBeNull());
+    press("n", { metaKey: true });
+    const fresh = await screen.findByRole("dialog", { name: "New Claude Code session" });
+    await waitFor(() => expect(fresh.contains(document.activeElement)).toBe(true));
+    cmdDot(document.activeElement);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New Claude Code session" })).toBeNull());
+    press(",", { metaKey: true });
+    const settings = await screen.findByRole("dialog", { name: "Agent settings" });
+    const host = settings.querySelector("select") as HTMLSelectElement;
+    host.focus();
+    cmdDot(host);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agent settings" })).toBeNull());
+    expect(seen.n).toBe(0);
+  });
+
+  it("is ⌘. whatever key Stop has: ⌘. cancels, and Stop's own key still stops", async () => {
+    localStorage.setItem("keys", JSON.stringify({ stop: ["ctrl+cmd+x"] }));
+    const seen = stops();
+    const box = await openTune();
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    const cancel = within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    cmdDot(cancel);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    press("x", { metaKey: true, ctrlKey: true }, box);
+    expect(seen.n).toBe(1);
+  });
+
+  // Dialogs of one layer stack in page order, and every dialog sits above the menus.
+  it("with the focus nowhere, goes to the dialog on top: the confirmation over the panel", async () => {
+    await openTune();
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    const cancel = within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    press("/", { metaKey: true }, cancel);
+    await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
+    (document.activeElement as HTMLElement | null)?.blur();
+    cmdDot(document.body);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    expect(screen.getByRole("dialog", { name: "Keyboard shortcuts" })).toBeTruthy();
+  });
+
+  it("with the focus nowhere, goes to the dialog on top: Agent settings over the View menu", async () => {
+    await openTune();
+    fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar, names and zoom"));
+    press(",", { metaKey: true }, document.body);
+    await screen.findByRole("dialog", { name: "Agent settings" });
+    expect(document.querySelector(".view-menu .popover")).toBeTruthy();
+    (document.activeElement as HTMLElement | null)?.blur();
+    cmdDot(document.body);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agent settings" })).toBeNull());
+  });
+
+  it("while the panel waits for a key, ⌘. cancels, as Esc does", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Set the shortcut for Fork this session" }));
+    cmdDot();
+    await waitFor(() => expect(panel().queryByRole("button", { name: "Cancel" })).toBeNull());
+    expect(localStorage.getItem("keys")).toBeNull();
+    expect(panel().getByRole("button", { name: "Remove ⌘. from Stop the agent" })).toBeTruthy();
+  });
+
+  it("a key that, once set, wouldn't run the action is refused with a note", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Change the shortcut for Stop the agent" }));
+    press("Dead", { metaKey: true, code: "BracketLeft" });
+    expect(panel().getByRole("alert").textContent).toBe("That key can't be used here; try another.");
+    press("Escape");
+    expect(localStorage.getItem("keys")).toBeNull();
+  });
+
+  it("the close confirmation names the search shortcut as it's set", async () => {
+    localStorage.setItem("keys", JSON.stringify({ search: ["alt+cmd+f"] }));
+    await openTune();
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    const ask = await screen.findByRole("alertdialog");
+    expect(ask.textContent).toContain("you can resume it from Archived (⌥⌘F).");
+  });
+});

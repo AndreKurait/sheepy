@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   ACTIONS, chordOf, normalChord, formatChord, shortcutHint, parseKeys, keysOf, actionOf, runsAt,
-  inTextField, setChord, refusal, removeChord, resetAction, changed, filterActions, pressed, chordsOf,
+  inTextField, setChord, refusal, removeChord, resetAction, changed, filterActions, pressed, chordsOf, recordPress,
 } from "../src/lib/keys.js";
 import { commandList } from "../src/lib/commands.js";
 
@@ -27,7 +27,7 @@ test("a key that types something else with ⇧ or ⌥ is read by where it is", (
   assert.equal(chordOf(press("!", { metaKey: true, shiftKey: true }, "Digit1")), "shift+cmd+1");
   assert.equal(chordOf(press("å", { metaKey: true, altKey: true }, "KeyA")), "alt+cmd+a");
   assert.equal(chordOf(press("Dead", { ctrlKey: true }, "Backquote")), "ctrl+`", "a keyboard where ` is a dead key");
-  assert.equal(chordOf(press("ö", { metaKey: true }, "BracketLeft")), "cmd+[", "a keyboard with other keys there");
+  assert.deepEqual(chordsOf(press("ö", { metaKey: true }, "BracketLeft")), ["cmd+ö", "cmd+["], "a keyboard with other keys there: its own sign, then where it is");
   // A layout's own letters count as what they type: ⌘Z on a German keyboard is ⌘Z.
   assert.equal(chordOf(press("z", { metaKey: true }, "KeyY")), "cmd+z");
 });
@@ -466,7 +466,7 @@ test("a menu picked from by typing (the Model and Effort menus) counts as a text
 
 
 // Setting a shortcut from a key press, as the panel does: every way the press is read leaves other actions.
-const record = (id, e, changes = {}) => setChord(changes, id, chordOf(e), { also: chordsOf(e).slice(1) });
+const record = (id, e, changes = {}) => recordPress(changes, id, e) ?? {};
 const french = {
   colon: press(":", { metaKey: true }, "Period"), semicolon: press(";", { metaKey: true }, "Comma"),
   dollar: press("$", { metaKey: true }, "BracketRight"), star: press("*", { metaKey: true, shiftKey: true }, "BracketRight"),
@@ -536,4 +536,29 @@ test("the emoji picker and Look Up are the Mac's", () => {
 test("⌥ letters and the number pad's digits go by where the key is", () => {
   assert.equal(chordOf(press("a", { metaKey: true, altKey: true }, "KeyQ")), "alt+cmd+q", "⌥ changes what a letter types");
   assert.equal(chordOf(press("1", { metaKey: true, altKey: true }, "Numpad1")), "alt+cmd+1");
+});
+
+test("a key that types a sign of its own (ù, ü) is that sign, so it can't take another key's", () => {
+  const ugrave = press("ù", { metaKey: true }, "Quote");
+  const four = press("'", { metaKey: true }, "Digit4");
+  assert.equal(chordOf(ugrave), "cmd+ù");
+  assert.equal(formatChord(chordOf(ugrave)), "⌘Ù");
+  const r = record("fork-session", ugrave);
+  assert.deepEqual([r.changes, r.took], [{ "fork-session": ["cmd+ù"] }, []]);
+  assert.equal(run(ugrave, r.changes), "fork-session");
+  assert.equal(run(four, r.changes), "session-4", "French ⌘ on the 4 key, which types ', is still Session 4");
+  assert.equal(run(press("ü", { metaKey: true }, "BracketLeft")), "back", "with nothing on ⌘ü, it's the key a US keyboard has there");
+  assert.equal(run(press("å", { metaKey: true, altKey: true }, "KeyA")), "next-unread", "a sign typed with ⌥ is still where the key is");
+  const known = new Set(ACTIONS.map((a) => a.id));
+  assert.deepEqual(parseKeys('{"fork-session":["Cmd+Ü"]}', known), { "fork-session": ["cmd+ü"] });
+});
+
+test("a press that, once set, wouldn't run the action again is refused", () => {
+  const dead = press("Dead", { metaKey: true }, "BracketLeft");
+  assert.match(record("stop", dead).error ?? "", /That key can't be used here; try another/, "French ^ is ⌘[ only by where it is, and Stop never runs that way");
+  assert.ok(record("back", dead).changes, "Back can: it runs by where a key is");
+  const umlaut = record("stop", press("ü", { metaKey: true }, "BracketLeft"));
+  assert.deepEqual(umlaut.changes?.stop, ["cmd+ü"]);
+  assert.equal(run(press("ü", { metaKey: true }, "BracketLeft"), umlaut.changes), "stop", "German ⌘ü stops the agent once set");
+  assert.equal(recordPress({}, "stop", press("Shift", { shiftKey: true })), null, "a modifier on its own is nothing yet");
 });

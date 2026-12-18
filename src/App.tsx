@@ -657,22 +657,29 @@ const STEPS = new Map([
 // Places that use plain keys and Esc themselves, as text fields do: dialogs,
 // menus and the file viewer.
 const OWN_KEYS = '[role="dialog"], [role="alertdialog"], .popover, .viewer';
+// Modal dialogs and confirmations, which sit over the page's menus.
+const MODALS = '[aria-modal="true"], [role="alertdialog"]';
 // What takes Esc wherever the focus is, while it's open: a modal dialog, a
 // confirmation, a menu.
-const HOLDS_KEYS = '[aria-modal="true"], [role="alertdialog"], .popover';
+const HOLDS_KEYS = `${MODALS}, .popover`;
 
 // Dialogs and menus, where ⌘. is Cancel, as in every Mac dialog.
 const DIALOGS = '[role="dialog"], [role="alertdialog"], .popover';
 
+/** The last match of a selector in the page: the one on top, as they share a layer. */
+function topmost(selector: string): HTMLElement | null {
+  const open = document.querySelectorAll<HTMLElement>(selector);
+  return open[open.length - 1] ?? null;
+}
+
 /**
- * The dialog or menu a key press is for: where it was pressed, or the open
- * modal or menu (the last one opened) when the focus isn't in one; or null.
- * Its Esc closes it.
+ * The dialog or menu a key press is for: where it was pressed, or, when the
+ * focus isn't in one, the dialog on top, else the open menu; or null. Its Esc
+ * closes it.
  */
 function dialogOf(el: HTMLElement | null): HTMLElement | null {
   if (el?.closest?.(DIALOGS)) return el;
-  const open = document.querySelectorAll<HTMLElement>(HOLDS_KEYS);
-  return open[open.length - 1] ?? null;
+  return topmost(MODALS) ?? topmost(".popover");
 }
 
 /** Where a key was pressed, for which shortcuts run there (lib/keys.js runsAt). */
