@@ -345,14 +345,14 @@ mod tests {
         std::fs::write(sha, sum.stdout).unwrap();
         // The machine can't download it (6); writing what it's sent works.
         // Sending to "first" notes the download folders there are; sending
-        // to "slow" takes longer than anyone waits.
+        // to "slow" says it was reached, then never ends.
         let tmp = home.join(".tmp");
         let sent = Exec::exited(0, "", "").raw().script();
         let herdr = hc::fake::Herdr::new(&format!(
             r#"case "$2 $4" in
   "--json "*) {cant} ;;
   "-i first") ls -d {tmp}/sheepy-encontra-* > "$HERDR_STAND_IN/seen"; {sent} ;;
-  "-i slow") exec sleep 5 ;;
+  "-i slow") : > "$HERDR_STAND_IN/reached"; exec sleep 30 ;;
   *) {sent} ;;
 esac"#,
             cant = Exec::exited(6, "couldn't download encontra\n", "")
@@ -380,10 +380,20 @@ esac"#,
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].starts_with(tmp.to_str().unwrap()), "{seen:?}");
         assert_eq!(downloads(), 0);
-        // Gone too when Sheepy stops waiting halfway.
-        let given_up =
-            tokio::time::timeout(Duration::from_secs(1), install_encontra(Some("slow"))).await;
-        assert!(given_up.is_err(), "{given_up:?}");
+        // Gone too when Sheepy stops waiting halfway: given up on once the
+        // send has begun, with its download folder still there.
+        let reached = herdr.dir().join("reached");
+        let mut slow = Box::pin(install_encontra(Some("slow")));
+        tokio::select! {
+            ended = &mut slow => panic!("the send ended: {ended:?}"),
+            () = async {
+                while !reached.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        assert_eq!(downloads(), 1, "while it's sent");
+        drop(slow);
         assert_eq!(downloads(), 0, "a call given up on");
         for _ in 0..40 {
             let (a, b) = tokio::join!(install_encontra(Some("a")), install_encontra(Some("b")));
