@@ -325,8 +325,8 @@ pub struct Follows(pub Mutex<HashMap<String, JoinHandle<()>>>);
 /// { id, lines: [{ at, line }], from, to, first, reset, truncated, error }.
 /// `plain`: read the file itself, not through encontra, whose pages leave
 /// out side-chain lines — every line of a sub-agent's own log is one.
-pub fn follow(
-    app: AppHandle,
+pub fn follow<R: tauri::Runtime>(
+    app: AppHandle<R>,
     follows: &Follows,
     id: String,
     on: Option<String>,
