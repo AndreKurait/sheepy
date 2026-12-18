@@ -57,18 +57,29 @@ pub async fn read(machine: Option<&str>, agent: &str) -> Result<Value, String> {
 }
 
 /// Writes $1 (from home) with the new text, from $2 (here) or stdin
-/// (another machine): the old file kept as <file>.sheepy-backup, its mode
-/// kept, the new one swapped in whole. A folder that can't be made is
-/// said in Sheepy's words, naming it: mkdir's own differ between systems,
-/// and some name nothing. GNU's stat first: its `-f` is the file system's
-/// status, which prints and fails, while the BSDs' `-c` prints nothing.
-const WRITE: &str = r#"f="$HOME/$1"; d=$(dirname "$f")
+/// (another machine), and prints $1's path. A link (a dotfiles setup) stays
+/// a link: the file it leads to is written. The old text is kept beside $1
+/// as <file>.sheepy-backup; the new one is swapped in whole, with the old
+/// file's mode less writing by others (`stat -L`: the file's, not a link's
+/// 777), and only its owner's for a new one. A folder that can't be made
+/// is said in Sheepy's words, naming it: mkdir's own differ between
+/// systems, and some name nothing. GNU's stat first: its `-f` is the file
+/// system's status, which prints and fails, while the BSDs' `-c` prints
+/// nothing.
+const WRITE: &str = r#"umask 077
+o="$HOME/$1"; f=$o; n=0
+while [ -L "$f" ] && [ "$n" -lt 40 ]; do
+  l=$(readlink "$f") || exit 1
+  case $l in /*) f=$l ;; *) f=$(dirname "$f")/$l ;; esac
+  n=$((n + 1))
+done
+d=$(dirname "$f")
 mkdir -p "$d" 2>/dev/null || { echo "can't make the folder $d" >&2; exit 1; }
-[ -f "$f" ] && cp -p "$f" "$f.sheepy-backup"
+[ -f "$f" ] && cp -p "$f" "$o.sheepy-backup"
 t="$f.sheepy-new"
 if [ "$#" -ge 2 ]; then printf '%s' "$2" > "$t"; else cat > "$t"; fi || exit 1
-[ -f "$f" ] && chmod "$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f")" "$t" 2>/dev/null
-mv -f "$t" "$f" && echo "$f""#;
+if [ -f "$f" ]; then chmod "$(stat -L -c %a "$f" 2>/dev/null || stat -L -f %Lp "$f")" "$t" 2>/dev/null; fi
+chmod go-w "$t" && mv -f "$t" "$f" && echo "$o""#;
 
 /// Writes the file after checking it, keeping the old one as
 /// <file>.sheepy-backup (the last one only).
@@ -276,6 +287,105 @@ mod tests {
                 .starts_with("not valid TOML")
         );
         assert!(check("kiro", "{}").is_err());
+    }
+
+    fn mode_of(path: &std::path::Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_is_never_looser_than_it_was_nor_writable_by_others() {
+        let home = fake::Home::new();
+        let codex = home.write(".codex/config.toml", "model = \"a\"\n");
+        set_mode(&codex, 0o666);
+        let claude = home.write(".claude/settings.json", "{}");
+        set_mode(&claude, 0o640);
+        write(None, "codex", "model = \"b\"\n").await.unwrap();
+        write(None, "claude", "{\"a\": 1}").await.unwrap();
+        assert_eq!(mode_of(&codex), 0o644, "no longer writable by others");
+        assert_eq!(mode_of(&claude), 0o640, "as it was");
+        // One that wasn't there: only its owner's.
+        std::fs::remove_file(&codex).unwrap();
+        write(None, "codex", "model = \"c\"\n").await.unwrap();
+        assert_eq!(mode_of(&codex), 0o600);
+    }
+
+    #[tokio::test]
+    async fn saving_through_a_link_writes_the_file_it_leads_to_with_its_mode() {
+        let home = fake::Home::new();
+        // A dotfiles setup: ~/.claude/settings.json links to the repository's
+        // file (relatively), ~/.codex/config.toml to a link (absolutely)
+        // that leads to another.
+        let claude = home.write("dotfiles/claude.json", "{\"old\": 1}");
+        set_mode(&claude, 0o600);
+        let codex = home.write("dotfiles/codex.toml", "model = \"a\"\n");
+        set_mode(&codex, 0o664);
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let claude_link = home.join(".claude/settings.json");
+        std::os::unix::fs::symlink("../dotfiles/claude.json", &claude_link).unwrap();
+        std::os::unix::fs::symlink("codex.toml", home.join("dotfiles/codex-current")).unwrap();
+        let codex_link = home.join(".codex/config.toml");
+        std::os::unix::fs::symlink(home.join("dotfiles/codex-current"), &codex_link).unwrap();
+
+        assert_eq!(
+            write(None, "claude", "{\"new\": 2}").await.unwrap(),
+            claude_link.to_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_link(&claude_link).unwrap(),
+            std::path::Path::new("../dotfiles/claude.json"),
+            "still the link"
+        );
+        assert_eq!(std::fs::read_to_string(&claude).unwrap(), "{\"new\": 2}");
+        assert_eq!(mode_of(&claude), 0o600, "the file's mode, not the link's");
+        // The backup is beside the link, not in the repository.
+        assert_eq!(
+            std::fs::read_to_string(home.join(".claude/settings.json.sheepy-backup")).unwrap(),
+            "{\"old\": 1}"
+        );
+
+        write(None, "codex", "model = \"b\"\n").await.unwrap();
+        assert_eq!(
+            std::fs::read_link(&codex_link).unwrap(),
+            home.join("dotfiles/codex-current")
+        );
+        assert_eq!(
+            std::fs::read_link(home.join("dotfiles/codex-current")).unwrap(),
+            std::path::Path::new("codex.toml")
+        );
+        assert_eq!(std::fs::read_to_string(&codex).unwrap(), "model = \"b\"\n");
+        assert_eq!(mode_of(&codex), 0o644, "as it was, less others' writing");
+        let mut left: Vec<String> = std::fs::read_dir(home.join("dotfiles"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["claude.json", "codex-current", "codex.toml"]);
+    }
+
+    #[tokio::test]
+    async fn saving_on_another_machine_through_a_link_keeps_it() {
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let file = home.join("dotfiles/claude.json");
+        std::fs::write(&file, "{}").unwrap();
+        set_mode(&file, 0o600);
+        let link = home.join(".claude/settings.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert_eq!(
+            write(Some("vps"), "claude", "{\"a\": 1}").await.unwrap(),
+            "~/.claude/settings.json"
+        );
+        assert_eq!(std::fs::read_link(&link).unwrap(), file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{\"a\": 1}");
+        assert_eq!(mode_of(&file), 0o600);
     }
 
     #[tokio::test]
