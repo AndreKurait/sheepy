@@ -453,23 +453,40 @@ mod tests {
         (s.cols, s.rows)
     }
 
+    /// `hc attach` as the stand-in: it says what it attached to and its
+    /// pid, then prints back each line typed, until it's ended. Like the
+    /// real one, which puts its terminal in raw mode (herdr-core
+    /// crates/herdr-core/src/attach.rs:174, `RawMode::enter`, `cfmakeraw`),
+    /// it takes end-of-input for a byte, not an end: so only ending its
+    /// program ends a view (portable-pty's writer, dropped, types "\n" and
+    /// ^D, which would end a plain `read`).
+    const ATTACH: &str = r#"stty eof undef
+printf 'attached to %s as %s\n' "$2" "$$"
+while IFS= read -r line; do printf 'typed %s\n' "$line"; done"#;
+
+    /// Waits for the stand-in's first line on view `id`: the pid it
+    /// said, added to `ends` (so a failed test leaves it ended).
+    fn attached(events: &Events, id: &str, address: &str, ends: &hc::fake::EndsOnPanic) {
+        let said = format!("attached to {address} as ");
+        let shown = events.shown_until(id, "\r\n");
+        let pid = shown
+            .strip_prefix(&said)
+            .and_then(|rest| rest.strip_suffix("\r\n"))
+            .unwrap_or_else(|| panic!("not {said:?}: {shown:?}"));
+        ends.add(pid);
+    }
+
     #[test]
     fn a_view_shows_its_terminal_takes_what_is_typed_and_resizes_until_closed() {
         // A view starts in the home folder: a fake one.
         let _home = hc::fake::Home::new();
-        // hc attach as the stand-in: it says what it attached to, then
-        // prints back the line it's typed.
-        let herdr = hc::fake::Herdr::new(
-            r#"printf 'attached to %s\n' "$2"; read line; printf 'typed %s\n' "$line"; read wait"#,
-        );
+        let ends = hc::fake::EndsOnPanic::default();
+        let herdr = hc::fake::Herdr::new(ATTACH);
         let ptys = Ptys::default();
         let (emit, events) = events();
         let cmd = attach_command("devdesk/t7").unwrap();
         start(emit, &ptys, "v1".into(), cmd, 80, 24).unwrap();
-        assert_eq!(
-            events.shown_until("v1", "attached to devdesk/t7\r\n"),
-            "attached to devdesk/t7\r\n"
-        );
+        attached(&events, "v1", "devdesk/t7", &ends);
         assert_eq!(herdr.calls(), calls(&[&["attach", "devdesk/t7"]]));
         input(&ptys, "v1", "hello\r").unwrap();
         // The terminal echoes what's typed, then the program answers.
@@ -482,6 +499,7 @@ mod tests {
         assert_eq!(size_of(&ptys, "v1"), (120, 40));
         resize(&ptys, "v1", 0, 0).unwrap();
         assert_eq!(size_of(&ptys, "v1"), (10, 2), "kept sane");
+        // Closing ends the program (it wouldn't end by itself).
         close(&ptys, "v1");
         events.ended("v1");
         assert!(ptys.0.lock().unwrap().is_empty());
@@ -494,11 +512,8 @@ mod tests {
     fn a_view_opened_again_under_its_id_replaces_the_one_there() {
         // A view starts in the home folder: a fake one.
         let _home = hc::fake::Home::new();
-        // hc attach as the stand-in: it says which terminal it shows, then
-        // waits for a line (t2 prints it back).
-        let _herdr = hc::fake::Herdr::new(
-            r#"echo "showing $2"; read line; [ "$2" = t2 ] && echo "got $line""#,
-        );
+        let ends = hc::fake::EndsOnPanic::default();
+        let herdr = hc::fake::Herdr::new(ATTACH);
         let ptys = Ptys::default();
         let (emit_old, old) = events();
         start(
@@ -510,7 +525,7 @@ mod tests {
             24,
         )
         .unwrap();
-        assert_eq!(old.shown_until("v1", "showing t1\r\n"), "showing t1\r\n");
+        attached(&old, "v1", "t1", &ends);
         let (emit_new, new) = events();
         start(
             emit_new,
@@ -521,14 +536,19 @@ mod tests {
             24,
         )
         .unwrap();
-        // The first one's program is ended while the second still waits for its line.
+        // The first one's program is ended (it wouldn't end by itself);
+        // the second goes on.
         old.ended("v1");
-        assert_eq!(new.shown_until("v1", "showing t2\r\n"), "showing t2\r\n");
+        attached(&new, "v1", "t2", &ends);
         input(&ptys, "v1", "x\r").unwrap();
-        assert_eq!(new.shown_until("v1", "got x\r\n"), "x\r\ngot x\r\n");
-        new.ended("v1");
+        assert_eq!(new.shown_until("v1", "typed x\r\n"), "x\r\ntyped x\r\n");
         assert_eq!(ptys.0.lock().unwrap().len(), 1, "one view under the id");
         close(&ptys, "v1");
+        new.ended("v1");
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["attach", "t1"], &["attach", "t2"]])
+        );
     }
 
     /// Tauri's mock app with the views kept, and what it sends the window
@@ -546,12 +566,11 @@ mod tests {
 
     #[test]
     fn the_window_opens_a_view_types_into_it_resizes_and_closes_it() {
+        use tauri::Manager;
         // A view starts in the home folder: a fake one.
         let _home = hc::fake::Home::new();
-        use tauri::Manager;
-        let herdr = hc::fake::Herdr::new(
-            r#"echo "attached to $2"; read line; echo "typed $line"; read wait"#,
-        );
+        let ends = hc::fake::EndsOnPanic::default();
+        let herdr = hc::fake::Herdr::new(ATTACH);
         let (app, events) = app_with_views();
         let ptys = || app.state::<Ptys>();
         terminal_open(
@@ -563,10 +582,7 @@ mod tests {
             30,
         )
         .unwrap();
-        assert_eq!(
-            events.shown_until("v1", "attached to vps/t2\r\n"),
-            "attached to vps/t2\r\n"
-        );
+        attached(&events, "v1", "vps/t2", &ends);
         terminal_input(ptys(), "v1".into(), "hi\r".into()).unwrap();
         assert_eq!(
             events.shown_until("v1", "typed hi\r\n"),
@@ -695,17 +711,17 @@ mod tests {
             assert_eq!(err.as_deref(), Some("no ssh target for elsewhere"));
         }
         {
-            // herdr-core's errors are JSON on stderr (its guide, `hc --help`).
+            // herdr-core that can't start its core (client.rs:68-69, 133-134, 267).
             let _herdr = hc::fake::Herdr::answering(&Answer::error(
-                Kind::Usage,
-                "no core",
-                "see `hc --help`",
+                Kind::Unavailable,
+                "core did not stop or start within 15 s",
+                "check the core log in the state directory",
             ));
             let err = shell_command(Some("devdesk"), None).await.err();
             assert_eq!(
                 err.as_deref(),
                 Some(
-                    r#"can't list the machines: {"error":{"hint":"see `hc --help`","kind":"usage","message":"no core"}}"#
+                    r#"can't list the machines: {"error":{"hint":"check the core log in the state directory","kind":"unavailable","message":"core did not stop or start within 15 s"}}"#
                 )
             );
         }

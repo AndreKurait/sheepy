@@ -755,6 +755,60 @@ mod tests {
         assert_eq!(herdr.stdin(0).unwrap(), br#"{"c":"stop"}"#);
     }
 
+    /// A helper still working at the first look is looked at again until
+    /// it has exited: a stop that gave up, or stopped waiting, would let
+    /// a second agent start on the same conversation.
+    #[tokio::test]
+    async fn stopping_a_helper_waits_while_it_still_works() {
+        let state = |state: &str| {
+            Exec::exited(0, &format!("abc12345\t{}\n", helper_state(state, "")), "")
+                .answer()
+                .script()
+        };
+        let script = format!(
+            r#"case "$2" in
+  -i) {} ;;
+  --json) if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi ;;
+esac"#,
+            Exec::exited(0, "", "").raw().script(),
+            state("exited"),
+            state("working")
+        );
+        let herdr = Herdr::new(&script);
+        assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
+        let got = herdr.calls();
+        let name = command_file(&got[0]);
+        let send: &[&str] = &[
+            "exec",
+            "-i",
+            "--on",
+            "vps",
+            "--timeout",
+            "30",
+            "--",
+            "sh",
+            "-c",
+            SEND,
+            "sh",
+            "abc12345",
+            &name,
+        ];
+        let look: &[&str] = &[
+            "exec",
+            "--json",
+            "--on",
+            "vps",
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            STATES,
+            "sh",
+        ];
+        assert_eq!(got, calls(&[send, look, look]), "two looks");
+    }
+
     #[tokio::test]
     async fn a_helper_no_longer_listed_has_stopped() {
         let script = format!(
@@ -920,7 +974,13 @@ mod tests {
     #[tokio::test]
     async fn a_machine_that_doesnt_answer_once_is_asked_again() {
         let unreachable =
-            Answer::error(Kind::MachineUnknown, "unknown machine \"vps\"", "").script();
+            // machines.rs:99-107, `unknown`.
+            Answer::error(
+                Kind::MachineUnknown,
+                "unknown machine \"vps\"",
+                "no machines yet: hc machine add <ssh-target>",
+            )
+            .script();
         let waiting = Exec::exited(0, &format!("{}\n", helper_state("waiting", "")), "")
             .answer()
             .script();

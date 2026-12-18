@@ -2180,28 +2180,79 @@ pub fn run() {
         .expect("error while running Sheepy");
 }
 
-/// herdr-core's answers, as the real one (0.1.21) gives them, for its
-/// stand-in in tests (hc::fake::Herdr) to give. Shapes are from its API
-/// schema (`hc schema`); errors and exit codes from its guide (`hc --help`
-/// in an agent: "Errors are {error: {kind, message, hint}} on stderr. Exit
-/// codes include 3 not_found, 7 needs_target, 9 blocked, 10
-/// status_mismatch, 11 finished") and from answers it gave to `hc get`,
-/// `hc exec` and `hc machine ls`.
 /// herdr-core's answers that the tests of several files share, made with
-/// the harness's builders (`hc::fake::answer`).
+/// the harness's builders (`hc::fake::answer`). Each is as herdr-core's
+/// source (github.com/herdrdev/herdr-core, crates/herdr-core/src) makes it;
+/// the file and line are on each.
 #[cfg(test)]
 pub(crate) mod answers {
     use crate::hc::fake::answer::{Answer, Kind};
     use serde_json::{Value, json};
 
     /// "no terminal": what `get`, `send`, `keys` and the like answer for an
-    /// address herdr-core doesn't have (crates/herdr-core/src/rpc.rs).
+    /// address herdr-core doesn't have (terminals.rs:346, `no terminal
+    /// {local:?}`). For another machine's (`vps/t9`), that machine is asked
+    /// for its local part only (remote/route.rs:375-387) and its error comes
+    /// back as it is, so it names `t9`.
     pub fn not_found(address: &str) -> Answer {
+        let local = address.split_once('/').map_or(address, |(_, t)| t);
         Answer::error(
             Kind::NotFound,
-            &format!("no terminal \"{address}\""),
+            &format!("no terminal \"{local}\""),
             "see `hc ls --all`",
         )
+    }
+
+    /// `machine add`'s error when ssh can't log in: `cannot reach
+    /// {target}: {why}`, `why` being the last line ssh wrote (machines.rs:
+    /// 285-292, 415-416). ssh's own output goes to herdr-core, not on.
+    pub fn unreachable(target: &str, why: &str) -> Answer {
+        Answer::error(
+            Kind::Unreachable,
+            &format!("cannot reach {target}: {why}"),
+            &format!(
+                "check that `ssh {target}` logs in without a password prompt (keys or an agent)"
+            ),
+        )
+    }
+
+    /// What `run --json` prints of the terminal it started: the short
+    /// form (cli.rs `Cmd::Run`, `short` in cli/output.rs:147-160): the
+    /// facts that aren't null, the status word, the agent (the status's
+    /// app, else the program's name) and where (its `where` label).
+    pub fn short(t: &Value) -> Value {
+        let keep = [
+            "address",
+            "name",
+            "template",
+            "parent",
+            "state",
+            "turn",
+            "exit_code",
+            "signal",
+            "reason",
+            "cwd",
+        ];
+        let mut out: serde_json::Map<String, Value> = keep
+            .iter()
+            .filter_map(|k| {
+                t.get(*k)
+                    .filter(|v| !v.is_null())
+                    .map(|v| (k.to_string(), v.clone()))
+            })
+            .collect();
+        if let Some(word) = t["status"]["state"].as_str() {
+            out.insert("status".into(), word.into());
+        }
+        let program = t["argv"][0].as_str().unwrap_or_default();
+        let agent = t["status"]["app"]
+            .as_str()
+            .unwrap_or_else(|| program.rsplit('/').next().unwrap_or_default());
+        out.insert("agent".into(), agent.into());
+        if let Some(place) = t["labels"]["where"].as_str().filter(|w| !w.is_empty()) {
+            out.insert("where".into(), place.into());
+        }
+        Value::Object(out)
     }
 
     /// A terminal as `get --json` (and `run --json`, `kill`, `keep`,
@@ -2309,7 +2360,7 @@ mod tests {
         assert_eq!(terminal("vps/t3".into()).await.unwrap(), facts);
         assert_eq!(
             terminal("vps/t9".into()).await.unwrap_err(),
-            r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"vps/t9\""}}"#,
+            r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9\""}}"#,
             "the window puts herdr-core's error in words (plainError)"
         );
         assert_eq!(
@@ -2432,19 +2483,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_cant_be_added_says_why() {
-        // The words are herdr-core's (" is unreachable: "), after ssh's.
-        let _herdr = Herdr::new(&format!(
-            "echo 'ssh: connect to host box port 22: Connection refused' >&2; {}",
-            Answer::error(
-                Kind::Unreachable,
-                "box is unreachable: ssh exited with 255",
-                "check that ssh box works"
-            )
-            .script()
+        // herdr-core's error, ssh's last words in it (answers::unreachable).
+        let _herdr = Herdr::answering(&answers::unreachable(
+            "box",
+            "ssh: connect to host box port 22: Connection refused",
         ));
         assert_eq!(
             machine_add("box".into(), None).await.unwrap_err(),
-            r#"{"error":{"hint":"check that ssh box works","kind":"unreachable","message":"box is unreachable: ssh exited with 255"}}"#
+            r#"{"error":{"hint":"check that `ssh box` logs in without a password prompt (keys or an agent)","kind":"unreachable","message":"cannot reach box: ssh: connect to host box port 22: Connection refused"}}"#
         );
     }
 
@@ -2569,14 +2615,27 @@ mod tests {
         assert_eq!(herdr.calls(), calls(&[&on("vps"), &on("bare")]));
     }
 
-    /// The first line `events --json` sends: its snapshot (SubscribeResult).
+    /// The first line `events --json` sends: its snapshot, the
+    /// SubscribeResult (api/types.rs:555-565; plain mode, so no channel:
+    /// cli.rs:737-741, `follow_events`).
     fn snapshot() -> Value {
         json!({
+            "channel": null,
             "seq": 12,
             "terminals": [answers::terminal(
                 "t3", "live", "/w", labels(&[("sheepy.group", "Shop")]), working()
             )],
-            "machines": [{ "name": "vps", "state": "connected" }],
+        })
+    }
+
+    /// A line `events --json` sends after its snapshot: a JSON-RPC
+    /// notification, printed as it comes (cli.rs:742-746). This one, a
+    /// terminal's new title (viewers.rs:287; events.rs:112, 180-181, 196).
+    fn title_event(seq: u64) -> Value {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": { "type": "title", "terminal": "t3", "data": { "title": "Fix the build" }, "seq": seq },
         })
     }
 
@@ -2590,10 +2649,7 @@ mod tests {
     #[tokio::test]
     async fn a_fresh_picture_is_the_first_thing_events_sends() {
         // It goes on with each change; only the snapshot is read.
-        let herdr = Herdr::new(&events(&[
-            snapshot(),
-            json!({ "seq": 13, "event": "status" }),
-        ]));
+        let herdr = Herdr::new(&events(&[snapshot(), title_event(13)]));
         assert_eq!(fresh_picture().await.unwrap(), snapshot());
         assert_eq!(herdr.calls(), calls(&[&["events", "--json"]]));
     }
@@ -2732,15 +2788,16 @@ mod tests {
             ), "").answer().script()
     }
 
-    /// `run --bg --json`'s answer: the new terminal (RunResult).
+    /// `run --bg --json`'s answer: the short form of the new terminal
+    /// (answers::short).
     fn started_as(address: &str) -> String {
-        Answer::ok(&answers::terminal(
+        Answer::ok(&answers::short(&answers::terminal(
             address,
             "live",
             "/srv/shop",
             labels(&[]),
             Value::Null,
-        ))
+        )))
         .script()
     }
 
@@ -3002,7 +3059,7 @@ mod tests {
         );
         assert_eq!(
             restart_timed(&mut clock, "rz/t1".into(), CLAUDE_LOG.into(), None, None).await,
-            Err("no terminal \"rz/t1\"".to_string())
+            Err("no terminal \"t1\"".to_string())
         );
         assert_eq!(
             herdr.calls(),
@@ -3582,21 +3639,49 @@ mod tests {
         }
     }
 
-    /// The helper's inbox takes a command (exec -i reads it first), and
-    /// its state then says it exited.
+    /// The helper's inbox takes a command (exec -i reads it first); its
+    /// state says it's still working at the first look, and exited at the
+    /// next.
     fn helper_stops(machine_key: &str) -> Vec<(&'static str, String)> {
-        let exited = format!(
-            r#"{machine_key}	{{"agent": "claude", "state": "exited", "pid": 4242, "version": 7}}"#
-        );
+        let state = |state: &str| {
+            let line = format!(
+                r#"{machine_key}	{{"agent": "claude", "state": "{state}", "pid": 4242, "version": 7}}"#
+            );
+            Exec::exited(0, &format!("{line}\n"), "").answer().script()
+        };
         vec![
             (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
             (
                 READS_STATES,
-                Exec::exited(0, &format!("{exited}\n"), "")
-                    .answer()
-                    .script(),
+                format!(
+                    r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                    state("exited"),
+                    state("working")
+                ),
             ),
         ]
+    }
+
+    /// The calls of a helper's stop on `machine`, as `helper_stops` answers
+    /// them: the command (its name is the one it was given), then a look
+    /// while it still works and one once it has exited. Nothing else
+    /// happens before it has.
+    fn assert_stopped_first(got: &[Vec<String>], machine: &str) {
+        assert_eq!(got[0][..4], ["exec", "-i", "--on", machine]);
+        let look = argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            "20",
+            "--",
+            "sh",
+            "-c",
+            agentd::STATES,
+            "sh",
+        ]);
+        assert_eq!(got[1..3], [look.clone(), look], "waited for it to exit");
     }
 
     #[tokio::test]
@@ -3655,8 +3740,11 @@ mod tests {
             None,
             None,
         ));
-        let tail = [argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run];
-        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        assert_stopped_first(&got, "ar");
+        assert_eq!(
+            got[3..],
+            [argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run]
+        );
         assert_eq!(
             agent_restart(
                 "ar/t3".into(),
@@ -3723,18 +3811,21 @@ mod tests {
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
         let got = herdr.calls();
-        let tail = [
-            argv(&["rm", "ot/t3"]),
-            look_for("ot", "claude"),
-            terminal,
-            argv(&["label", "ot/t7", "sheepy.group=Shop"]),
-        ];
-        assert_eq!(got[got.len() - tail.len()..], tail[..]);
+        assert_stopped_first(&got, "ot");
+        assert_eq!(
+            got[3..],
+            [
+                argv(&["rm", "ot/t3"]),
+                look_for("ot", "claude"),
+                terminal,
+                argv(&["label", "ot/t7", "sheepy.group=Shop"]),
+            ]
+        );
     }
 
     #[tokio::test]
     async fn a_helper_that_cant_be_stopped_stays_where_it_is() {
-        let herdr = Herdr::new("cat > /dev/null; exit 1");
+        let herdr = Herdr::answering(&Exec::exited(1, "", "").raw());
         assert_eq!(
             agent_to_terminal(
                 "ou/t3".into(),
@@ -4066,7 +4157,14 @@ mod tests {
                 r#""machine add ns4 "*"#,
                 Answer::ok(&json!({"name":"ns4","target":"ns4","id":"id-ns4","host":"ns4.example.com","version":"0.1.21"})).script(),
             ),
-            (r#""machine add "*"#, format!("echo 'ssh: Could not resolve hostname nowhere' >&2; {}", Answer::error(Kind::Unreachable, "nowhere is unreachable: ssh exited with 255", "").script())),
+            (
+                r#""machine add "*"#,
+                answers::unreachable(
+                    "nowhere",
+                    "ssh: Could not resolve hostname nowhere: Name or service not known",
+                )
+                .script(),
+            ),
             (r#""run "*"#, started_as("ns4/t1")),
         ]);
         let herdr = core_answering(&cases);
@@ -4127,7 +4225,7 @@ mod tests {
         .await;
         assert_eq!(
             r,
-            Err(r#"couldn't connect nowhere: {"error":{"hint":"","kind":"unreachable","message":"nowhere is unreachable: ssh exited with 255"}}"#.to_string())
+            Err(r#"couldn't connect nowhere: {"error":{"hint":"check that `ssh nowhere` logs in without a password prompt (keys or an agent)","kind":"unreachable","message":"cannot reach nowhere: ssh: Could not resolve hostname nowhere: Name or service not known"}}"#.to_string())
         );
         let r = start_session(
             &mut timing::Clock::new(),
@@ -4802,8 +4900,7 @@ mod tests {
     #[tokio::test]
     async fn the_event_feed_goes_to_the_window_and_its_full_pictures_are_kept() {
         // events --json: its snapshot, a change, a line that isn't JSON; then it ends.
-        let change =
-            json!({ "seq": 13, "event": "status", "address": "t3", "status": { "state": "idle" } });
+        let change = title_event(13);
         let herdr = Herdr::new(&format!(
             "{}; echo 'not json'",
             events(&[snapshot(), change.clone()])
@@ -5211,14 +5308,15 @@ mod tests {
         std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
         hc::fake::write_program(&claude, "#!/bin/sh\n");
         let herdr = Herdr::answering(&Answer {
-            stdout: "herdr-core 0.1.21\n".into(),
+            // clap's `--version`: its name and version (cli.rs:32, `name = "hc"`).
+            stdout: "hc 0.1.21\n".into(),
             stderr: String::new(),
             code: 0,
         });
         assert_eq!(
             setup_status().await,
             json!({
-                "herdr_core": { "installed": true, "version": "herdr-core 0.1.21" },
+                "herdr_core": { "installed": true, "version": "hc 0.1.21" },
                 "encontra": { "installed": false, "path": null },
                 "claude": claude.to_str().unwrap(),
                 "codex": null,
