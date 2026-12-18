@@ -1454,6 +1454,30 @@ test("locate: a Claude with a record is its record's session, even before that s
   }
 });
 
+test("discover: every readable record of a running Claude is listed, two for one process too; one whose transcript is gone, with no log", (t) => {
+  // As Claude Code's records are while sessions start and end (logs.rs's records_half_written_or_gone test, in Python).
+  const m = claudeMachine(t, [{ pid: 5000002, ppid: 1, tty: "pts/1", comm: "claude", args: "claude", etime: "10:00", cwd: "shop" }]);
+  const record = (sessionId, pid) => JSON.stringify({ pid, sessionId, cwd: "/w", kind: "interactive" });
+  m.write(".claude/sessions/5000002.json", record(CLAUDE.a, 5000002));
+  m.write(".claude/sessions/2.json", record(CLAUDE.b, 5000002));
+  m.write(".claude/sessions/3.json", '{"pid": 12');
+  m.write(".claude/sessions/4.json", "[1]");
+  m.write(".claude/sessions/5009999.json", record(CLAUDE.c, 5009999)); // a session that ended
+  const kept = m.write(`.claude/projects/-w/${CLAUDE.a}.jsonl`, "{}\n");
+  symlinkSync(join(m.root, "deleted.jsonl"), join(m.home, `.claude/projects/-w/${CLAUDE.b}.jsonl`));
+  const listed = JSON.parse(m.run("discover").out).sessions.map((s) => [s.session, s.log]).sort();
+  assert.deepEqual(listed, [[CLAUDE.a, kept], [CLAUDE.b, null]]);
+});
+
+test("a Claude whose record is being written can't be told: no transcript from its --resume", (t) => {
+  for (const via of FOLDER_ROUTES) {
+    const m = claudeMachine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`), via);
+    transcript(m, CLAUDE.a, SINCE_START());
+    m.write(".claude/sessions/5000002.json", '{"pid": 5000002, "sessionId": "9b14');
+    assert.deepEqual(told(m, 5000001), { located: null, sessions: [] }, `${via}: its record, half-written`);
+  }
+});
+
 test("a resumed Claude with no record: none while another running Claude could be that session", (t) => {
   const resumed = (more = {}) => claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`, more);
   const cases = [
@@ -1475,6 +1499,9 @@ test("a resumed Claude with no record: none while another running Claude could b
     transcript(m, CLAUDE.a, SINCE_START());
     m.write(".claude/sessions/5000012.json", JSON.stringify({ pid: 5000012, sessionId: CLAUDE.a, cwd: "/srv/api", kind: "interactive", entrypoint: "cli" }));
     assert.deepEqual(told(m, 5000001).located, null, `${via}: one in another folder whose record names it`);
+    // Or whose record is being written, so which session it names can't be told.
+    m.write(".claude/sessions/5000012.json", `{"pid": 5000012, "sessionId": "${CLAUDE.a.slice(0, 8)}`);
+    assert.deepEqual(told(m, 5000001).located, null, `${via}: one in another folder whose record is being written`);
     // Not one in another folder, resumed with another id, with no record of it.
     const apart = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, `-r ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" })], via);
     const own = transcript(apart, CLAUDE.a, SINCE_START());

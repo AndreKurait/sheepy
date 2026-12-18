@@ -195,17 +195,26 @@ def resumed_claude(pid, words):
 
 @once_per_run
 def claude_records():
-    """Claude Code's record of each session it runs (~/.claude/sessions/<pid>.json),
-    by the pid it names. Not one that can't be read, or is being written."""
-    records = {}
+    """Claude Code's records of the sessions it runs (~/.claude/sessions/<pid>.json),
+    as (pid it names, record) pairs: every one, two naming one pid too. One that
+    can't be read, or is being written, is (the pid its file is named for, None):
+    that process has a record, but which session it names can't be told."""
+    records = []
     for f in glob.glob(os.path.expanduser("~/.claude/sessions/*.json")):
         try:
             with open(f) as fh:
                 d = json.load(fh)
-            records[int(d.get("pid") or 0)] = d
+            records.append((int(d.get("pid") or 0), d))
         except Exception:
-            continue
+            name = os.path.basename(f)[:-len(".json")]
+            if name.isdecimal():
+                records.append((int(name), None))
     return records
+
+
+def recorded_pids():
+    """The processes a Claude Code record names, readable or not."""
+    return {pid for pid, _ in claude_records()}
 
 
 def other_claudes(pid):
@@ -215,16 +224,16 @@ def other_claudes(pid):
     procs = all_processes()
     mine = set(above(pid, procs)) | {pid}
     return [other for other, (_, words) in procs.items()
-            if (is_claude(words) or other in claude_records()) and other not in mine and pid not in above(other, procs)]
+            if (is_claude(words) or other in recorded_pids()) and other not in mine and pid not in above(other, procs)]
 
 
 def could_be(other, session, folder):
     """Whether Claude process `other` could be running session `session`,
     which is written in `folder`: it runs there or its folder can't be read
     (a new session's first write, or /resume, would make it that one), it was
-    resumed with that id, or its record names it."""
+    resumed with that id, or a record of it names it or can't be read."""
     return (cwd_of(other) in (None, folder) or claude_resumed_id(command_line(other)) == session
-            or claude_records().get(other, {}).get("sessionId") == session)
+            or any(d is None or d.get("sessionId") == session for p, d in claude_records() if p == other))
 
 
 def claude_resumed_id(words):
@@ -265,7 +274,7 @@ def locate_transcript(root):
     for pid in pids:
         words = command_line(pid)
         if is_claude(words):
-            if any(p in claude_records() for p in pids):
+            if recorded_pids() & set(pids):
                 return None
             resumed = resumed_claude(pid, words)
             return resumed[1] if resumed else None
@@ -1001,13 +1010,14 @@ def discover():
     found = []
     claude_pids = set()
     # Claude Code: its own record of each running session.
-    for pid, d in claude_records().items():
+    for pid, d in claude_records():
         if pid not in procs:
             continue
-        # Every record claims its process, whatever its kind, so the search
-        # below doesn't list one that isn't a terminal session.
+        # Every record claims its process, whatever its kind and even one that
+        # can't be read yet, so the search below doesn't list one that isn't a
+        # terminal session, or guess at one whose record is being written.
         claude_pids.add(pid)
-        if d.get("kind", "interactive") != "interactive":
+        if d is None or d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
         chain = above(pid, procs)
