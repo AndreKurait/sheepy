@@ -351,7 +351,8 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     seq = [0]
     says_state = [False]  # it sends session_state_changed (older ones don't)
     # The person stopped this turn: Claude Code ends it as an error
-    # (error_during_execution), which isn't one to show them.
+    # (error_during_execution), which isn't one to show them. Once only: the
+    # turn's end, or the person's next message, clears it.
     interrupting = [False]
 
     def asking(**fields):
@@ -557,8 +558,12 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     content = ([{"type": "text", "text": content}] if content else []) + [
                         {"type": "image", "source": {"type": "base64", "media_type": "image/%s" % i.get("ext", "png"), "data": i["data"]}}
                         for i in cmd["images"]]
-                # Working before it's sent: a turn that ends at once then ends here too.
-                h.set(state="working", input_at=int(time.time() * 1000), stopped=False)
+                # Working before it's sent: a turn that ends at once then ends
+                # here too. Still waiting while a question is open; and a Stop
+                # is over once the person goes on.
+                interrupting[0] = False
+                with asks_lock:
+                    h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False)
                 send({"type": "user", "message": {"role": "user", "content": content}})
             elif c == "answer":
                 rid = cmd.get("id")
@@ -689,7 +694,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     out_lock = threading.Lock()
     seq = [0]
     pending = {}  # our request id -> what it was
-    asks = {}     # Codex's request id -> method
+    asks = {}     # Codex's request id -> (method, the thread that asks)
     thread = [None]
     turn = [None]  # the turn in progress
     queue = []     # messages sent while a turn runs: the next turn's
@@ -707,6 +712,12 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     def asking(**fields):
         """The questions it's waiting on into the state, oldest first, with `fields`. Under asks_lock."""
         h.set(asks=[{"id": rid, "text": texts[rid]} for rid in asks if rid in texts], **fields)
+
+    def busy(**fields):
+        """A turn of its own runs: working, or waiting while it lists a question
+        (a sub-agent's, say). Not under asks_lock: it takes it."""
+        with asks_lock:
+            h.set(state="waiting" if texts else "working", **fields)
 
     def queued():
         h.emit("queue", texts=[t for t, _ in queue])
@@ -741,7 +752,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             params["effort"] = settings["effort"]
         # Working before it's asked for: a turn that ends at once then ends here
         # too. New work, even a message queued before the person stopped the last.
-        h.set(state="working", stopped=False)
+        busy(stopped=False)
         request("turn/start", params)
 
     def next_turn():
@@ -766,7 +777,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     # A question it goes on without an answer to isn't blocking.
                     blocking = not (method == "item/tool/requestUserInput" and par.get("isBlocking") is False)
                     with asks_lock:
-                        asks[m["id"]] = method
+                        asks[m["id"]] = (method, par.get("threadId"))
                         h.emit("ask", id=m["id"], tool=CODEX_ASKS[method], kind=method, input=par,
                                reason=par.get("reason"), blocking=blocking)
                         if blocking:
@@ -845,7 +856,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 continue
             if method == "turn/started":
                 turn[0] = (par.get("turn") or {}).get("id") or turn[0]
-                h.set(state="working")
+                busy()
             elif method == "turn/completed":
                 t = par.get("turn") or {}
                 turn[0] = None
@@ -853,7 +864,13 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
                 if t.get("status") == "interrupted":
                     h.set(stopped=True)
-                h.set(state="idle", turns=h.state.get("turns", 0) + 1)
+                with asks_lock:
+                    # The questions this turn asked go with it (Codex says so
+                    # after, as serverRequest/resolved); a sub-agent's still waits.
+                    for rid in [rid for rid, (_, at) in asks.items() if rid in texts and at in (None, thread[0])]:
+                        del asks[rid], texts[rid]
+                        h.emit("asked", id=rid, cancelled=True)
+                    asking(state="waiting" if texts else "idle", turns=h.state.get("turns", 0) + 1)
                 next_turn()
             elif method == "serverRequest/resolved":
                 # A question settled without an answer from here (withdrawn, or the turn ended).
@@ -902,7 +919,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 if text.startswith("/"):
                     name = text.split()[0]
                     if name == "/compact" and thread[0]:
-                        h.set(state="working")
+                        busy()
                         request("thread/compact/start", {"threadId": thread[0]})
                     else:
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
@@ -920,11 +937,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
             elif c == "answer":
                 rid = cmd.get("id")
                 with asks_lock:
-                    method = asks.pop(rid, None)
+                    method, _ = asks.pop(rid, (None, None))
                     if method is not None:
                         texts.pop(rid, None)
                         h.emit("asked", id=rid, behavior=cmd.get("behavior"))
-                        asking(state="waiting" if texts else "working", input_at=int(time.time() * 1000))
+                        asking(state="waiting" if texts else "working" if turn[0] else "idle", input_at=int(time.time() * 1000))
                 if method is None:
                     h.emit("error", text="that question was already answered")
                     continue
