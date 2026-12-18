@@ -529,6 +529,31 @@ test("Claude Code: a Stop hides only its own turn's error_during_execution", asy
   assert.deepEqual(trail(other.events), ["status idle", "status working", "error error_max_turns", "status idle"], "only error_during_execution");
 });
 
+// As recorded (bgagent): after a turn's result, a sub-agent still runs and
+// Claude Code says no idle, so the state reads working; once the sub-agent is
+// done, Claude Code starts a turn of its own with `init`, and no `running`.
+test("Claude Code: a Stop between turns, while a sub-agent runs, isn't a Stop of the turn it then starts itself: that turn's error shows, and it's new work", async () => {
+  // Here the sub-agent is said after the result, so the Stop comes after the turn's end.
+  const { states, events, requests } = await run("claude", [[
+    state("running"), init, said("started"), result(), tasks("local_agent"), "interrupt", gate("stopped"),
+    tasks(), init, said("agent done"), ede({ result: "API Error: 500" }), state("idle"),
+  ]], [send(), { c: "interrupt", when: (s) => s.background.includes("agent") }], { gates: { stopped: (s) => s.stopped } });
+  assert.deepEqual(settled(states.find((s) => s.stopped)), { ...idle(0), state: "working", background: ["agent"], stopped: true });
+  assert.deepEqual(trail(events), ["status idle", "status working", "error API Error: 500", "status idle"], "its own turn's error is shown");
+  assert.deepEqual(settled(states.at(-1)), idle(1), "not stopped: the person didn't stop that turn");
+  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+});
+
+test("Claude Code: a Stop as its turn ends well is over with that turn: the next turn it starts itself shows its error, and isn't stopped", async () => {
+  const { states, events } = await run("claude", [[
+    state("running"), init, tasks("local_bash"), said("started"), "interrupt", result(), state("idle"), gate("pause"),
+    tasks(), state("running"), init, ede({ result: "API Error: 500" }), state("idle"),
+  ]], [send(), { c: "interrupt", when: (s) => s.state === "working" }], { gates: { pause: (s) => s.state === "idle" && s.turns === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.state === "idle" && s.turns === 1)), idle(1, { background: ["command"], stopped: true }));
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "error API Error: 500", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
 // Not recorded: what Claude Code does with a question open when the person
 // stops it. It withdraws questions (control_cancel_request); here before its
 // turn's end, and after it.

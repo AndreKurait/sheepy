@@ -354,6 +354,11 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
     # (error_during_execution), which isn't one to show them. Once only: the
     # turn's end, or the person's next message, clears it.
     interrupting = [False]
+    # A turn runs: from the person's message, or the `init` Claude Code says as
+    # each turn starts, to its result. Its own turns too: once its sub-agents
+    # are done it starts one with `init` alone (no `running`: it never said
+    # idle). A Stop between turns stops no turn, so it hides no error.
+    in_turn = [False]
 
     def asking(**fields):
         """The questions it's waiting on into the state, with `fields`:
@@ -440,6 +445,10 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 continue
             t = m.get("type")
             if t == "system" and m.get("subtype") == "init":
+                if not in_turn[0]:
+                    # A turn it starts on its own: new work, not what the person stopped.
+                    in_turn[0] = True
+                    h.set(stopped=False)
                 session = m.get("session_id")
                 h.set(session=session, model=m.get("model"), mode=m.get("permissionMode"))
                 log = None
@@ -517,6 +526,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
             elif t == "result":
                 stop_asked = interrupting[0] and m.get("subtype") == "error_during_execution"
                 interrupting[0] = False
+                in_turn[0] = False
                 if m.get("is_error") and not stop_asked:
                     h.emit("error", text=m.get("result") or m.get("subtype") or "the turn failed")
                 h.set(queued=m.get("queued_turn_count") or 0)
@@ -562,6 +572,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                 # here too. Still waiting while a question is open; and a Stop
                 # is over once the person goes on.
                 interrupting[0] = False
+                in_turn[0] = True
                 with asks_lock:
                     h.set(state="waiting" if asks else "working", input_at=int(time.time() * 1000), stopped=False)
                 send({"type": "user", "message": {"role": "user", "content": content}})
@@ -585,7 +596,7 @@ def run_claude(h, cwd, program, resume, model, effort, name=None, fork=False, fo
                     continue
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": resp}})
             elif c == "interrupt":
-                interrupting[0] = h.state["state"] in ("working", "waiting")
+                interrupting[0] = in_turn[0]
                 h.set(stopped=True)
                 control("interrupt")
             elif c == "model":
