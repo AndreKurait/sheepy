@@ -189,7 +189,7 @@ button { font: inherit; color: inherit; background: none; border: 0; cursor: poi
 .crash-title { font-weight: 600; color: var(--blocked); }
 
 /* View options: font, width, zoom (set as variables on .chat) */
-.chat { --col: min(627px, 85%); --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
+.chat { --col: 70%; --zoom: 1; --chat-font: inherit; --chat-size: 14px; }
 /* Zoom: the conversation as a whole, so the list that draws only what's in
    view measures what it draws (zoomed rows inside an unzoomed list put the
    last one over the message box); the message box and activity line too. */

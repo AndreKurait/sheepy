@@ -14,14 +14,16 @@ export const FONTS = [
   { id: "mono", label: "Monospace", css: 'ui-monospace, "SF Mono", Menlo, monospace', em: 0.618 },
 ];
 
-// The conversation's column. Readability is about how many letters fit on a
-// line, so each width is a number of characters (at the chosen font and text
-// size) and a share of the room the conversation has: the three stay apart at
-// any window size, and Wide fills the window until lines get too long to read.
+// The conversation's column, as a share of the room the conversation has
+// (beside the sidebar and the file viewer), so it adapts to any window:
+// - Wide keeps a 5% margin either side (90% of the room).
+// - Medium keeps 15% either side (70%).
+// - Small is for reading: about 90 letters a line at the chosen font and text
+//   size, or 60% of the room (20% either side) when that's narrower.
 export const WIDTHS = [
-  { id: "small", label: "Small", chars: 70, share: 70 },
-  { id: "medium", label: "Medium", chars: 90, share: 85 },
-  { id: "wide", label: "Wide", chars: 120, share: 100 },
+  { id: "small", label: "Small", chars: 90, share: 60 },
+  { id: "medium", label: "Medium", chars: null, share: 70 },
+  { id: "wide", label: "Wide", chars: null, share: 90 },
 ];
 
 /** The space either side of a message's text (.entry's padding). */
@@ -121,12 +123,14 @@ export function viewStyle(v) {
 }
 
 /**
- * The column's widest, as CSS: enough for `width.chars` letters of `font` at
- * `size` pixels, or `width.share` of the room, whichever is narrower.
+ * The column's widest, as CSS: `width.share` of the room, or, for a width
+ * with a letter limit, enough for `width.chars` letters of `font` at `size`
+ * pixels when that's narrower.
  */
 export function colWidth(width, font, size) {
+  if (width.chars == null) return `${width.share}%`;
   const px = Math.round(width.chars * font.em * size) + COL_PAD;
-  return width.share >= 100 ? `min(${px}px, 100%)` : `min(${px}px, ${width.share}%)`;
+  return `min(${px}px, ${width.share}%)`;
 }
 
 /** The next zoom step up (+1) or down (-1), staying within the steps. */
