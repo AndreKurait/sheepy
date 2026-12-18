@@ -34,12 +34,18 @@ export const ZOOMS = [0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75];
 /** The conversation's text size, in pixels; unlike zoom, only the text grows. */
 export const SIZES = [12, 13, 14, 15, 16, 18, 20];
 
+/** Every theme; `dark` is null for System, which is either as the Mac is set. */
 export const THEMES = [
-  { id: "system", label: "System", family: "Sheepy" },
-  { id: "light", label: "Light", family: "Sheepy" },
-  { id: "dark", label: "Dark", family: "Sheepy" },
-  ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family })),
+  { id: "system", label: "System", family: "Sheepy", dark: null },
+  { id: "light", label: "Light", family: "Sheepy", dark: false },
+  { id: "dark", label: "Dark", family: "Sheepy", dark: true },
+  ...PALETTES.map((p) => ({ id: p.id, label: p.family === p.label || p.label.startsWith(p.family) ? p.label : `${p.family} ${p.label}`, family: p.family, dark: p.dark })),
 ];
+
+/** The themes to show for "all", "light" or "dark"; System is in each. */
+export function themesFor(tone) {
+  return tone === "light" || tone === "dark" ? THEMES.filter((t) => t.dark === null || t.dark === (tone === "dark")) : THEMES;
+}
 
 export const DEFAULT_VIEW = { font: "system", width: "medium", zoom: 1, size: 14, theme: "system", sidebar: true, sidebarWidth: 280, groupBy: "folder", naming: "random", viewerWidth: 520, shellHeight: 280 };
 
