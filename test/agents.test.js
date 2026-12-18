@@ -170,6 +170,49 @@ test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a 
   assert.deepEqual(m.run("locate", "5000001"), { code: 0, out: own + "\n" }, "its own log, not the one with the date in its name");
 });
 
+test("locate: a Codex resumed by its name has its own log; none when the name or the session can't be told", (t) => {
+  // \`codex resume [SESSION_ID] [PROMPT]\`: "Session id (UUID) or session name" (Codex 0.178's
+  // \`codex resume --help\`). Codex keeps each name it gives a session in its session index
+  // (~/.codex/session_index.jsonl) and its database's threads.name. ps shows the name
+  // without its quotes. A resumed session goes on writing the log it began long ago, so
+  // the log begun when this process started, in the same folder, is another session's.
+  const began = Date.now() - 300 * SECOND; // ps says it has run for 5 minutes
+  const cases = [
+    ["resume Checkout timeout fix", "a", "named in the index (its latest name)"],
+    ["resume Checkout timeout fix go on with the tests", "a", "a name, then a prompt"],
+    ["resume First try", "a", "the name it had before (the index keeps it)"],
+    ["resume Payments review", "c", "named in the database only"],
+    ["resume Review", null, "two sessions named so: can't tell which"],
+    ["resume --last", null, "the most recent one Codex chose: not on its command line"],
+    ["resume", null, "Codex's picker: not on its command line"],
+  ];
+  for (const [args, want, note] of cases) {
+    const m = machine(t);
+    const project = join(m.root, "shop");
+    mkdirSync(project);
+    writeFileSync(join(m.bin, "procs.json"), JSON.stringify(codexUnder(5000001, 5000003, args, { etime: "05:00", cwd: project })));
+    const day = ".codex/sessions/2026/12";
+    const logs = {
+      a: m.write(`${day}/01/rollout-2026-12-01T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(began - 400 * HOUR)))),
+      b: m.write(`${day}/02/rollout-2026-12-02T10-00-00-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(began - 380 * HOUR)))),
+      c: m.write(`${day}/03/rollout-2026-12-03T10-00-00-${ID.c}.jsonl`, lines(sessionMeta(ID.c, project, iso(began - 360 * HOUR)))),
+    };
+    // Another session, begun in the same folder as this process started.
+    m.write(`${day}/18/rollout-2026-12-18T10-00-00-${ID.d}.jsonl`, lines(sessionMeta(ID.d, project, iso(began + 2 * SECOND))));
+    m.write(".codex/session_index.jsonl", lines(
+      { id: ID.a, thread_name: "First try", updated_at: "2026-12-01T10:00:00Z" },
+      { id: ID.a, thread_name: "Checkout timeout fix", updated_at: "2026-12-01T11:00:00Z" },
+      { id: ID.b, thread_name: "Review", updated_at: "2026-12-02T11:00:00Z" },
+      { id: ID.d, thread_name: "Review", updated_at: "2026-12-18T10:00:05Z" },
+    ));
+    codexDatabase(m.home, ".codex/state_5.sqlite", [
+      [ID.c, logs.c, 100, null, null, "cli", project, "Review the payments code", "Payments review", 0, "review payments", "gpt-5.5", null],
+      [ID.d, "/r/d.jsonl", 200, null, null, "cli", project, "Review", null, 0, "review", "gpt-5.5", null],
+    ]);
+    assert.deepEqual(m.run("locate", "5000001"), want ? { code: 0, out: logs[want] + "\n" } : { code: 1, out: "" }, `${args}: ${note}`);
+  }
+});
+
 test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t) => {
   const began = Date.now() - (2 * 86400 + 3 * 3600 + 4 * 60 + 5) * SECOND;
   const m = machine(t);

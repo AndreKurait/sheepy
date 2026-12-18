@@ -94,6 +94,24 @@ def locate(root):
             hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1)))
             if hits:
                 return max(hits, key=os.path.getmtime)
+        words = args.split()
+        if len(words) > 1 and words[1] == "resume":
+            # `codex resume <name>`: a session resumed goes on writing the log it
+            # began, so the log begun when this process started isn't its own.
+            # Its log only when its name is one session's; else none.
+            rest = " ".join(words[2:])
+            if not rest or rest.startswith("-"):
+                continue  # --last or the picker: which one isn't on its command line
+            ids = codex_named(rest)
+            if len(ids) > 1:
+                continue
+            if ids:
+                hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % ids.pop()))
+                if hits:
+                    return max(hits, key=os.path.getmtime)
+                continue
+            # No session has that name, so Codex wouldn't be running it: a prompt
+            # that begins with "resume" (ps shows it without quotes).
         elapsed = run("ps", "-o", "etime=", "-p", str(pid))
         if not elapsed.strip():
             continue
@@ -268,6 +286,42 @@ def codex_tasks_from_files(limit=200):
         if len(out) >= limit:
             break
     return out
+
+
+def codex_named(text):
+    """The ids of the sessions `codex resume <text>` could mean, where `text`
+    is what follows `resume` on its command line: each session one of whose
+    names (Codex keeps every name it gives a session in its session index,
+    and the latest in its database's threads.name) is `text` or its first
+    words, since ps shows the name and any prompt after it as one line."""
+    ids = set()
+
+    def take(sid, name):
+        name = " ".join(str(name or "").split())
+        if sid and name and (text == name or text.startswith(name + " ")):
+            ids.add(sid)
+    try:
+        with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
+            for line in f:
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if isinstance(d, dict):
+                    take(d.get("id"), d.get("thread_name"))
+    except Exception:
+        pass
+    path = codex_db()
+    if path:
+        try:
+            import sqlite3
+            con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)
+            for sid, name in con.execute("select id, name from threads"):
+                take(sid, name)
+            con.close()
+        except Exception:
+            pass
+    return ids
 
 
 def codex_names():
