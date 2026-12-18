@@ -10,7 +10,7 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper, run with `python3 -c`: always the one this Sheepy came with.
+/// The helper, run with `python3 -I -c`: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
@@ -45,6 +45,9 @@ pub fn helper_argv(
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "python3".into(),
+        // Isolated: `-c` alone imports from the session's folder first, so a
+        // `json.py` in a cloned repository would run as the helper started.
+        "-I".into(),
         "-c".into(),
         HELPER.into(),
         format!("~/.sheepy/agents/{key}"),
@@ -110,14 +113,15 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
         }
         None => {
             use tokio::io::AsyncWriteExt;
-            let mut child = tokio::process::Command::new("sh")
-                .args(["-c", SEND, "sh", key, &name])
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .map_err(|e| e.to_string())?;
-            let mut stdin = child.stdin.take().ok_or("no stdin")?;
+            let mut child = hc::spawn_local(
+                hc::local_command("sh")
+                    .args(["-c", SEND, "sh", key, &name])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stdin = child.stdin().ok_or("no stdin")?;
             stdin
                 .write_all(input.as_bytes())
                 .await
@@ -288,8 +292,9 @@ pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hc::fake::command as local;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     /// Ended helpers' folders go (stopped, or silent an hour); a running
     /// one's stays, whatever its state says.
@@ -355,15 +360,12 @@ mod tests {
     /// STATE_OF itself: the state, then "gone" only when its pid isn't running.
     #[tokio::test]
     async fn the_state_script_says_when_a_helper_is_gone() {
-        let home = std::env::temp_dir().join(format!("sheepy-state-of-{}", std::process::id()));
-        let dir = home.join(".sheepy/agents/aaaa1111bbbb");
-        std::fs::create_dir_all(&dir).unwrap();
-        let run = |state: String| {
-            std::fs::write(dir.join("state"), state).unwrap();
-            let home = home.clone();
-            async move {
-                let script = format!("HOME={}; {STATE_OF}", hc_quote(home.to_str().unwrap()));
-                hc::sh(None, &script, &["aaaa1111bbbb"], 5)
+        let home = hc::fake::Home::new();
+        let state = home.join(".sheepy/agents/aaaa1111bbbb/state");
+        let run = |text: String| {
+            home.write(".sheepy/agents/aaaa1111bbbb/state", &text);
+            async {
+                hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5)
                     .await
                     .unwrap()
                     .stdout
@@ -375,7 +377,7 @@ mod tests {
         ))
         .await;
         assert_eq!(start_of(&live), None, "{live}");
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
@@ -383,17 +385,18 @@ mod tests {
         assert!(matches!(start_of(&gone), Some(Err(_))));
         let none = run("{\"state\": \"starting\"}".into()).await;
         assert_eq!(start_of(&none), None, "no pid: wait as before");
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    fn hc_quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        std::fs::remove_file(state).unwrap();
+        let nothing = hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5).await.unwrap();
+        assert_eq!(
+            (nothing.code, nothing.stdout.as_str()),
+            (0, ""),
+            "no state yet"
+        );
     }
 
     #[test]
     fn ended_helpers_folders_are_cleared() {
-        let home = std::env::temp_dir().join(format!("sheepy-clean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = hc::fake::Home::new();
         for (k, state) in [
             ("aaaa0001", "exited"),
             ("aaaa0002", "idle"),
@@ -403,9 +406,8 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
         }
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", CLEAN, "sh", "aaaa0003"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aaaa0001");
@@ -418,17 +420,50 @@ mod tests {
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
         );
-        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Clearing on this computer touches the fake home only: an ended
+    /// helper's folder anywhere else (the real home, say) stays.
+    #[tokio::test]
+    async fn clearing_here_clears_only_the_homes_folders() {
+        let home = hc::fake::Home::new();
+        let elsewhere = hc::fake::Folder::new();
+        for root in [home.path(), elsewhere.path()] {
+            for (k, state) in [("aaaa0001", "exited"), ("aaaa0002", "idle")] {
+                let d = root.join(".sheepy/agents").join(k);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
+            }
+        }
+        assert_eq!(clean(None, &[]).await.unwrap(), ["aaaa0001"]);
+        assert!(!home.join(".sheepy/agents/aaaa0001").exists());
+        assert!(home.join(".sheepy/agents/aaaa0002").exists());
+        assert!(elsewhere.join(".sheepy/agents/aaaa0001").exists());
+        // A command for a helper here lands in the fake home's inbox.
+        command(None, "aaaa0002", &serde_json::json!({"c": "stop"}))
+            .await
+            .unwrap();
+        let inbox: Vec<_> = std::fs::read_dir(home.join(".sheepy/agents/aaaa0002/inbox"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(inbox, ["{\"c\":\"stop\"}"]);
+        assert_eq!(
+            events_file(None, "aaaa0003").await.unwrap(),
+            home.join(".sheepy/agents/aaaa0003/events.jsonl")
+                .to_str()
+                .unwrap()
+        );
     }
 
     /// The helper writes any event, whatever its fields are called (Codex's
     /// asks have a "kind"), and its state with its version.
     #[test]
     fn the_helper_writes_events_whatever_their_fields() {
-        let dir = std::env::temp_dir().join(format!("sheepy-helper-emit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::hc::fake::Folder::new();
         let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
-        let out = Command::new("python3")
+        let _home = hc::fake::Home::new();
+        let out = local("python3")
             .args(["-c", call, HELPER, dir.to_str().unwrap()])
             .output()
             .unwrap();
@@ -445,7 +480,6 @@ mod tests {
         assert!(events.contains("\"t\": \"ask\""), "{events}");
         let state = std::fs::read_to_string(dir.join("state")).unwrap();
         assert!(state.contains("\"version\": "), "{state}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -469,10 +503,10 @@ mod tests {
             Some(" "),
             Some("Brie Otter"),
         );
-        assert_eq!(&argv[..2], &["python3", "-c"]);
-        assert_eq!(argv[2], HELPER);
+        assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
+        assert_eq!(argv[3], HELPER);
         assert_eq!(
-            &argv[3..],
+            &argv[4..],
             &[
                 "~/.sheepy/agents/abc12345",
                 "claude",
@@ -495,7 +529,32 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(none.len(), 7);
+        assert_eq!(none.len(), 8);
+    }
+
+    /// The helper starts in the session's folder, which may be a cloned
+    /// repository: Python run as it is mustn't import that folder's modules.
+    #[test]
+    fn the_helper_never_imports_the_session_folders_modules() {
+        let _home = hc::fake::Home::new();
+        let dir = hc::fake::Folder::new();
+        dir.write(
+            "json.py",
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        );
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        // Python and its options up to `-c`, with other code to run.
+        let code = argv.iter().position(|a| a == "-c").unwrap();
+        let out = local(&argv[0])
+            .args(&argv[1..=code])
+            .arg("import json, sys; sys.stdout.write(json.dumps(sys.path[0]))")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert!(out.status.success());
+        let first: String = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(first, "", "the folder isn't on the import path");
     }
 
     #[test]
@@ -520,11 +579,9 @@ mod tests {
     /// the inbox, and every state is listed with its key.
     #[test]
     fn the_inbox_and_states_scripts() {
-        let home = std::env::temp_dir().join(format!("sheepy-agentd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let mut child = Command::new("sh")
+        let home = hc::fake::Home::new();
+        let mut child = local("sh")
             .args(["-c", SEND, "sh", "abc12345", "000000000000001-000000"])
-            .env("HOME", &home)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -546,17 +603,12 @@ mod tests {
             "{\"state\":\n\"idle\"}",
         )
         .unwrap();
-        let out = Command::new("sh")
-            .args(["-c", STATES])
-            .env("HOME", &home)
-            .output()
-            .unwrap();
+        let out = local("sh").args(["-c", STATES]).output().unwrap();
         let got = parse_states(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["state"], "idle");
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", ENSURE, "sh", "abc99999"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         let path = String::from_utf8_lossy(&out.stdout).to_string();
@@ -568,6 +620,5 @@ mod tests {
             std::path::Path::new(&path).exists(),
             "made before the helper starts"
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

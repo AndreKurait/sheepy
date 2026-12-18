@@ -124,8 +124,7 @@ impl Store {
     /// The store at its usual place; none (and Sheepy remembers nothing) if
     /// it can't be opened.
     pub fn open_default() -> Store {
-        let home = std::env::var("HOME").ok();
-        Store::open_in(home.as_deref().map(std::path::Path::new))
+        Store::open_in(crate::hc::home().as_deref())
     }
 
     /// The store in `home`'s .sheepy folder; none without a home folder or
@@ -693,7 +692,7 @@ mod tests {
 
     #[test]
     fn a_store_on_disk_keeps_what_was_written() {
-        let dir = std::env::temp_dir().join(format!("sheepy-store-{}", std::process::id()));
+        let dir = crate::hc::fake::Folder::new();
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         let _ = std::fs::remove_file(&path);
@@ -711,15 +710,6 @@ mod tests {
         }
         let c = open(&path).unwrap();
         assert_eq!(load(&c).unwrap()[0].state, "lost");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A fresh folder for one test.
-    fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("sheepy-store-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
     }
 
     fn in_memory() -> Store {
@@ -731,8 +721,8 @@ mod tests {
 
     #[test]
     fn the_store_is_kept_in_the_homes_sheepy_folder_and_found_again() {
-        let home = folder("home");
-        let store = Store::open_in(Some(&home));
+        let home = crate::hc::fake::Home::new();
+        let store = Store::open_default();
         store
             .apply(
                 &[Change {
@@ -749,16 +739,15 @@ mod tests {
             .collect();
         assert_eq!(names, [DEV_DB]);
         drop(store);
-        let again = Store::open_in(Some(&home));
+        let again = Store::open_default();
         let mut want = rec("s1", "open");
         want.changed = 100;
         assert_eq!(again.sessions(200).unwrap(), vec![want]);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn without_a_store_nothing_is_remembered_and_each_call_says_so() {
-        let home = folder("broken");
+        let home = crate::hc::fake::Folder::new();
         // A home that's a file, and a database that's a folder: no store.
         std::fs::write(home.join("file"), "").unwrap();
         std::fs::create_dir_all(home.join("db/.sheepy").join(DEV_DB)).unwrap();
@@ -778,7 +767,6 @@ mod tests {
             // A timing is only lost.
             keep_timing(&store, &timing("new", None, 1, 5, true));
         }
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

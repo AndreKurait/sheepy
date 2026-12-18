@@ -129,7 +129,8 @@ fn finish(
 
 /// Reads a file on this computer.
 pub async fn read_here(path: &str, known: Option<Known>, binary: bool) -> Result<FileRead, String> {
-    let full = expand(path, std::env::var("HOME").ok().as_deref())?;
+    let home = hc::home();
+    let full = expand(path, home.as_deref().and_then(std::path::Path::to_str))?;
     let meta = match tokio::fs::metadata(&full).await {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -357,14 +358,6 @@ pub async fn find_written(
 mod tests {
     use super::*;
 
-    /// A fresh folder for one test.
-    fn folder(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("sheepy-files-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
     fn home_paths_are_expanded_and_relative_ones_refused() {
         let home = Some("/home/me");
@@ -405,7 +398,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_here_is_read_with_its_size_and_time() {
-        let dir = folder("here");
+        let dir = crate::hc::fake::Folder::new();
         let f = dir.join("PLAN.md");
         std::fs::write(&f, "# Plan\n\n- [ ] ship\n").unwrap();
         let path = f.to_str().unwrap();
@@ -431,12 +424,11 @@ mod tests {
         let bytes = read(None, path, None, true).await.unwrap();
         assert_eq!(bytes.text, None);
         assert_eq!(bytes.data.as_deref(), Some("IyBQbGFuLCBhZ2Fpbgo="));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn what_cant_be_shown_here_is_said() {
-        let dir = folder("problems");
+        let dir = crate::hc::fake::Folder::new();
         let d = dir.to_str().unwrap().to_string();
         let missing = read(None, &format!("{d}/GONE.md"), None, false)
             .await
@@ -459,13 +451,12 @@ mod tests {
         );
         let relative = read(None, "docs/plan.md", None, false).await.unwrap_err();
         assert!(relative.contains("full path"), "{relative}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn the_script_for_another_machine_reads_the_same() {
         // READ, run by this computer's shell: what another machine would answer.
-        let dir = folder("script");
+        let dir = crate::hc::fake::Home::new();
         let f = dir.join("notes.txt");
         std::fs::write(&f, "first line\nsecond line\n".repeat(40)).unwrap();
         let path = f.to_str().unwrap();
@@ -517,7 +508,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.text.as_deref(), Some("fine"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -599,10 +589,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_file_on_another_machine_is_read_there() {
-        let home = folder("machine");
+        let herdr = crate::hc::fake::Herdr::machine("");
+        let home = herdr.home();
         std::fs::create_dir_all(home.join("shop")).unwrap();
         std::fs::write(home.join("shop/PLAN.md"), "# Plan\n").unwrap();
-        let herdr = crate::hc::fake::Herdr::machine(&home);
         let r = read(Some("vps"), "~/shop/PLAN.md", None, false)
             .await
             .unwrap();
@@ -632,30 +622,38 @@ mod tests {
             format!("There's no file at {}/shop/GONE.md on vps", home.display())
         );
         // Each call's arguments, its script's lines and all.
-        assert_eq!(
-            herdr.calls().join("\n"),
+        let call = |path: &str| {
             [
-                format!(
-                    "exec --json --on vps --timeout 30 -- sh -c {READ} sh ~/shop/PLAN.md  4000000"
-                ),
-                format!(
-                    "exec --json --on vps --timeout 30 -- sh -c {READ} sh ~/shop/GONE.md  4000000"
-                ),
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                READ,
+                "sh",
+                path,
+                "",
+                "4000000",
             ]
-            .join("\n")
+            .map(String::from)
+        };
+        assert_eq!(
+            herdr.calls(),
+            [call("~/shop/PLAN.md"), call("~/shop/GONE.md")]
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
     async fn a_machine_that_cant_be_reached_or_read_is_said() {
         {
             // The shell there failing (its own exit code and words).
-            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(
-                2,
-                "",
-                "sh: 1: cannot fork\n",
-            ));
+            let _herdr = crate::hc::fake::Herdr::answering(
+                &crate::hc::fake::answer::Exec::exited(2, "", "sh: 1: cannot fork\n").answer(),
+            );
             assert_eq!(
                 read(Some("vps"), "/srv/PLAN.md", None, false)
                     .await
@@ -663,6 +661,31 @@ mod tests {
                 "couldn't read /srv/PLAN.md on vps: sh: 1: cannot fork"
             );
         }
+        {
+            let _herdr =
+                crate::hc::fake::Herdr::answering(&crate::hc::fake::answer::Answer::error(
+                    crate::hc::fake::answer::Kind::MachineUnknown,
+                    "unknown machine \"vps\"",
+                    "no machines yet: hc machine add <ssh-target>",
+                ));
+            assert_eq!(
+                read(Some("vps"), "/srv/PLAN.md", None, false)
+                    .await
+                    .unwrap_err(),
+                "Couldn't reach vps: unknown machine \"vps\"; no machines yet: hc machine add \
+                 <ssh-target>"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_path_through_a_file_here_cant_be_read() {
+        let dir = crate::hc::fake::Folder::new();
+        let inside = format!("{}/x.md", dir.write("PLAN.md", "x").display());
+        assert_eq!(
+            read(None, &inside, None, false).await.unwrap_err(),
+            format!("Sheepy can't read {inside}: Not a directory (os error 20)")
+        );
     }
 
     #[test]
@@ -701,7 +724,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_written_path_is_found_in_the_first_folder_that_has_it() {
-        let dir = folder("find-written");
+        let dir = crate::hc::fake::Home::new();
         let session = dir.join("session");
         let review = dir.join("review/src/Shop");
         let older = dir.join("older");
@@ -754,16 +777,15 @@ mod tests {
                 .is_empty()
         );
         assert!(find_written(None, &places, "../mod.rs").await.is_err());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn a_folder_inside_a_repository_looks_through_the_whole_repository() {
-        let dir = folder("find-written-repo");
+        let dir = crate::hc::fake::Home::new();
         let repo = dir.join("Shop");
         let deep = repo.join("crates/workflow/src/handlers");
         std::fs::create_dir_all(&deep).unwrap();
-        let ok = std::process::Command::new("git")
+        let ok = crate::hc::fake::command("git")
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()
@@ -785,6 +807,5 @@ mod tests {
             std::fs::canonicalize(&found[0]).unwrap(),
             std::fs::canonicalize(&want).unwrap()
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

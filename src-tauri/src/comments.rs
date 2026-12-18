@@ -107,24 +107,13 @@ pub async fn append(
     name: &str,
     records: &[Value],
 ) -> Result<String, String> {
-    let home = std::env::var("HOME").ok().map(PathBuf::from);
-    append_from(home, machine, name, records).await
-}
-
-/// `append`, with `home` as this computer's home folder (None: it has none).
-async fn append_from(
-    home: Option<PathBuf>,
-    machine: Option<&str>,
-    name: &str,
-    records: &[Value],
-) -> Result<String, String> {
     if !valid_name(name) {
         return Err(format!("{name} isn't a comments file's name"));
     }
     let lines = lines_of(records)?;
     match machine {
         None => {
-            let home = home.ok_or("no home folder")?;
+            let home = hc::home().ok_or("no home folder")?;
             let name = name.to_string();
             tokio::task::spawn_blocking(move || append_here(&home, &name, &lines))
                 .await
@@ -154,12 +143,13 @@ async fn append_from(
 /// The person's name, as macOS has it for their account (`id -F`: the
 /// full name), or None when there isn't one.
 pub async fn user_name() -> Option<String> {
-    let out = tokio::process::Command::new("id")
-        .arg("-F")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .await
-        .ok()?;
+    let out = hc::output_local(
+        hc::local_command("id")
+            .arg("-F")
+            .stdin(std::process::Stdio::null()),
+    )
+    .await
+    .ok()?;
     if !out.status.success() {
         return None;
     }
@@ -175,15 +165,9 @@ fn full_name(printed: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hc::fake::Herdr;
+    use crate::hc::fake::answer::{Answer, Exec, Kind};
     use serde_json::json;
-
-    fn folder(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("sheepy-comments-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn only_a_hashed_name_is_a_comments_file() {
@@ -229,7 +213,7 @@ mod tests {
 
     #[test]
     fn lines_are_appended_inside_the_folder_only() {
-        let home = folder("here");
+        let home = crate::hc::fake::Folder::new();
         let name = "00000000000000aa.jsonl";
         let path = append_here(&home, name, "{\"a\":1}\n").unwrap();
         assert_eq!(path, home.join(".sheepy/comments").join(name));
@@ -256,12 +240,11 @@ mod tests {
                 .contains("isn't a plain file")
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn a_folder_that_cant_be_made_is_said() {
-        let home = folder("not-a-folder");
+        let home = crate::hc::fake::Folder::new();
         let file = home.join("file");
         std::fs::write(&file, "").unwrap();
         assert_eq!(
@@ -271,22 +254,43 @@ mod tests {
                 file.display()
             )
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
     async fn a_bad_name_or_record_is_refused_before_anything_runs() {
+        let home = crate::hc::fake::Home::new();
         let one = [json!({"text": "hi"})];
         for m in [None, Some("devdesk")] {
             assert!(append(m, "../x.jsonl", &one).await.is_err());
             assert!(append(m, "0123456789abcdef.jsonl", &[]).await.is_err());
         }
+        assert!(!home.join(".sheepy").exists());
+    }
+
+    #[tokio::test]
+    async fn comments_here_go_to_the_home_folder() {
+        let home = crate::hc::fake::Home::new();
+        let name = "0123456789abcdef.jsonl";
+        let records = [
+            json!({"t": "thread", "id": "c1"}),
+            json!({"t": "comment", "text": "hi"}),
+        ];
+        let path = append(None, name, &records).await.unwrap();
+        let file = home.join(".sheepy/comments").join(name);
+        assert_eq!(path, file.to_str().unwrap());
+        let lines = "{\"id\":\"c1\",\"t\":\"thread\"}\n{\"t\":\"comment\",\"text\":\"hi\"}\n";
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), lines);
+        append(None, name, &[json!({"a": 2})]).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{lines}{{\"a\":2}}\n")
+        );
     }
 
     #[tokio::test]
     async fn comments_on_another_machine_are_appended_there() {
-        let home = folder("append-there");
-        let herdr = crate::hc::fake::Herdr::machine(&home);
+        let herdr = Herdr::machine("");
+        let home = herdr.home();
         let name = "00000000000000ff.jsonl";
         let records = [json!({"text": "it's \"$(x)\""})];
         let path = append(Some("vps"), name, &records).await.unwrap();
@@ -295,8 +299,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), lines);
         // The name and the lines are arguments, the script as it is.
         assert_eq!(
-            herdr.calls().join("\n"),
-            format!("exec --json --on vps --timeout 30 -- sh -c {APPEND} sh {name} {lines}")
+            herdr.calls(),
+            [[
+                "exec",
+                "--json",
+                "--on",
+                "vps",
+                "--timeout",
+                "30",
+                "--",
+                "sh",
+                "-c",
+                APPEND,
+                "sh",
+                name,
+                lines
+            ]]
         );
 
         let link = "000000000000aaaa.jsonl";
@@ -313,7 +331,6 @@ mod tests {
             )
         );
         assert!(!home.join("elsewhere").exists());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
@@ -322,10 +339,22 @@ mod tests {
         let name = "0123456789abcdef.jsonl";
         {
             // The shell there failing without a word (APPEND's own exit 5).
-            let _herdr = crate::hc::fake::Herdr::new(&crate::hc::fake::exec_answer(5, "", ""));
+            let _herdr = Herdr::answering(&Exec::exited(5, "", "").answer());
             assert_eq!(
                 append(Some("vps"), name, &one).await.unwrap_err(),
                 "couldn't save the comment on vps: the shell failed"
+            );
+        }
+        {
+            let _herdr = Herdr::answering(&Answer::error(
+                Kind::MachineUnknown,
+                "unknown machine \"vps\"",
+                "no machines yet: hc machine add <ssh-target>",
+            ));
+            assert_eq!(
+                append(Some("vps"), name, &one).await.unwrap_err(),
+                "Couldn't reach vps: unknown machine \"vps\"; no machines yet: hc machine add \
+                 <ssh-target>"
             );
         }
     }
@@ -342,30 +371,29 @@ mod tests {
         assert_eq!(full_name("é".repeat(81).as_bytes()), None);
     }
 
-    /// APPEND, run by this computer's shell with a stand-in home: what
-    /// another machine would do.
-    fn run_script(home: &Path, name: &str, lines: &str) -> std::process::Output {
-        std::process::Command::new("sh")
+    /// APPEND, run by this computer's shell in the fake home: what another
+    /// machine would do.
+    fn run_script(name: &str, lines: &str) -> std::process::Output {
+        crate::hc::fake::command("sh")
             .args(["-c", APPEND, "sh", name, lines])
-            .env("HOME", home)
             .output()
             .unwrap()
     }
 
     #[test]
     fn the_script_for_another_machine_appends_the_same() {
-        let home = folder("script");
+        let home = crate::hc::fake::Home::new();
         let name = "00000000000000cc.jsonl";
         // Quotes, $(…) and backticks in a comment are only its words.
         let odd = "{\"text\":\"it's $(touch pwned) `id` \\\"x\\\"\"}\n";
-        let out = run_script(&home, name, odd);
+        let out = run_script(name, odd);
         assert!(out.status.success(), "{out:?}");
         let path = home.join(".sheepy/comments").join(name);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             path.to_str().unwrap()
         );
-        run_script(&home, name, "{\"a\":2}\n");
+        run_script(name, "{\"a\":2}\n");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("{odd}{{\"a\":2}}\n")
@@ -377,9 +405,8 @@ mod tests {
         std::fs::write(&target, "keep\n").unwrap();
         let link = "00000000000000dd.jsonl";
         std::os::unix::fs::symlink(&target, home.join(".sheepy/comments").join(link)).unwrap();
-        let out = run_script(&home, link, "{}\n");
+        let out = run_script(link, "{}\n");
         assert_eq!(out.status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

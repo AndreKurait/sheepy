@@ -144,10 +144,11 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
-/// agent's machine; nothing without it.
+/// agent's machine (isolated, `-I`: nothing imported from the folder it's
+/// run in); nothing without it.
 const AGENTS_PY: &str = include_str!("agents.py");
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
-py=$1; shift; exec python3 -c "$py" "$@""#;
+py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
 /// the model and effort of its session's latest reply, and when it was.
@@ -592,8 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn line_of_finds_where_a_record_starts() {
-        let dir = std::env::temp_dir().join(format!("sheepy-line-of-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::hc::fake::Home::new();
         let log = dir.join("parent.jsonl");
         let a = r#"{"type":"user","uuid":"aaaa1111-0000","parentUuid":null}"#;
         // Names the record as its parent first: not the record.
@@ -617,10 +617,33 @@ mod tests {
             None
         );
         assert!(line_of(None, file, "--help").await.is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     use super::*;
+
+    /// agents.py may be run in any folder: none of that folder's modules
+    /// is imported in its place.
+    #[test]
+    fn agents_py_never_imports_the_folders_modules() {
+        let _home = crate::hc::fake::Home::new();
+        let dir = crate::hc::fake::Folder::new();
+        dir.write(
+            "json.py",
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        );
+        let out = crate::hc::fake::command("sh")
+            .args([
+                "-c",
+                super::PYTHON,
+                "sh",
+                "import json, sys; sys.stdout.write(json.dumps('ok'))",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "\"ok\"");
+    }
 
     #[test]
     fn retries_back_off_to_a_cap_and_start_over_after_a_good_read() {
@@ -633,6 +656,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_codex_helper_runs_and_finds_nothing_without_codex() {
+        let _home = crate::hc::fake::Home::new();
         // No such process: no model lines, and locating finds nothing.
         let out = hc::sh(None, PYTHON, &[AGENTS_PY, "models", "999999"], 30)
             .await
@@ -650,9 +674,8 @@ mod tests {
     /// Codex's own helpers, a name from the title when it has none.
     #[test]
     fn codex_tasks_come_from_codex_own_list() {
-        use std::process::Command;
-        let home = std::env::temp_dir().join(format!("sheepy-codex-tasks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        use crate::hc::fake::command;
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         let make = r#"
 import sqlite3, sys
@@ -667,7 +690,7 @@ rows = [
 con.executemany("insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 con.commit()
 "#;
-        let made = Command::new("python3")
+        let made = command("python3")
             .args([
                 "-c",
                 make,
@@ -676,9 +699,8 @@ con.commit()
             .status()
             .unwrap();
         assert!(made.success());
-        let out = Command::new("python3")
+        let out = command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -709,7 +731,6 @@ con.commit()
         assert_eq!(tasks[0]["project"], "/srv/b");
         assert_eq!(tasks[0]["file"], "/r/new.jsonl");
         assert!(tasks[0]["live"].is_null());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Where Codex's database can't be read (an old SQLite, here a file that
@@ -717,8 +738,7 @@ con.commit()
     /// named ones by their latest name, unnamed ones too, never its helpers.
     #[test]
     fn codex_tasks_without_its_database() {
-        let home = std::env::temp_dir().join(format!("sheepy-codex-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::hc::fake::Home::new();
         let day = home.join(".codex/sessions/2026/12/03");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(home.join(".codex/state_5.sqlite"), "not a database").unwrap();
@@ -756,9 +776,8 @@ con.commit()
             ),
         )
         .unwrap();
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -776,15 +795,13 @@ con.commit()
         assert_eq!(tasks[1]["session"], ids[2]);
         assert!(tasks[1]["name"].is_null());
         assert_eq!(tasks[1]["first"], "Untitled task");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Running Codex sessions get Codex's names: from its database, or from
     /// its session index where an older Codex has no database.
     #[test]
     fn codex_names_fall_back_to_its_session_index() {
-        let home = std::env::temp_dir().join(format!("sheepy-codex-names-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex/session_index.jsonl"),
@@ -792,9 +809,8 @@ con.commit()
         )
         .unwrap();
         let call = "import json,sys\ng={'__name__':'agents'}\nexec(sys.argv[1],g)\nprint(json.dumps(g['codex_names']()))";
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", call, AGENTS_PY])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -806,23 +822,19 @@ con.commit()
             String::from_utf8_lossy(&out.stdout).trim(),
             r#"{"t-1": "Review the test plan"}"#
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn a_home_without_codex_has_no_tasks() {
-        let home = std::env::temp_dir().join(format!("sheepy-no-codex-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let out = std::process::Command::new("python3")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             r#"{"sessions": []}"#
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -891,21 +903,43 @@ con.commit()
 
     #[tokio::test]
     async fn locating_finds_nothing_for_a_process_without_a_session() {
-        // This test's own process has no Claude Code session file.
+        // This test's own process has no Claude Code session file (nor has
+        // any other: the home is empty).
+        let _home = crate::hc::fake::Home::new();
         let found = locate("local", std::process::id() as u64).await.unwrap();
         assert_eq!(found, None);
     }
 
     use crate::hc::fake;
+    use crate::hc::fake::answer::Exec;
     use std::cell::RefCell;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
-    /// A fresh folder for one test: a stand-in machine's home.
-    fn folder(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sheepy-logs-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// The call herdr-core gets to run `script` on vps, `args` as its $1…
+    fn on_vps(timeout: u64, script: &str, args: &[&str]) -> Vec<String> {
+        let t = timeout.to_string();
+        let mut argv = vec!["exec", "--json", "--on", "vps", "--timeout", &t, "--"];
+        argv.extend(["sh", "-c", script, "sh"]);
+        argv.extend(args);
+        argv.into_iter().map(String::from).collect()
+    }
+
+    /// A stand-in that answers its calls' `exec --json` with `answers` in
+    /// turn, the last one for every call after.
+    fn answering_in_turn(answers: &[Exec]) -> fake::Herdr {
+        let mut script = String::from(
+            "n=$(( $(cat \"$HERDR_STAND_IN/n\" 2>/dev/null || echo 0) + 1 )); echo \"$n\" > \"$HERDR_STAND_IN/n\"\ncase $n in\n",
+        );
+        for (i, a) in answers.iter().enumerate() {
+            let pattern = if i + 1 == answers.len() {
+                "*".to_string()
+            } else {
+                (i + 1).to_string()
+            };
+            script.push_str(&format!("  {pattern}) {} ;;\n", a.answer().script()));
+        }
+        script.push_str("esac");
+        fake::Herdr::new(&script)
     }
 
     /// encontra on the stand-in machine whose home is `home`: it notes each
@@ -921,10 +955,11 @@ con.commit()
         }
         let program = home.join(place);
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-        fake::program(
+        fake::write_program(
             &program,
             &format!(
-                r#"printf '%s\n' "$*" >> "$HOME/encontra.calls"
+                r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/encontra.calls"
 n=$(( $(cat "$HOME/answered" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/answered"
 f="$HOME/answers/$n"
 [ -f "$f" ] || {{ echo '{NOTHING_NEW}'; exit 0; }}
@@ -977,7 +1012,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
 
     #[tokio::test]
     async fn a_followed_log_is_read_from_its_end_then_as_it_grows_through_encontra() {
-        let home = folder("follow");
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
         let file = "/srv/p/s1.jsonl";
         let gone =
             format!(r#"{{"error":"can't open {file}: No such file or directory (os error 2)"}}"#);
@@ -1021,7 +1057,6 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 ),
             ],
         );
-        let herdr = fake::Herdr::machine(&home);
         let got = RefCell::new(Vec::<Value>::new());
         let send = |v: Value| got.borrow_mut().push(v);
         let reading = std::pin::pin!(read_log(&send, "t1", Some("vps"), file, false, NOW));
@@ -1061,31 +1096,30 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             ]
         );
         // Each through herdr-core on the machine, encontra found by SEARCH.
-        assert!(
-            herdr.calls().join("\n").starts_with(&format!(
-                "exec --json --on vps --timeout 120 -- sh -c {SEARCH} sh page --file {file} --tail 25165824\n\
-                 exec --json --on vps --timeout 45 -- sh -c {SEARCH} sh follow --file {file} --from 115 --wait 20\n"
-            )),
-            "{:?}",
-            herdr.calls()
+        assert_eq!(
+            herdr.calls()[..2],
+            [
+                on_vps(120, SEARCH, &["page", "--file", file, "--tail", "25165824"]),
+                on_vps(
+                    45,
+                    SEARCH,
+                    &["follow", "--file", file, "--from", "115", "--wait", "20"]
+                ),
+            ]
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
     async fn without_encontra_a_log_is_followed_with_a_plain_tail() {
-        let home = folder("plain");
-        let log = home.join("s1.jsonl");
+        let herdr = fake::Herdr::machine("");
+        let log = herdr.home().join("s1.jsonl");
         let file = log.to_str().unwrap().to_string();
-        let herdr = fake::Herdr::machine(&home);
         let got = RefCell::new(Vec::<Value>::new());
         let send = |v: Value| got.borrow_mut().push(v);
         let mut reading = std::pin::pin!(read_log(&send, "t2", Some("vps"), &file, false, NOW));
         // Not there yet (a session's helper starting): waited for.
-        let size_asked = |n: usize| {
-            let calls = herdr.calls().join("\n");
-            calls.matches("wc -c").count() >= n
-        };
+        let size = on_vps(30, r#"wc -c < "$1""#, &[&file]);
+        let size_asked = |n: usize| herdr.calls().iter().filter(|c| **c == size).count() >= n;
         until(reading.as_mut(), || size_asked(2)).await;
         assert_eq!(got.borrow().len(), 0);
         std::fs::write(&log, "one\ntwo\npart").unwrap();
@@ -1121,18 +1155,22 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             ]
         );
         // encontra was looked for once, then the file read itself.
-        let calls = herdr.calls().join("\n");
-        assert!(
-            calls.starts_with(&format!(
-                "exec --json --on vps --timeout 120 -- sh -c {SEARCH} sh page --file {file} --tail 25165824\n\
-                 exec --json --on vps --timeout 30 -- sh -c wc -c < \"$1\" sh {file}\n"
-            )),
-            "{calls}"
+        let calls = herdr.calls();
+        assert_eq!(
+            calls[..2],
+            [
+                on_vps(
+                    120,
+                    SEARCH,
+                    &["page", "--file", &file, "--tail", "25165824"]
+                ),
+                size,
+            ]
         );
-        assert!(calls.contains(&format!(
-            "exec --json --on vps --timeout 30 -- sh -c tail -c \"+$2\" \"$1\" sh {file} 9\n"
-        )));
-        let _ = std::fs::remove_dir_all(&home);
+        assert!(
+            calls.contains(&on_vps(30, r#"tail -c "+$2" "$1""#, &[&file, "9"])),
+            "{calls:?}"
+        );
     }
 
     #[test]
@@ -1172,8 +1210,8 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
 
     #[tokio::test]
     async fn pages_and_searches_go_to_encontra_on_the_machine() {
-        let home = folder("search");
-        let _herdr = fake::Herdr::machine(&home);
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
         let file = "/srv/p/s1.jsonl";
         assert_eq!(
             page(Some("vps"), file, 0, 115).await.unwrap_err(),
@@ -1224,7 +1262,6 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 "query --json it's \"hi\"".to_string(),
             ]
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Claude Code's files for a session run by process `pid` in `home`:
@@ -1258,11 +1295,11 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
 
     #[tokio::test]
     async fn a_claude_session_is_found_from_its_process_with_its_model() {
-        let home = folder("models");
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
         let me = std::process::id();
         let reply = r#"{"parentUuid":"u1","type":"assistant","requestedModel":"claude-opus-5-5","effort":"max","timestamp":"2026-12-17T21:25:53.967Z","uuid":"u2"}"#;
         let log = claude_session(&home, me, "02c4742b-72c1-450c-82d6-35cc5c51c559", reply);
-        let herdr = fake::Herdr::machine(&home);
         assert_eq!(locate("vps/t1", me as u64).await.unwrap(), Some(log));
         assert_eq!(
             models(Some("vps"), &[me as u64, NO_PROCESS]).await.unwrap(),
@@ -1274,26 +1311,31 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             }],
             "a process that isn't there has nothing"
         );
-        let calls = herdr.calls().join("\n");
-        assert!(calls.starts_with(&format!(
-            "exec --json --on vps --timeout 30 -- sh -c {LOCATE} sh {me}\nexec --json --on vps --timeout 30 -- sh -c {MODELS} sh {me} {NO_PROCESS}\n"
-        )), "{calls}");
-        // What MODELS didn't find is asked of agents.py (Codex, maybe).
-        assert!(
-            calls.ends_with(&format!(" sh {AGENTS_PY} models {NO_PROCESS}")),
-            "{calls}"
+        let (me, none) = (me.to_string(), NO_PROCESS.to_string());
+        let calls = herdr.calls();
+        assert_eq!(
+            calls,
+            [
+                on_vps(30, LOCATE, &[&me]),
+                on_vps(30, MODELS, &[&me, &none]),
+                // What MODELS didn't find is asked of agents.py (Codex, maybe).
+                on_vps(30, PYTHON, &[AGENTS_PY, "models", &none]),
+            ]
         );
         assert_eq!(models(Some("vps"), &[]).await.unwrap(), vec![]);
-        assert_eq!(herdr.calls().join("\n"), calls, "no pids: nothing asked");
-        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(herdr.calls(), calls, "no pids: nothing asked");
     }
 
     #[tokio::test]
     async fn before_its_first_reply_a_session_has_no_model_and_others_arent_located() {
-        let home = folder("no-model");
+        let herdr = fake::Herdr::machine("");
         let me = std::process::id();
-        claude_session(&home, me, "11111111-2222-4333-8444-555555555555", "");
-        let _herdr = fake::Herdr::machine(&home);
+        claude_session(
+            &herdr.home(),
+            me,
+            "11111111-2222-4333-8444-555555555555",
+            "",
+        );
         assert_eq!(
             models(Some("vps"), &[me as u64]).await.unwrap(),
             vec![ModelOf {
@@ -1304,12 +1346,12 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
             }]
         );
         assert_eq!(locate("vps/t2", NO_PROCESS).await.unwrap(), None);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
     async fn a_sessions_sub_agents_are_listed_oldest_first_with_their_meta() {
-        let home = folder("subagents");
+        let herdr = fake::Herdr::machine("");
+        let home = herdr.home();
         let dir = home.join("p/s1/subagents");
         std::fs::create_dir_all(&dir).unwrap();
         let at = |secs: u64| std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
@@ -1333,7 +1375,6 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         )
         .unwrap();
         std::fs::write(dir.join("notes.txt"), "not an agent").unwrap();
-        let herdr = fake::Herdr::machine(&home);
         let file = format!("{}/p/s1.jsonl", home.display());
         let got = subagents(Some("vps"), &file).await.unwrap();
         let rows: Vec<(String, String, u64, u64, Value)> = got
@@ -1353,13 +1394,9 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
                 ),
             ]
         );
-        assert_eq!(
-            herdr.calls().join("\n"),
-            format!("exec --json --on vps --timeout 30 -- sh -c {SUBAGENTS} sh {file}")
-        );
+        assert_eq!(herdr.calls(), [on_vps(30, SUBAGENTS, &[&file])]);
         let none = format!("{}/p/s2.jsonl", home.display());
         assert_eq!(subagents(Some("vps"), &none).await.unwrap().len(), 0);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[tokio::test]
@@ -1367,12 +1404,10 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         // Two calls through herdr-core: MODELS finds a process without a
         // Claude session's model (its line has none), then agents.py
         // finds it's Codex, with its model.
-        let herdr = fake::Herdr::new(&format!(
-            r#"n=$(( $(cat "$0.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$0.n"
-case $n in 1) {} ;; *) {} ;; esac"#,
-            fake::exec_answer(0, "4242\t\t\t\n", ""),
-            fake::exec_answer(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", "")
-        ));
+        let herdr = answering_in_turn(&[
+            Exec::exited(0, "4242\t\t\t\n", ""),
+            Exec::exited(0, "4242\tgpt-5.6\thigh\t2026-12-17T21:00:00.000Z\n", ""),
+        ]);
         assert_eq!(
             models(Some("vps"), &[4242]).await.unwrap(),
             vec![ModelOf {
@@ -1383,21 +1418,22 @@ case $n in 1) {} ;; *) {} ;; esac"#,
             }]
         );
         assert_eq!(
-            herdr.calls().join("\n"),
+            herdr.calls(),
             [
-                format!("exec --json --on vps --timeout 30 -- sh -c {MODELS} sh 4242"),
-                agents_call("models 4242", 30),
+                on_vps(30, MODELS, &["4242"]),
+                agents_call(&["models", "4242"], 30),
             ]
-            .join("\n")
         );
     }
 
     /// agents.py's call for `what` (and its arguments) on vps.
-    fn agents_call(what: &str, timeout: u64) -> String {
-        format!("exec --json --on vps --timeout {timeout} -- sh -c {PYTHON} sh {AGENTS_PY} {what}")
+    fn agents_call(what: &[&str], timeout: u64) -> Vec<String> {
+        let mut args = vec![AGENTS_PY];
+        args.extend(what);
+        on_vps(timeout, PYTHON, &args)
     }
 
-    // The answers below are herdr-core's (see fake::exec_answer) for what
+    // The answers below are herdr-core's (see fake::answer::Exec) for what
     // agents.py prints: its JSON, PYTHON's exit 1 without python3, and a
     // Python error's traceback on stderr.
     const TRACEBACK: &str = "Traceback (most recent call last):\n  File \"<string>\", line 9, in <module>\nPermissionError: [Errno 13] Permission denied: '/proc/1/environ'\n";
@@ -1405,24 +1441,24 @@ case $n in 1) {} ;; *) {} ;; esac"#,
     #[tokio::test]
     async fn sessions_running_outside_sheepy_are_discovered_by_agents_py() {
         let found = r#"{"sessions": [{"agent": "codex", "pid": 4242, "ancestors": [4200], "cwd": "/srv/shop", "session": "01a2", "log": "/r/a.jsonl", "title": null, "status": "idle", "app": null}]}"#;
-        let herdr = fake::Herdr::new(&fake::exec_answer(0, found, ""));
+        let herdr = fake::Herdr::answering(&Exec::exited(0, found, "").answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap(),
             serde_json::from_str::<Value>(found).unwrap()
         );
-        assert_eq!(herdr.calls().join("\n"), agents_call("discover", 30));
+        assert_eq!(herdr.calls(), [agents_call(&["discover"], 30)]);
         drop(herdr);
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "", ""));
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap(),
             json!({ "sessions": [], "note": "python3 isn't installed there" })
         );
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "{\"sess", TRACEBACK));
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "{\"sess", TRACEBACK).answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap_err(),
             "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
         );
-        let _herdr = fake::Herdr::new(&fake::exec_answer(0, "not json", ""));
+        let _herdr = fake::Herdr::answering(&Exec::exited(0, "not json", "").answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap_err(),
             "couldn't look for sessions"
@@ -1432,46 +1468,47 @@ case $n in 1) {} ;; *) {} ;; esac"#,
     #[tokio::test]
     async fn codexs_tasks_and_models_come_from_agents_py() {
         let tasks = r#"{"sessions": [{"session": "t-new", "name": "Run Rust tests", "project": "/srv/b", "last_ts": 300500, "file": "/r/new.jsonl", "live": null, "agent": "codex"}]}"#;
-        let herdr = fake::Herdr::new(&fake::exec_answer(0, tasks, ""));
+        let herdr = fake::Herdr::answering(&Exec::exited(0, tasks, "").answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap(),
             serde_json::from_str::<Value>(tasks).unwrap()
         );
-        assert_eq!(herdr.calls().join("\n"), agents_call("codex-tasks", 30));
+        assert_eq!(herdr.calls(), [agents_call(&["codex-tasks"], 30)]);
         drop(herdr);
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "", ""));
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap(),
             json!({ "sessions": [] })
         );
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "[", TRACEBACK));
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "[", TRACEBACK).answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap_err(),
             "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
         );
-        let _herdr = fake::Herdr::new(&fake::exec_answer(0, "", ""));
+        let _herdr = fake::Herdr::answering(&Exec::exited(0, "", "").answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap_err(),
             "couldn't read Codex's tasks"
         );
 
         let offered = r#"{"models": [{"slug": "gpt-5.6", "name": "GPT-5.6", "efforts": ["low", "high"], "effort": "high"}]}"#;
-        let herdr = fake::Herdr::new(&fake::exec_answer(0, offered, ""));
+        let herdr = fake::Herdr::answering(&Exec::exited(0, offered, "").answer());
         assert_eq!(
             codex_models(Some("vps"), "/opt/bin/codex").await.unwrap(),
             serde_json::from_str::<Value>(offered).unwrap()
         );
         assert_eq!(
-            herdr.calls().join("\n"),
-            agents_call("codex-models /opt/bin/codex", 60)
+            herdr.calls(),
+            [agents_call(&["codex-models", "/opt/bin/codex"], 60)]
         );
         drop(herdr);
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "", "codex: not signed in\n"));
+        let _herdr =
+            fake::Herdr::answering(&Exec::exited(1, "", "codex: not signed in\n").answer());
         assert_eq!(
             codex_models(Some("vps"), "codex").await.unwrap_err(),
             "codex: not signed in"
         );
-        let _herdr = fake::Herdr::new(&fake::exec_answer(1, "", ""));
+        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
         assert_eq!(
             codex_models(Some("vps"), "codex").await.unwrap_err(),
             "couldn't ask Codex for its models"

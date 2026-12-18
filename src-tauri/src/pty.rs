@@ -22,6 +22,23 @@ pub struct Pty {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// A program to run in a pseudo-terminal here, with the environment Sheepy
+/// has. In tests, with only the fake home's (`hc::fake::machine_env`), as
+/// `hc::local_command` does.
+#[allow(clippy::disallowed_methods)] // The one place a terminal's program is made.
+fn terminal_command(program: impl AsRef<std::ffi::OsStr>) -> CommandBuilder {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cmd = CommandBuilder::new(program);
+    #[cfg(test)]
+    {
+        cmd.env_clear();
+        for (k, v) in hc::fake::machine_env(&hc::fake::home()) {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 /// The open terminal views, by the window's id for each.
 #[derive(Default)]
 pub struct Ptys(pub Mutex<HashMap<String, Pty>>);
@@ -57,7 +74,7 @@ pub fn terminal_open(
     if !valid_address(&address) {
         return Err(format!("not a terminal: {address}"));
     }
-    let mut cmd = CommandBuilder::new(hc::bin());
+    let mut cmd = terminal_command(hc::bin());
     cmd.args(["attach", &address]);
     cmd.env("TERM", "xterm-256color");
     start(app, &ptys, id, cmd, cols, rows).map_err(|e| format!("can't attach to {address}: {e}"))
@@ -85,9 +102,9 @@ pub async fn shell_open(
                 .ok()
                 .filter(|s| s.starts_with('/'))
                 .unwrap_or_else(|| "/bin/zsh".into());
-            let mut cmd = CommandBuilder::new(shell);
+            let mut cmd = terminal_command(shell);
             cmd.arg("-l");
-            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let home = hc::home();
             if let Some(dir) = cwd
                 .map(std::path::PathBuf::from)
                 .filter(|p| p.is_dir())
@@ -102,7 +119,7 @@ pub async fn shell_open(
             let list: serde_json::Value = serde_json::from_str(out.stdout.trim())
                 .map_err(|_| format!("can't list the machines: {}", out.stderr.trim()))?;
             let target = target_of(&list, name).ok_or(format!("no ssh target for {name}"))?;
-            let mut cmd = CommandBuilder::new("ssh");
+            let mut cmd = terminal_command("ssh");
             cmd.args(ssh_args(&target, cwd.as_deref()));
             cmd
         }
@@ -307,7 +324,8 @@ mod tests {
 
     #[test]
     fn a_shell_quoted_word_stays_one_word() {
-        let out = std::process::Command::new("sh")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("sh")
             .args([
                 "-c",
                 &format!("printf %s {}", shell_quote("a 'b' $HOME; `x`")),
@@ -337,9 +355,10 @@ mod tests {
     /// its output comes back, what's written reaches it.
     #[test]
     fn a_pty_carries_both_ways() {
+        let home = crate::hc::fake::Home::new();
         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
-        let mut cmd = CommandBuilder::new("sh");
-        cmd.args(["-c", "read line; echo got:$line"]);
+        let mut cmd = terminal_command("sh");
+        cmd.args(["-c", "read line; echo got:$line; echo home:$HOME"]);
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -348,13 +367,16 @@ mod tests {
         let mut out = String::new();
         let mut buf = [0u8; 1024];
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !out.contains("got:hello") && std::time::Instant::now() < until {
+        // Its environment is the fake home's.
+        let in_home = format!("home:{}", home.display());
+        while !out.contains(&in_home) && std::time::Instant::now() < until {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
             }
         }
         assert!(out.contains("got:hello"), "{out:?}");
+        assert!(out.contains(&in_home), "{out:?}");
         let _ = child.wait();
     }
 }
