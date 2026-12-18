@@ -12,6 +12,7 @@ import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { pythonArgs } from "./python.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
@@ -57,7 +58,8 @@ for line in sys.stdin:
 
 // Codex's app-server (\`codex app-server\`): JSON-RPC, one message a line,
 // shaped as its protocol says (\`codex app-server generate-json-schema\`,
-// Codex 0.178; fields Sheepy doesn't read are left out). It keeps every
+// Codex 0.178; fields Sheepy doesn't read are left out, and like Codex it
+// sends no "jsonrpc" field). It keeps every
 // line it's sent and answers each request: from `answers` (method -> list of
 // { result } or { error }, the last one repeated), else a thread for
 // thread/start, the next turn for turn/start, and {} for the rest. Then, as
@@ -82,6 +84,8 @@ def default(method):
     if method == "turn/start":
         turns[0] += 1
         return {"result": {"turn": {"id": "T%d" % turns[0], "items": [], "status": "inProgress"}}}
+    if method == "mcpServerStatus/list":
+        return {"result": {"data": [], "nextCursor": None}}
     return {"result": {}}
 for line in sys.stdin:
     seen.write(line); seen.flush()
@@ -89,7 +93,7 @@ for line in sys.stdin:
     if "id" in m and "method" in m:
         queue = answers.get(m["method"])
         reply = (queue.pop(0) if len(queue) > 1 else queue[0]) if queue else default(m["method"])
-        out(dict(reply, jsonrpc="2.0", id=m["id"]))
+        out(dict(reply, id=m["id"]))
     if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
         for o in reactions.pop(0)["say"]:
             out(o)
@@ -117,10 +121,12 @@ const readLines = (file) => (existsSync(file) ? readFileSync(file, "utf8").split
 
 /**
  * The helper started on a stand-in `agent` that follows `plan`, in a
- * temporary home (`home`, or a new one) with the shell's environment off.
+ * temporary home (`home`, or a new one) with the shell's environment off,
+ * run as Sheepy runs it; its folder is removed when test `t` is done.
  */
-function chat(agent, plan, { args = [], home, cwd } = {}) {
+function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   const root = mkdtempSync(join(tmpdir(), `sheepy-chat-${agent}-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const program = join(root, agent);
   writeFileSync(program, agent === "claude" ? CLAUDE : CODEX);
   chmodSync(program, 0o755);
@@ -130,7 +136,7 @@ function chat(agent, plan, { args = [], home, cwd } = {}) {
     mkdirSync(home);
   }
   const folder = join(root, "agent");
-  const p = spawn("python3", [HELPER, folder, agent, cwd ?? root, program, ...args], {
+  const p = spawn("python3", pythonArgs(HELPER, [folder, agent, cwd ?? root, program, ...args]), {
     stdio: "ignore",
     env: { ...process.env, HOME: home, SHEEPY_SHELL_ENV: "0", PYTHONDONTWRITEBYTECODE: "1" },
   });
@@ -161,7 +167,7 @@ function chat(agent, plan, { args = [], home, cwd } = {}) {
     await command({ c: "stop" });
     return exited;
   };
-  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited, done: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
 }
 
 // What the tests compare of a state: the fields a test is about.
@@ -199,14 +205,30 @@ const firstMessages = [
 ];
 const TITLE_ASK = "Write a title of two to six words for a coding session that starts with the request below: what it's about, in plain words, like a short task name. Reply with the title only, no quotes and no full stop.\n\n";
 
-function homeWith(records) {
+/** A temporary home with a Claude Code log of `records`, removed when test `t` is done. */
+function homeWith(t, records) {
   const home = mkdtempSync(join(tmpdir(), "sheepy-chat-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
   return { home, log: claudeLog(home, records) };
 }
 
-test("Claude Code: a new session's id and log come from its init, and a quick model names it from its first message", async () => {
-  const { home, log } = homeWith(firstMessages);
-  const s = chat("claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] },
+/**
+ * The time of the person's last send, once the helper has surely written it:
+ * after a later command (one that sends `method`) has reached the agent,
+ * since the helper takes commands one at a time.
+ */
+async function afterSend(s, method) {
+  const seen = s.requests().filter((r) => (r.method ?? r.request?.subtype) === method).length;
+  await s.command({ c: "mcp" });
+  await s.request(`the ${method} after it`, () => s.requests().filter((r) => (r.method ?? r.request?.subtype) === method).length > seen);
+  const sent = s.state().input_at;
+  assert.ok(sent > 0, "the send's time is in the state");
+  return sent;
+}
+
+test("Claude Code: a new session's id and log come from its init, and a quick model names it from its first message", async (t) => {
+  const { home, log } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] },
     { home, args: ["--model", "opus", "--effort", "high"] });
   writeFileSync(s.program + ".title", '"Fix the checkout timeout."\n');
   await s.event("the MCP servers", (e) => e.t === "mcp");
@@ -225,42 +247,36 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
   ]);
   assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "turns", "error"]),
     { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
-  s.done();
-  rmSync(home, { recursive: true, force: true });
 });
 
-test("Claude Code: without a title from the quick model, the first message cut short at a word", async () => {
-  const { home } = homeWith(firstMessages);
-  const s = chat("claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+test("Claude Code: without a title from the quick model, the first message cut short at a word", async (t) => {
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: FIRST });
   await until("the title asked for", () => existsSync(s.program + ".title-args"));
   await until("the turn's end", () => s.state()?.turns === 1);
   assert.equal(await s.stop(), 0);
   assert.equal(s.state().title, "Fix the checkout timeout when the cart has more…");
-  s.done();
-  rmSync(home, { recursive: true, force: true });
 });
 
-test("Claude Code: a resumed session's name is the person's own from its log, else Claude Code's title", async () => {
+test("Claude Code: a resumed session's name is the person's own from its log, else Claude Code's title", async (t) => {
   for (const [titles, want] of [
     [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }, { type: "custom-title", customTitle: "Cart limits" }, { type: "ai-title", aiTitle: "Later title" }], "Cart limits"],
     [[{ type: "ai-title", aiTitle: "Checkout timeout fix" }], "Checkout timeout fix"],
   ]) {
-    const { home, log } = homeWith([...firstMessages, ...titles]);
-    const s = chat("claude", { answers: READY }, { home, args: ["--resume", SESSION] });
+    const { home, log } = homeWith(t, [...firstMessages, ...titles]);
+    const s = chat(t, "claude", { answers: READY }, { home, args: ["--resume", SESSION] });
     await s.event("ready", (e) => e.t === "ready");
     assert.equal(await s.stop(), 0);
     assert.deepEqual(s.events("ready"), [{ t: "ready", session: SESSION, log, model: null }]);
     assert.deepEqual(pick(s.state(), ["session", "log", "title"]), { session: SESSION, log, title: want });
     assert.equal(existsSync(s.program + ".title-args"), false, "no title asked for");
-    s.done();
-    rmSync(home, { recursive: true, force: true });
   }
 });
 
-test("Claude Code: Sheepy's commands become its control requests and messages; ones it can't take are errors", async () => {
-  const s = chat("claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } });
+test("Claude Code: Sheepy's commands become its control requests and messages; ones it can't take are errors", async (t) => {
+  const s = chat(t, "claude", { answers: { ...READY, set_model: [{ error: "Model claude-sonnet-9 isn't available" }, {}], mcp_reconnect: [{ error: "Server github not found" }] } });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "model", model: "claude-sonnet-9" });
   await s.event("the refused model", (e) => e.t === "error");
@@ -273,8 +289,9 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   await s.event("the refused reconnect", (e) => e.t === "mcp" && e.error);
   await s.command({ c: "answer", id: "sheepy-1", behavior: "allow" });
   await s.command({ c: "dance" });
-  await s.command("{not json");
+  // There before the next command, so the helper looks at it when it takes that one.
   writeFileSync(join(s.folder, "inbox", "notes.txt"), "not a command");
+  await s.command("{not json");
   await s.event("the last error", (e) => e.t === "error" && e.text.startsWith("unreadable"));
   assert.equal(await s.stop(), 0);
   const control = (n, subtype, more = {}) => ({ type: "control_request", request_id: `sheepy-${n}`, request: { ...more, subtype } });
@@ -301,19 +318,20 @@ test("Claude Code: Sheepy's commands become its control requests and messages; o
   ]);
   assert.deepEqual(pick(s.state(), ["state", "model", "mode", "title", "stopped"]), { state: "exited", model: "claude-sonnet-4-5", mode: "plan", title: "Checkout fix", stopped: true });
   assert.deepEqual(readdirSync(join(s.folder, "inbox")), ["notes.txt"], "only commands are taken");
-  s.done();
 });
 
-test("Claude Code: its questions answered as Sheepy says, allowed with what changed or denied with the person's words", async () => {
+test("Claude Code: its questions answered as Sheepy says, allowed with what changed or denied with the person's words", async (t) => {
   const bash = { command: "npm publish", description: "Publish the package" };
   const write = { file_path: "/srv/shop/CHANGELOG.md", content: "## 2.0" };
-  const { home } = homeWith(firstMessages);
+  const { home } = homeWith(t, firstMessages);
   const rule = [{ type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm publish" }], behavior: "allow", destination: "localSettings" }];
-  const s = chat("claude", { answers: READY, reactions: [
+  const s = chat(t, "claude", { answers: READY, reactions: [
     { on: { type: "user" }, say: [
       init(),
-      // Claude Code asks an SDK host for its hooks' answers; Sheepy registers none.
-      { type: "control_request", request_id: "hook-1", request: { subtype: "hook_callback", callback_id: "hook_0", input: {} } },
+      // An MCP server asking the person for input (the Agent SDK's
+      // SDKControlElicitationRequest): Sheepy can't show one, and says so.
+      { type: "control_request", request_id: "elicit-1", request: { subtype: "elicitation", mcp_server_name: "linear", message: "Which team?", mode: "form",
+        requested_schema: { type: "object", properties: { team: { type: "string" } } } } },
       askOf("r1", "Bash", bash, { permission_suggestions: rule }),
       askOf("r2", "Write", write, { decision_reason: "Writes outside the plan" }),
     ] },
@@ -323,59 +341,61 @@ test("Claude Code: its questions answered as Sheepy says, allowed with what chan
   await s.command({ c: "send", text: "Ship it" });
   await until("both questions in the state", () => s.state()?.asks.length === 2);
   assert.deepEqual(s.state().asks, [{ id: "r1", text: "Wants to run npm publish" }, { id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }]);
-  assert.equal(s.state().state, "waiting");
+  // Not "waiting" yet: the send that led to the questions sets "working"
+  // after sending the message (sheepy_agent.py:540), and that can come after
+  // the questions (a known race). A later command is a barrier: the helper
+  // takes commands one at a time, so by its request that's done.
+  const sent = await afterSend(s, "mcp_status");
   await s.command({ c: "answer", id: "r1", behavior: "allow", updatedPermissions: rule });
-  await s.request("r1's answer", (r) => r.response?.request_id === "r1");
+  await until("the answer's state", () => s.state()?.input_at > sent);
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [{ id: "r2", text: "Write: /srv/shop/CHANGELOG.md" }] },
+    "one answered, the other still open: waiting");
   await s.command({ c: "answer", id: "r2", behavior: "deny", message: "Not the changelog", interrupt: true });
   await s.event("the failed turn", (e) => e.t === "error");
   assert.equal(await s.stop(), 0);
   const answers = s.requests().filter((r) => r.type === "control_response");
   assert.deepEqual(answers, [
-    { type: "control_response", response: { subtype: "error", request_id: "hook-1", error: "not supported by Sheepy" } },
+    { type: "control_response", response: { subtype: "error", request_id: "elicit-1", error: "not supported by Sheepy" } },
     { type: "control_response", response: { subtype: "success", request_id: "r1", response: { behavior: "allow", updatedInput: bash, updatedPermissions: rule } } },
     { type: "control_response", response: { subtype: "success", request_id: "r2", response: { behavior: "deny", message: "Not the changelog", interrupt: true } } },
   ], "the question's own input when Sheepy changed none");
-  assert.deepEqual(s.events("ask", "asked", "error"), [
+  // Apart: the questions and answers, and the failed turn (said by another of the helper's threads).
+  assert.deepEqual(s.events("ask", "asked"), [
     { t: "ask", id: "r1", tool: "Bash", input: bash, suggestions: rule, reason: null, blocking: true },
     { t: "ask", id: "r2", tool: "Write", input: write, suggestions: [], reason: "Writes outside the plan", blocking: true },
     { t: "asked", id: "r1", behavior: "allow" },
     { t: "asked", id: "r2", behavior: "deny" },
-    { t: "error", text: "API Error: 529 Overloaded" },
   ]);
+  assert.deepEqual(s.events("error"), [{ t: "error", text: "API Error: 529 Overloaded" }]);
   assert.deepEqual(pick(s.state(), ["state", "asks", "turns"]), { state: "exited", asks: [], turns: 1 });
-  s.done();
-  rmSync(home, { recursive: true, force: true });
 });
 
-test("Claude Code: a fork of a session with no log has none; a broken line naming the point doesn't stop the copy", async () => {
+test("Claude Code: a fork of a session with no log has none; a broken line naming the point doesn't stop the copy", async (t) => {
   const empty = mkdtempSync(join(tmpdir(), "sheepy-chat-home-"));
-  const none = chat("claude", { answers: READY }, { home: empty, args: ["--resume", SESSION, "--fork", "1"] });
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  const none = chat(t, "claude", { answers: READY }, { home: empty, args: ["--resume", SESSION, "--fork", "1"] });
   await none.event("ready", (e) => e.t === "ready");
   assert.equal(await none.stop(), 0);
   assert.deepEqual(none.events("ready"), [{ t: "ready", session: null, log: null, model: null }]);
-  none.done();
-  rmSync(empty, { recursive: true, force: true });
 
   const records = [firstMessages[2], firstMessages[3], { type: "user", uuid: "u2", message: { role: "user", content: "and the docs" } }];
-  const { home, log } = homeWith(records);
+  const { home, log } = homeWith(t, records);
   const lines = readFileSync(log, "utf8").split("\n");
   // A line cut short where Claude Code was stopped mid-write, then the conversation going on.
   writeFileSync(log, [lines[0], '{"type":"assistant","uuid":"a1","message":{"role"', lines[1], lines[2], ""].join("\n"));
-  const s = chat("claude", { answers: READY }, { home, args: ["--resume", SESSION, "--fork", "1", "--fork-at", "a1"] });
+  const s = chat(t, "claude", { answers: READY }, { home, args: ["--resume", SESSION, "--fork", "1", "--fork-at", "a1"] });
   await s.event("ready", (e) => e.t === "ready");
   assert.equal(await s.stop(), 0);
   const copy = s.state().log;
   assert.equal(copy, join(s.folder, `${SESSION}.jsonl`));
   assert.equal(readFileSync(copy, "utf8"), [lines[0], '{"type":"assistant","uuid":"a1","message":{"role"', lines[1], ""].join("\n"), "through the record itself");
-  s.done();
-  rmSync(home, { recursive: true, force: true });
 });
 
 // ---------------------------------------------------------------- Codex
 
 // Codex's notifications and requests (its protocol's shapes).
-const note = (method, params) => ({ jsonrpc: "2.0", method, params });
-const ask = (id, method, params) => ({ jsonrpc: "2.0", id, method, params });
+const note = (method, params) => ({ method, params });
+const ask = (id, method, params) => ({ id, method, params });
 const turnStarted = (id) => note("turn/started", { threadId: "thread-1", turn: { id, items: [], status: "inProgress" } });
 const turnCompleted = (id, status = "completed", error = null) => note("turn/completed", { threadId: "thread-1", turn: { id, items: [], status, error } });
 const THREAD_READY = [
@@ -390,8 +410,8 @@ const opening = (cwd) => [
   { jsonrpc: "2.0", id: 3, method: "mcpServerStatus/list", params: { detail: "toolsAndAuthOnly", threadId: "thread-1" } },
 ];
 
-test("Codex: a message sent during a turn waits for the next, and turns take the model, effort and images Sheepy chose", async () => {
-  const s = chat("codex", { reactions: [
+test("Codex: a message sent during a turn waits for the next, and turns take the model, effort and images Sheepy chose", async (t) => {
+  const s = chat(t, "codex", { reactions: [
     // Codex names a thread as its first turn starts.
     { on: { method: "turn/start" }, say: [turnStarted("T1"), note("thread/name/updated", { threadId: "thread-1", threadName: "Flaky checkout test" })] },
     { on: { method: "turn/interrupt" }, say: [turnCompleted("T1", "interrupted")] },
@@ -426,22 +446,26 @@ test("Codex: a message sent during a turn waits for the next, and turns take the
   ]);
   assert.deepEqual(pick(s.state(), ["state", "model", "effort", "title", "turns", "queued"]),
     { state: "exited", model: "gpt-5.4", effort: "high", title: "Flaky checkout test", turns: 2, queued: 0 });
-  s.done();
 });
 
-test("Codex: its questions answered in the shape each kind takes; a request it can't take is refused", async () => {
+test("Codex: its questions answered in the shape each kind takes; one answered of several still waits; a failed turn is said", async (t) => {
   const change = { type: "fileChange", id: "item-3", status: "inProgress",
     changes: [{ path: "/srv/shop/src/cart.js", kind: { type: "update", move_path: null }, diff: "@@" }, { path: "/srv/shop/README.md", kind: { type: "add" }, diff: "+" }] };
+  const form = { type: "object", properties: { team: { type: "string" } }, required: ["team"] };
   const asks = [
+    // A dynamic tool's call: Sheepy registers no tools, so it refuses.
     ask(94, "item/tool/call", { threadId: "thread-1", turnId: "T1", callId: "c3", tool: "lookup", arguments: {} }),
     ask(90, "item/fileChange/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-3", startedAtMs: 1 }),
-    ask(91, "execCommandApproval", { conversationId: "thread-1", callId: "c1", command: ["make", "deploy"], cwd: "/srv/shop", parsedCmd: [] }),
-    ask(92, "applyPatchApproval", { conversationId: "thread-1", callId: "c2", fileChanges: {}, reason: "Writes the release notes", grantRoot: null }),
-    ask(93, "item/tool/requestUserInput", { threadId: "thread-1", turnId: "T1", itemId: "item-4", questions: [{ id: "size", header: "Size", question: "Which size?", isOther: false, isSecret: false, options: [{ label: "S", description: "small" }] }] }),
+    ask(91, "item/commandExecution/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-5", startedAtMs: 2, command: "make deploy", cwd: "/srv/shop", reason: null }),
+    ask(92, "mcpServer/elicitation/request", { threadId: "thread-1", turnId: "T1", serverName: "linear", mode: "form", message: "Which team should own it?", requestedSchema: form }),
+    ask(93, "item/tool/requestUserInput", { threadId: "thread-1", turnId: "T1", itemId: "item-4", isBlocking: true,
+      questions: [{ id: "size", header: "Size", question: "Which size?", isOther: false, isSecret: false, options: [{ label: "S", description: "small" }] }] }),
   ];
-  const s = chat("codex", { reactions: [
+  const sizes = { answers: { size: { answers: ["S"] } } };
+  const failed = { message: "stream disconnected before completion", additionalDetails: null };
+  const s = chat(t, "codex", { reactions: [
     { on: { method: "turn/start" }, say: [turnStarted("T1"), note("item/started", { threadId: "thread-1", turnId: "T1", item: change }), ...asks] },
-    { on: { id: 93, result: { answers: { size: { answers: ["S"] } } } }, say: [turnCompleted("T1")] },
+    { on: { id: 93, result: sizes }, say: [turnCompleted("T1", "failed", failed)] },
   ] });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "send", text: "Ship it" });
@@ -449,42 +473,53 @@ test("Codex: its questions answered in the shape each kind takes; a request it c
   assert.deepEqual(s.state().asks, [
     { id: 90, text: "Edit: cart.js, README.md" },
     { id: 91, text: "Wants to run make deploy" },
-    { id: 92, text: "Writes the release notes" },
+    { id: 92, text: "Which team should own it?" },
     { id: 93, text: "Which size?" },
   ]);
+  // Not "waiting" yet: the send that led to the questions sets "working"
+  // after asking Codex for the turn (sheepy_agent.py:712), and that can come
+  // after the questions (a known race). A later command is a barrier: the
+  // helper takes commands one at a time, so by its request that's done.
+  const sent = await afterSend(s, "mcpServerStatus/list");
   await s.command({ c: "answer", id: 90, behavior: "allow", decision: "acceptForSession" });
-  await s.command({ c: "answer", id: 91, behavior: "allow" });
-  await s.command({ c: "answer", id: 92, behavior: "deny" });
-  await s.command({ c: "answer", id: 93, behavior: "allow", result: { answers: { size: { answers: ["S"] } } } });
-  await s.command({ c: "answer", id: 90, behavior: "allow" });
-  await s.event("the second answer refused", (e) => e.t === "error");
+  await until("the answer's state", () => s.state()?.input_at > sent);
+  assert.deepEqual(pick(s.state(), ["state", "asks"]), { state: "waiting", asks: [
+    { id: 91, text: "Wants to run make deploy" }, { id: 92, text: "Which team should own it?" }, { id: 93, text: "Which size?" },
+  ] }, "one answered, three still open: waiting");
+  await s.command({ c: "answer", id: 91, behavior: "deny", decision: "decline" });
+  await s.command({ c: "answer", id: 92, behavior: "allow", result: { action: "accept", content: { team: "Payments" } } });
+  await s.command({ c: "answer", id: 93, behavior: "allow", result: sizes });
   await until("the turn's end", () => s.state()?.turns === 1);
+  await s.command({ c: "answer", id: 90, behavior: "allow", decision: "accept" });
+  await s.event("the second answer refused", (e) => e.t === "error" && e.text.startsWith("that"));
   assert.equal(await s.stop(), 0);
   assert.deepEqual(s.requests().filter((r) => !r.method), [
     { jsonrpc: "2.0", id: 94, error: { code: -32601, message: "not supported by Sheepy" } },
     { jsonrpc: "2.0", id: 90, result: { decision: "acceptForSession" } },
-    { jsonrpc: "2.0", id: 91, result: { decision: "approved" } },
-    { jsonrpc: "2.0", id: 92, result: { decision: "denied" } },
-    { jsonrpc: "2.0", id: 93, result: { answers: { size: { answers: ["S"] } } } },
-  ], "the newer approvals take a decision, the older ones approved or denied, a question its answers");
-  assert.deepEqual(s.events("ask", "asked", "error"), [
+    { jsonrpc: "2.0", id: 91, result: { decision: "decline" } },
+    { jsonrpc: "2.0", id: 92, result: { action: "accept", content: { team: "Payments" } } },
+    { jsonrpc: "2.0", id: 93, result: sizes },
+  ], "an approval takes Sheepy's decision, a question or an MCP server's form the answer Sheepy made");
+  assert.deepEqual(s.events("ask", "asked"), [
     { t: "ask", id: 90, tool: "Edit", kind: "item/fileChange/requestApproval", input: { ...asks[1].params, files: ["/srv/shop/src/cart.js", "/srv/shop/README.md"] }, reason: null, blocking: true },
-    { t: "ask", id: 91, tool: "Bash", kind: "execCommandApproval", input: asks[2].params, reason: null, blocking: true },
-    { t: "ask", id: 92, tool: "Edit", kind: "applyPatchApproval", input: asks[3].params, reason: "Writes the release notes", blocking: true },
+    { t: "ask", id: 91, tool: "Bash", kind: "item/commandExecution/requestApproval", input: asks[2].params, reason: null, blocking: true },
+    { t: "ask", id: 92, tool: "Question", kind: "mcpServer/elicitation/request", input: asks[3].params, reason: null, blocking: true },
     { t: "ask", id: 93, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: asks[4].params, reason: null, blocking: true },
     { t: "asked", id: 90, behavior: "allow" },
-    { t: "asked", id: 91, behavior: "allow" },
-    { t: "asked", id: 92, behavior: "deny" },
+    { t: "asked", id: 91, behavior: "deny" },
+    { t: "asked", id: 92, behavior: "allow" },
     { t: "asked", id: 93, behavior: "allow" },
-    { t: "error", text: "that question was already answered" },
   ]);
+  assert.deepEqual(s.events("error"), [
+    { t: "error", text: "stream disconnected before completion" },
+    { t: "error", text: "that question was already answered" },
+  ], "the failed turn's reason, then the answer to a question already answered");
   assert.deepEqual(pick(s.state(), ["state", "asks", "turns"]), { state: "exited", asks: [], turns: 1 });
-  s.done();
 });
 
-test("Codex: /mcp's list in the window's words, a refused one said, and a reconnect lists them again", async () => {
+test("Codex: /mcp's list in the window's words, a refused one said, and a reconnect lists them again", async (t) => {
   const server = (name, more) => ({ name, tools: {}, resources: [], resourceTemplates: [], authStatus: "unsupported", ...more });
-  const s = chat("codex", { answers: { "mcpServerStatus/list": [
+  const s = chat(t, "codex", { answers: { "mcpServerStatus/list": [
     { result: { data: [
       server("github", { runtimeStatus: "connected", authStatus: "oAuth", tools: { search: {}, create_issue: {} } }),
       server("linear", { authStatus: "notLoggedIn", pluginId: "linear@openai-curated" }),
@@ -520,11 +555,10 @@ test("Codex: /mcp's list in the window's words, a refused one said, and a reconn
     { t: "mcp", error: "MCP manager not ready" },
     { t: "mcp", servers: [shown("github", "connected")] },
   ]);
-  s.done();
 });
 
-test("Codex: /compact is its own request, other slash commands are said to be unavailable, and a refused turn is said", async () => {
-  const s = chat("codex", {
+test("Codex: /compact is its own request, other slash commands are said to be unavailable, and a refused turn is said", async (t) => {
+  const s = chat(t, "codex", {
     answers: { "turn/start": [{ error: { code: -32600, message: "thread thread-1 has a turn in progress" } }] },
     reactions: [{ on: { method: "thread/compact/start" }, say: [note("thread/name/updated", { threadId: "thread-1", threadName: "Checkout fixes" })] }],
   });
@@ -546,26 +580,28 @@ test("Codex: /compact is its own request, other slash commands are said to be un
     { t: "error", text: "thread thread-1 has a turn in progress" },
   ]);
   assert.deepEqual(pick(s.state(), ["state", "title", "turns"]), { state: "exited", title: "Checkout fixes", turns: 0 });
-  s.done();
 });
 
 // ---------------------------------------------------------------- Starting
 
-test("the helper's usage, when it's started without what it needs", () => {
-  const done = spawnSync("python3", [HELPER, "/tmp/x", "gemini", "/tmp", "gemini"], { encoding: "utf8", env: { ...process.env, SHEEPY_SHELL_ENV: "0" } });
+test("the helper's usage, when it's started without what it needs", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "sheepy-chat-usage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const done = spawnSync("python3", pythonArgs(HELPER, [join(root, "agent"), "gemini", root, "gemini"]),
+    { encoding: "utf8", env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
+  assert.deepEqual(readdirSync(root), [], "nothing made");
   assert.equal(done.stderr, "usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n]\n");
 });
 
-test("a session folder that isn't a folder: exited at once, saying why", async () => {
+test("a session folder that isn't a folder: exited at once, saying why", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "sheepy-chat-file-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const notFolder = join(root, "notes.txt");
   writeFileSync(notFolder, "");
-  const s = chat("codex", {}, { cwd: notFolder });
+  const s = chat(t, "codex", {}, { cwd: notFolder });
   assert.equal(await s.exited, 1);
   const why = `the helper stopped: [Errno 20] Not a directory: '${notFolder}'`;
   assert.deepEqual(s.events("error"), [{ t: "error", text: why }]);
   assert.deepEqual(pick(s.state(), ["state", "error"]), { state: "exited", error: why });
-  s.done();
-  rmSync(root, { recursive: true, force: true });
 });
