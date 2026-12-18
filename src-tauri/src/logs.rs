@@ -96,22 +96,12 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// started: { sessions: [{ agent, pid, ancestors, cwd, session, log, title,
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
-    sessions_found(hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?)
-}
-
-/// What agents.py discover printed, or why it couldn't look.
-fn sessions_found(out: hc::Out) -> Result<Value, String> {
+    let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't look for sessions")
-            .to_string()
-    })
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| agents_failed("discover", on, &out, "couldn't look for sessions"))
 }
 
 /// Codex's own list of its tasks on `on` (src/agents.py codex_tasks), as
@@ -122,14 +112,8 @@ pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     if out.code == PYTHON_MISSING {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
-    serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't read Codex's tasks")
-            .to_string()
-    })
+    serde_json::from_str(out.stdout.trim())
+        .map_err(|_| agents_failed("codex-tasks", on, &out, "couldn't read Codex's tasks"))
 }
 
 /// The models Codex offers on `on` (its program at `codex`), with their
@@ -137,23 +121,39 @@ pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
 pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-models", codex], 60).await?;
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
-        out.stderr
-            .trim()
-            .lines()
-            .last()
-            .unwrap_or("couldn't ask Codex for its models")
-            .to_string()
+        agents_failed(
+            "codex-models",
+            on,
+            &out,
+            "couldn't ask Codex for its models",
+        )
     })
+}
+
+/// Why agents.py `what` on `on` gave no answer: the last line of what it
+/// said (a traceback's error), or `otherwise`. All it said is logged, so a
+/// crash's traceback is kept.
+fn agents_failed(what: &str, on: Option<&str>, out: &hc::Out, otherwise: &str) -> String {
+    let said = out.stderr.trim();
+    log::warn!(
+        "agents.py {what} on {}: {}",
+        on.unwrap_or("this computer"),
+        if said.is_empty() { otherwise } else { said }
+    );
+    said.lines().last().unwrap_or(otherwise).to_string()
 }
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
-/// run in); without it, exit 127 as a shell's for a program it can't find,
-/// told from agents.py failing (1).
+/// run in); without one that runs Python, exit 127 as a shell's for a
+/// program it can't find, told from agents.py failing (1). A python3 that
+/// can't run a line of Python (macOS's stand-in without the Command Line
+/// Tools, which asks for them and fails) counts as none.
 const AGENTS_PY: &str = include_str!("agents.py");
 const PYTHON_MISSING: i32 = 127;
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
+python3 -I -c pass >/dev/null 2>&1 || exit 127
 py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
@@ -992,7 +992,9 @@ con.commit()
         herdr.drop_at(herdr.calls().len());
         let away = discover(Some("vps")).await.unwrap_err();
         assert!(
-            away.starts_with("cannot reach vps: ssh: connect to host vps port 22"),
+            away.starts_with(
+                "vps is unreachable: cannot reach vps: ssh: connect to host vps port 22"
+            ),
             "{away}"
         );
     }
@@ -1063,33 +1065,48 @@ con.commit()
         );
     }
 
-    /// Without python3 the script says so as a shell does for a program it
-    /// can't find (127), so agents.py failing (1, why on stderr) isn't taken
-    /// for python3 missing: the window keeps the sessions it last found.
-    #[test]
-    fn python3_missing_is_told_from_agents_py_failing() {
+    /// Without a python3 that runs Python, the script says so as a shell
+    /// does for a program it can't find (127): none on PATH, or macOS's
+    /// /usr/bin/python3 without the Command Line Tools, a placeholder that
+    /// asks for them and fails (its words inferred: there's no such Mac
+    /// here). So agents.py failing (1, why on stderr) isn't taken for
+    /// python3 missing, and python3 missing is: no sessions, said why.
+    #[tokio::test]
+    async fn python3_missing_is_told_from_agents_py_failing() {
+        let _home = crate::hc::fake::Home::new();
         let nothing = crate::hc::fake::Folder::new();
-        std::fs::create_dir_all(nothing.path()).unwrap();
-        let out = crate::hc::fake::command("/bin/sh")
-            .args(["-c", PYTHON, "sh", "print('ran')"])
-            .env("PATH", nothing.path())
-            .output()
-            .unwrap();
-        assert_eq!(out.status.code(), Some(127));
-        let missing = hc::Out {
-            code: 127,
-            stdout: String::new(),
-            stderr: String::new(),
-        };
+        let placeholder = crate::hc::fake::Folder::new();
+        crate::hc::fake::write_program(
+            &placeholder.path().join("python3"),
+            "#!/bin/sh\necho 'xcode-select: note: No developer tools were found, requesting install.' >&2\nexit 1\n",
+        );
+        for bin in [&nothing, &placeholder] {
+            let out = crate::hc::fake::command("/bin/sh")
+                .args(["-c", PYTHON, "sh", "print('ran')"])
+                .env("PATH", bin.path())
+                .output()
+                .unwrap();
+            assert_eq!(
+                (
+                    out.status.code(),
+                    out.stdout.as_slice(),
+                    out.stderr.as_slice()
+                ),
+                (Some(PYTHON_MISSING), &b""[..], &b""[..])
+            );
+        }
+        use crate::hc::fake::answer::Exec;
+        let missing = crate::hc::fake::Herdr::answering(&Exec::exited(127, "", "").answer());
         assert_eq!(
-            sessions_found(missing),
+            discover(Some("vps")).await,
             Ok(json!({ "sessions": [], "note": "python3 isn't installed there" }))
         );
-        let failed = hc::Out {
-            code: 1,
-            stdout: String::new(),
-            stderr: "Traceback (most recent call last):\nFileNotFoundError: x".into(),
-        };
-        assert_eq!(sessions_found(failed), Err("FileNotFoundError: x".into()));
+        drop(missing);
+        let traceback = "Traceback (most recent call last):\nFileNotFoundError: x\n";
+        let _failed = crate::hc::fake::Herdr::answering(&Exec::exited(1, "", traceback).answer());
+        assert_eq!(
+            discover(Some("vps")).await,
+            Err("FileNotFoundError: x".into())
+        );
     }
 }

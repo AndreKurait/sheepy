@@ -260,22 +260,40 @@ pub async fn wait_ready(
             }
         };
         failed = None;
+        let state = out.stdout.lines().next().unwrap_or("");
         match start_of(&out.stdout) {
             Some(Ok(ms)) => return Ok(ms),
-            Some(Err(e)) => return Err(e),
+            // Its state's own reason.
+            Some(Err(e)) if ready_of(state).is_some() => return Err(e),
+            // Its process is gone: its state is final now.
+            Some(Err(e)) => return Err(last_word(machine, key, e).await),
             None => {}
         }
         // No state yet: only its terminal can say the helper is gone.
         if out.stdout.trim().is_empty()
             && let Some(e) = ended(terminal).await
         {
-            return Err(e);
+            return Err(last_word(machine, key, e).await);
         }
     }
     Err(match failed {
         Some(e) => format!("the chat didn't start in {secs} s: {e}"),
         None => format!("the chat didn't start in {secs} s"),
     })
+}
+
+/// Why the helper of `key` stopped as it started, once its process has
+/// ended (`seen`: how that was seen): the reason its state gives, which is
+/// final now, else `seen`. The helper writes its reason just before it
+/// exits (sheepy_agent.py), so a read before its end may miss it.
+async fn last_word(machine: Option<&str>, key: &str, seen: String) -> String {
+    match hc::sh(machine, STATE_OF, &[key], 10).await {
+        Ok(out) => match ready_of(out.stdout.lines().next().unwrap_or("")) {
+            Some(Err(why)) => why,
+            _ => seen,
+        },
+        Err(_) => seen,
+    }
 }
 
 /// How terminal `address` ended, when it has (herdr-core's `get`): its
@@ -467,6 +485,35 @@ mod tests {
         let _herdr = hc::fake::Herdr::with_terminals("");
         let r = wait_ready(None, &new_key(), "t9", 600).await;
         assert_eq!(r, Err("the chat's helper's terminal is gone".into()));
+    }
+
+    /// A helper that writes why it stopped and exits just as Sheepy looks:
+    /// the first read finds no state, then its terminal has ended. Its state
+    /// is final once its process has ended, so its own reason is read then,
+    /// not "ended before it started".
+    #[tokio::test]
+    async fn a_helpers_reason_is_read_once_it_has_ended() {
+        use hc::fake::answer::Answer;
+        let home = hc::fake::Home::new();
+        let key = new_key();
+        let folder = home.join(format!(".sheepy/agents/{key}"));
+        let exited = r#"{"state": "exited", "error": "Invalid API key"}"#;
+        let finished = Answer::ok(&serde_json::json!({
+            "address": "t1", "state": "finished", "exit_code": 0, "reason": "exited"
+        }));
+        // herdr-core's `get` of the helper's terminal: by then the helper
+        // has written its state and exited.
+        let _herdr = hc::fake::Herdr::new(&format!(
+            "mkdir -p '{}' && printf '%s' '{exited}' > '{}/state'\n{}",
+            folder.display(),
+            folder.display(),
+            finished.script()
+        ));
+        let r = wait_ready(None, &key, "t1", 600).await;
+        assert_eq!(
+            r,
+            Err("the chat stopped as it started: Invalid API key".into())
+        );
     }
 
     /// A conversation is open in a helper only while that helper runs: a

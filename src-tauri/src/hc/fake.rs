@@ -641,9 +641,10 @@ impl Herdr {
     /// A stand-in that plays herdr-core with terminals, on this computer and
     /// on machines: `exec` as `machine` does, and `run`, `ls`, `get`, `kill`,
     /// `rm`, `keep` and `label` keep terminals as herdr-core does (answers in
-    /// its shapes: the terminal's record; `ls`'s summary of each, without
-    /// argv, labels or pid; its errors `spawn_failed`, `not_found`, `live`,
-    /// `invalid_params` and, for a lost reply, `unavailable`). As in
+    /// its shapes: the terminal's record; `run`'s and `ls`'s summary of
+    /// each, without argv, labels or pid; its errors `spawn_failed`,
+    /// `not_found`, `live`, `invalid_params` and `unavailable`, for a
+    /// machine that dropped or a lost reply). As in
     /// herdr-core: a kept terminal (`--keep`) whose program dies by a
     /// signal (not `kill`) gets a shell in its place, its argv the shell's
     /// (`["sh"]`), and stays live; a program that exits with a code, or is
@@ -666,7 +667,8 @@ impl Herdr {
     /// \"python3\": No such file or directory (os error 2)"). Terminals
     /// still running when the stand-in is dropped are killed, by their
     /// recorded process group. Not played: a pty (the program's output is a
-    /// file), a real shell for `--keep` (its stand-in reads nothing) and the
+    /// file; what's in front is the program it started, else `in_front`'s),
+    /// a real shell for `--keep` (its stand-in reads nothing) and the
     /// pause before it starts, OSC 7577 resumes, a slow machine (but for its
     /// list, `slow_list`), templates, waits. Any other call runs `others`, as `machine`'s do.
     pub fn with_terminals(others: &str) -> Herdr {
@@ -810,6 +812,22 @@ fi
         std::fs::write(self.dir().join("slow-list"), "").unwrap();
     }
 
+    /// From now on, terminal `address`'s record (`with_terminals`) has
+    /// process `pid`, started as `argv`, in front, as herdr-core reads a
+    /// terminal's foreground process group leader (foreground.rs:11-20): a
+    /// program the person started in its shell, which the stand-in, with no
+    /// pty, can't start itself.
+    pub fn in_front(&self, address: &str, pid: u32, argv: &[&str]) {
+        let terminals = std::fs::read_dir(self.dir().join("terminals")).unwrap();
+        let t = terminals
+            .flatten()
+            .map(|e| e.path())
+            .find(|t| std::fs::read_to_string(t.join("address")).is_ok_and(|a| a == address))
+            .expect("a terminal the stand-in started");
+        let front = serde_json::json!([argv, pid]).to_string();
+        std::fs::write(t.join("front"), front).unwrap();
+    }
+
     /// The machine is back, for good: no drop is set any more.
     pub fn reconnect(&self) {
         for name in ["drop-at", "drop-on", "drop-on-argument", "drop-for"] {
@@ -925,13 +943,15 @@ fn end_terminals(dir: &Path) {
     }
 }
 
-/// What herdr-core says of a machine it can't reach (as `hc exec` printed it
-/// for an ssh that was refused), for the machine named MACHINE.
+/// What herdr-core says of a call for a machine whose line is down, named
+/// MACHINE: `unavailable`, with why it last couldn't dial it, here an ssh
+/// that was refused (crates/herdr-core/src/remote/route.rs:436-440; the why
+/// is the dial's error, remote.rs:468 and machines.rs:285-292).
 pub fn unreachable_answer() -> answer::Answer {
     answer::Answer::error(
-        answer::Kind::Unreachable,
-        "cannot reach MACHINE: ssh: connect to host MACHINE port 22: Connection refused",
-        "check that `ssh MACHINE` logs in without a password prompt (keys or an agent)",
+        answer::Kind::Unavailable,
+        "MACHINE is unreachable: cannot reach MACHINE: ssh: connect to host MACHINE port 22: Connection refused",
+        "hc machine ls shows when it comes back",
     )
 }
 
@@ -988,8 +1008,9 @@ def is_dropped():
 
 def dropped(machine):
     if machine and is_dropped():
-        fail("unreachable", "cannot reach %s: ssh: connect to host %s port 22: Connection refused" % (machine, machine),
-             "check that `ssh %s` logs in without a password prompt (keys or an agent)" % machine, 1)
+        # As `unreachable_answer`: the line is down (remote/route.rs:436-440).
+        fail("unavailable", "%s is unreachable: cannot reach %s: ssh: connect to host %s port 22: Connection refused"
+             % (machine, machine, machine), "hc machine ls shows when it comes back", 5)
 
 def find(address):
     machine, _, local = address.rpartition("/")
@@ -1015,9 +1036,17 @@ def record(t):
             "created_ms": int(read(os.path.join(t, "created_ms"))), "cwd": cwd,
             "exit_code": code, "signal": signal_, "state": "live" if live else "finished", "reason": reason,
             "finished_ms": None if live else int(os.path.getmtime(os.path.join(t, "exit")) * 1000),
-            "foreground": {"argv": argv, "cwd": cwd, "name": os.path.basename(argv[0]), "pid": int(pid)} if live and pid else None,
+            "foreground": front(t, argv, cwd, pid) if live and pid else None,
             "keep": os.path.exists(os.path.join(t, "keep")), "labels": json.loads(read(os.path.join(t, "labels"))),
             "name": None, "parent": None, "pid": int(pid) if pid else None, "screen": "exact", "turn": 0}
+
+def front(t, argv, cwd, pid):
+    # What's in front (foreground.rs:11-20): its own program, or what the
+    # test says the person started in its shell (`in_front`).
+    said = read(os.path.join(t, "front"))
+    if said is not None:
+        argv, pid = json.loads(said)
+    return {"argv": argv, "cwd": cwd, "name": os.path.basename(argv[0]), "pid": int(pid)}
 
 def short(r):
     # A terminal as `ls --json` prints it: the facts an agent acts on, no
@@ -1097,7 +1126,8 @@ def run():
         # Started there, and the line dropped before the reply came back.
         os.remove(os.path.join(d, "lose-reply"))
         fail("unavailable", "lost the line to %s during the call" % on, "it may have happened there; check, then retry", 5)
-    print(compact(record(t)))
+    # Summed up, as `ls` does: no pid, argv or labels (cli.rs:449-478).
+    print(compact(short(record(t))))
 
 def kill():
     # Killed finishes a terminal, kept or not (runtime.rs:371-372,
@@ -2031,10 +2061,14 @@ mod tests {
             .await
             .unwrap(),
         );
-        assert_eq!(t["address"], "t1");
-        assert_eq!(t["state"], "live");
+        // A summary, as herdr-core's `run` answers (cli.rs:449-478).
+        assert_eq!(
+            t,
+            serde_json::json!({"address": "t1", "agent": "sh", "cwd": local.to_str().unwrap(),
+                               "state": "live", "turn": 0})
+        );
+        let t = json(&run(&["get", "t1", "--json"]).await.unwrap());
         assert_eq!(t["labels"], serde_json::json!({"a": "b"}));
-        assert_eq!(t["cwd"], local.to_str().unwrap());
         let pid = t["pid"].as_u64().unwrap();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while herdr.screen("t1").is_empty() && std::time::Instant::now() < until {
@@ -2143,12 +2177,12 @@ mod tests {
         let away = run(&["get", "vps/t2", "--json"]).await.unwrap();
         assert_eq!(
             (away.code, away.stderr),
-            (1, unreachable_answer().stderr.replace("MACHINE", "vps"))
+            (5, unreachable_answer().stderr.replace("MACHINE", "vps"))
         );
         let ex = crate::hc::exec(Some("vps"), &["true".into()], 5)
             .await
             .unwrap_err();
-        assert!(ex.starts_with("cannot reach vps: "), "{ex}");
+        assert!(ex.starts_with("vps is unreachable: "), "{ex}");
         assert_eq!(run(&["get", "t1", "--json"]).await.unwrap().code, 3);
         assert_eq!(herdr.calls()[n], ["get", "vps/t2", "--json"]);
     }
@@ -2168,7 +2202,12 @@ mod tests {
         ])
         .await
         .unwrap();
-        let pid = serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["pid"]
+        let address = serde_json::from_str::<serde_json::Value>(&out.stdout).unwrap()["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let got = crate::hc::run(&["get", &address, "--json"]).await.unwrap();
+        let pid = serde_json::from_str::<serde_json::Value>(&got.stdout).unwrap()["pid"]
             .as_u64()
             .unwrap();
         assert!(!gone(pid));
@@ -2210,8 +2249,9 @@ mod tests {
                 "run", "--bg", "--json", "--keep", "--label", "where=W", "--", "sh", "-c", script,
             ]
         };
-        let t1 = ok(run(&kept(lost)).await.unwrap());
-        let t2 = ok(run(&kept(exits)).await.unwrap());
+        ok(run(&kept(lost)).await.unwrap());
+        ok(run(&kept(exits)).await.unwrap());
+        let (t1, t2) = (get("t1").await, get("t2").await);
         assert_eq!(t1["argv"], json!(["sh", "-c", lost]));
         assert_eq!(t2["keep"], true);
         let program = t1["pid"].as_u64().unwrap();
@@ -2294,7 +2334,7 @@ mod tests {
         let asked = run(&["ls", "--json", "--on", "vps"]).await.unwrap();
         assert_eq!(
             (asked.code, asked.stderr),
-            (1, unreachable_answer().stderr.replace("MACHINE", "vps"))
+            (5, unreachable_answer().stderr.replace("MACHINE", "vps"))
         );
         herdr.reconnect();
         // Too slow for the list of every machine: left out, still connected;

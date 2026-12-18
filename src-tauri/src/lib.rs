@@ -768,7 +768,7 @@ fn is_not_found(out: &hc::Out) -> bool {
 fn not_closed(address: &str, e: &str) -> String {
     format!(
         "It ended in {address}, but Sheepy couldn't close that terminal ({e}), so nothing else \
-         was started: resume it from Archived (⌘⇧F) once that terminal is gone."
+         was started: resume it from Archived (⌘⇧F) to go on."
     )
 }
 
@@ -825,6 +825,10 @@ async fn restart_timed(
     effort: Option<String>,
 ) -> Result<String, String> {
     let (agent, session) = Agent::of_log(&log).ok_or("couldn't tell which conversation this is")?;
+    let machine = hc::machine_of(&address).map(String::from);
+    // One move of it at a time: a restart beside "Move to Sheepy's chat"
+    // would start it twice.
+    let _moving = Moving::start(machine.as_deref(), &session)?;
     // A model or effort to restart with (Codex changes its effort only at start).
     let flags = match agent {
         Agent::Claude => launch_flags(model.as_deref(), effort.as_deref())?,
@@ -832,7 +836,6 @@ async fn restart_timed(
     };
     let got = hc::run(&["get", &address, "--json"]).await?;
     let t: Value = serde_json::from_str(got.stdout.trim()).map_err(|_| core_error(&got))?;
-    let machine = hc::machine_of(&address).map(String::from);
     let folder = t
         .pointer("/foreground/cwd")
         .or(t.get("cwd"))
@@ -1266,15 +1269,92 @@ async fn can_take_over(
 /// The label Sheepy puts on every terminal it starts on a conversation
 /// (a chat's helper, or the agent's own screen): the conversation's id.
 /// herdr-core keeps labels for a terminal's life, also once a shell took
-/// its program's place, which changes its argv (kept.rs:122).
+/// its program's place, which changes its argv (kept.rs:116-123).
 const SESSION_LABEL: &str = "sheepy.session";
 
+/// Why `open_in` couldn't say whether a conversation is open.
+enum NotKnown {
+    /// What runs there couldn't be read: the machine's list, or a
+    /// terminal's record, didn't come, or made no sense.
+    CantTell(String),
+    /// A terminal Sheepy left with only a shell in it couldn't be closed:
+    /// what to do, in a sentence.
+    Leftover(String),
+}
+
+impl From<NotKnown> for String {
+    fn from(e: NotKnown) -> String {
+        match e {
+            NotKnown::CantTell(e) | NotKnown::Leftover(e) => e,
+        }
+    }
+}
+
+/// What a live terminal's record says of conversation `session`.
+#[derive(PartialEq, Eq)]
+enum Holds {
+    /// Its program in front goes on with it (or, in a terminal of Sheepy's
+    /// on it, is an agent the person started again there).
+    Open,
+    /// A terminal of Sheepy's on it with only its shell left: the agent
+    /// was lost, and herdr-core kept the terminal with a shell in its place
+    /// (terminals.rs:349-377, kept.rs:116-123). Nothing runs it there.
+    Leftover,
+    Nothing,
+}
+
+/// What terminal record `t` (herdr-core's `get`, live) says of `session`.
+/// What's in front is the foreground process group's leader, which
+/// herdr-core reads about twice a second (foreground.rs:1-20); not read
+/// yet (just started, or a moment after a loss), the program it started
+/// says.
+fn holds(t: &Value, session: &str) -> Holds {
+    let front = &t["foreground"];
+    let resumes_it = |argv: &Value| argv.as_array().is_some_and(|a| resumes(a, session));
+    let sheepys = t["labels"][SESSION_LABEL] == session;
+    if front.is_null() {
+        return if resumes_it(&t["argv"]) {
+            Holds::Open
+        } else {
+            Holds::Nothing
+        };
+    }
+    if resumes_it(&front["argv"]) || (sheepys && agent_in_front(front)) {
+        return Holds::Open;
+    }
+    // Its own program (the shell herdr-core put there) is in front.
+    if sheepys && front["pid"].as_u64().is_some() && front["pid"] == t["pid"] {
+        return Holds::Leftover;
+    }
+    Holds::Nothing
+}
+
+/// Whether the program in front of a terminal (its record's `foreground`)
+/// is one of the agents, by its name or its program's, as the window tells
+/// them (src/lib/sessions.js `agentOf`).
+fn agent_in_front(front: &Value) -> bool {
+    let program = front["argv"][0].as_str().unwrap_or("");
+    let names = [
+        front["name"].as_str().unwrap_or(""),
+        program.rsplit('/').next().unwrap_or(""),
+    ];
+    names.iter().any(|n| {
+        let n = n.to_ascii_lowercase();
+        n == "claude-code"
+            || [Agent::Claude, Agent::Codex]
+                .iter()
+                .any(|a| n == a.program())
+    })
+}
+
 /// Where conversation `session` is open on `machine`, if it is: a live
-/// terminal there that Sheepy started on it (`SESSION_LABEL`), or whose
-/// program (as started, or in front now) resumes it, or else a chat whose
-/// helper's state says it runs it. `except`: a process being taken over,
-/// whose own terminal doesn't count. An error when that can't be told:
-/// the machine's list, or a terminal's record, didn't come.
+/// terminal there whose program in front goes on with it (`holds`), or
+/// else a chat whose helper's state says it runs it. `except`: a process
+/// being taken over, whose own terminal doesn't count. Terminals Sheepy
+/// left on it with only a shell in them are closed, when nothing else has
+/// it: the window doesn't show them, so nothing else would. An error when
+/// that can't be told (the machine's list, or a terminal's record, didn't
+/// come or can't be read), or such a terminal couldn't be closed.
 ///
 /// A machine is asked alone (`ls --on`), which answers its own list or an
 /// error; the list of every machine leaves out one that's slow to answer
@@ -1284,23 +1364,24 @@ async fn open_in(
     machine: Option<&str>,
     session: &str,
     except: Option<u64>,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, NotKnown> {
     let mut ls = vec!["ls", "--json"];
     if let Some(m) = machine {
         ls.extend(["--on", m]);
     }
     let (helper, list) = tokio::join!(agentd::running_with(machine, session), hc::run(&ls));
-    let helper = helper?;
-    let list = list?;
+    let helper = helper.map_err(NotKnown::CantTell)?;
+    let list = list.map_err(NotKnown::CantTell)?;
     if !list.ok() {
-        return Err(core_error(&list));
+        return Err(NotKnown::CantTell(core_error(&list)));
     }
-    let list: Value = serde_json::from_str(list.stdout.trim())
-        .map_err(|_| "herdr-core's list of terminals couldn't be read".to_string())?;
+    let unreadable =
+        || NotKnown::CantTell("herdr-core's list of terminals couldn't be read".into());
+    let list: Value = serde_json::from_str(list.stdout.trim()).map_err(|_| unreadable())?;
     let live: Vec<String> = list["terminals"]
         .as_array()
-        .into_iter()
-        .flatten()
+        .ok_or_else(unreadable)?
+        .iter()
         .filter(|t| t["state"] == "live")
         .filter_map(|t| t["address"].as_str())
         .filter(|a| hc::machine_of(a) == machine)
@@ -1310,34 +1391,54 @@ async fn open_in(
     for (i, address) in live.iter().cloned().enumerate() {
         records.spawn(async move { (i, hc::run(&["get", &address, "--json"]).await) });
     }
-    let mut open = None;
+    let (mut open, mut leftovers) = (None, vec![]);
     while let Some(got) = records.join_next().await {
-        let (i, got) = got.map_err(|e| e.to_string())?;
-        let got = got?;
-        match terminal_now(&got)? {
+        let (i, got) = got.map_err(|e| NotKnown::CantTell(e.to_string()))?;
+        let got = got.map_err(NotKnown::CantTell)?;
+        match terminal_now(&got).map_err(NotKnown::CantTell)? {
             TerminalNow::Live => {}
             // It ended since the list.
             TerminalNow::Finished | TerminalNow::Gone => continue,
         }
-        let t: Value = serde_json::from_str(got.stdout.trim()).unwrap_or(Value::Null);
+        let t: Value = serde_json::from_str(got.stdout.trim())
+            .ok()
+            .filter(Value::is_object)
+            .ok_or_else(|| {
+                NotKnown::CantTell(format!(
+                    "herdr-core's record of {} couldn't be read",
+                    live[i]
+                ))
+            })?;
         let theirs = except.is_some_and(|p| {
             t["pid"].as_u64() == Some(p) || t["foreground"]["pid"].as_u64() == Some(p)
         });
-        let runs_it = t["labels"][SESSION_LABEL] == session
-            || [&t["argv"], &t["foreground"]["argv"]]
-                .into_iter()
-                .filter_map(Value::as_array)
-                .any(|argv| resumes(argv, session));
-        if runs_it && !theirs {
+        match holds(&t, session) {
             // The first listed, whichever answered first.
-            open = Some(open.map_or(i, |o: usize| o.min(i)));
+            Holds::Open if !theirs => open = Some(open.map_or(i, |o: usize| o.min(i))),
+            Holds::Leftover => leftovers.push(i),
+            Holds::Open | Holds::Nothing => {}
         }
     }
-    Ok(match (open, helper) {
-        (Some(i), _) => Some(format!("in {}", live[i])),
-        (None, Some(_)) => Some("in a chat".into()),
-        (None, None) => None,
-    })
+    if let Some(i) = open {
+        return Ok(Some(format!("in {}", live[i])));
+    }
+    leftovers.sort_unstable();
+    for i in leftovers {
+        let address = &live[i];
+        remove_terminal(address).await.map_err(|e| {
+            let place = machine.unwrap_or("this computer");
+            let then = match machine {
+                Some(m) => format!("once {m} answers"),
+                None => "in a moment".into(),
+            };
+            NotKnown::Leftover(format!(
+                "Sheepy couldn't close {address}, a terminal it left on {place} with only a shell \
+                 in it now ({e}), so nothing was started: try again {then}."
+            ))
+        })?;
+        log::info!("closed {address}: a shell Sheepy left on {session}");
+    }
+    Ok(helper.map(|_| "in a chat".into()))
 }
 
 /// Whether a program's arguments go on with conversation `session`
@@ -1539,12 +1640,13 @@ async fn chat_else_terminal(
                  look for it in the sidebar."
             )));
         }
-        Err(e) => {
+        Err(NotKnown::CantTell(e)) => {
             return Err(NotStarted::MayRun(format!(
                 "Sheepy can't tell whether its chat started on {place} ({e}), so nothing else \
                  was started: look for it in the sidebar before starting it again."
             )));
         }
+        Err(NotKnown::Leftover(e)) => return Err(NotStarted::Failed(e)),
     }
     let r = resume_in_terminal(
         machine.map(String::from),
