@@ -5661,7 +5661,7 @@ esac
     const AGENTS_PY: &str = include_str!("agents.py");
 
     /// The first line of logs.rs's PYTHON, which runs agents.py there.
-    const RUNS_AGENTS_PY: &str = "command -v python3 >/dev/null 2>&1 || exit 1";
+    const RUNS_AGENTS_PY: &str = "command -v python3 >/dev/null 2>&1 || exit 127";
 
     #[tokio::test]
     async fn sessions_outside_sheepy_and_codexs_tasks_come_from_the_machine() {
