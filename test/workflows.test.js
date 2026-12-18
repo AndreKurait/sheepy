@@ -2,7 +2,7 @@
 // workflows are read as text (no YAML parser needed for these lines).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 
 const read = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
 const ci = read(".github/workflows/ci.yml");
@@ -38,6 +38,10 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   const rust = job(ci, "rust");
   for (const step of ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]) assert.ok(rust.includes(`run: ${step}`), step);
   assert.match(rust, /components: .*llvm-tools-preview/);
+  // Pinned, so a new rustc can't move the Rust share with no code change: an exact version, in this job only.
+  assert.match(rust, /uses: dtolnay\/rust-toolchain@master\n {8}with:\n {10}toolchain: \d+\.\d+\.\d+\n/);
+  assert.doesNotMatch(rust, /rust-toolchain@stable/);
+  assert.ok(!existsSync(new URL("../rust-toolchain.toml", import.meta.url)) && !existsSync(new URL("../src-tauri/rust-toolchain.toml", import.meta.url)), "no repo-wide pin: contributors and the release build keep their toolchain");
   // Pinned, so a new release can't drop the flag's name below or change llvm-cov's default filter.
   assert.match(rust, /tool: cargo-llvm-cov@0\.9\.4\n/);
   // The tests run once, measured, and the floor is checked on the lcov they write (production lines only).

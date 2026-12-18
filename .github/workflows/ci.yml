@@ -49,8 +49,13 @@ jobs:
           cache: npm
       # The app embeds the built window, so it's built first.
       - run: npm ci && npm run build
-      - uses: dtolnay/rust-toolchain@stable
+      # Pinned, here only: rustc decides what llvm-cov measures (which code
+      # gets line counts), so a new release could move the Rust share with
+      # no code change. Bump it on purpose. Contributors and the release
+      # build keep their own toolchain.
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: 1.100.1
           components: rustfmt, clippy, llvm-tools-preview
       # Pinned, so a new release can't rename the flag the measured tests
       # use or change llvm-cov's default file filter.

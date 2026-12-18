@@ -50,8 +50,9 @@ CI also holds each part to at least 90% of its lines run by the tests, and
 fails below it. The three parts are:
 
 - the window: every JS or TS file in the repository, except those in
-  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `node_modules/` and build
-  output, and the build's config (`scripts/window-files.mjs`);
+  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `.github/`,
+  `node_modules/` and build output, and the tools' config at the top
+  (`*.config.js`, `.ts`, `.mjs`, `.cjs`) (`scripts/window-files.mjs`);
 - the helper's Python: every `.py` file under `src-tauri/src`;
 - the Rust side: every `.rs` file under `src-tauri/src`, except test-only
   ones (a file its parent declares under `#[cfg(test)]`).
@@ -71,8 +72,11 @@ cover`, are switched off, so every line counts. The Rust side needs
 cargo-llvm-cov (`cargo install cargo-llvm-cov@0.9.4`), and counts only
 production lines: those in inline `#[cfg(test)]` modules are left out. A
 `.rs` file the measured build didn't compile, such as one under
-`#![cfg(target_os = "macos")]`, counts as 0 of its lines of code, and the
-script names it. Test what changed, so the share doesn't drop.
+`#![cfg(target_os = "macos")]`, counts as 0 of the lines in its functions,
+and the script names it. A file of only types and consts counts nothing.
+CI's Rust job pins the toolchain (`ci.yml`), because rustc decides which
+lines get counted; bump it on purpose. Test what changed, so the share
+doesn't drop.
 
 Code that hides from the measurement fails the check, naming its file and
 line:
@@ -94,10 +98,34 @@ line:
 - in Rust, a `path` attribute on a module (also inside `cfg_attr`): the
   script finds a test-only module's file by its name.
 
-A known limit: a macro that builds the `cfg` attribute (such as
-`#[$name(target_os = "macos")]` with `cfg` passed in) isn't seen by the
-inline scan. Such code is rare and shows in the diff, and a whole file it
-leaves out still counts as 0.
+Code the measurement can't count fails too, named:
+
+- in the window, a `sourceMappingURL` comment (also in the helper's
+  Python), and a `.map` file outside `node_modules/` and build output: the
+  coverage tools remap code through source maps;
+- in the window, code its production build ships that isn't counted as the
+  window's: a module imported from `scripts/`, `test/`, `src-tauri/` or
+  outside the repository, an inline `<script>` in `index.html`, a `?query`
+  import, or a plugin's virtual module (`coverage.mjs` runs `vite build`
+  without writing, and reads which modules it loaded);
+- a symbolic link in the window's folders or under `src-tauri/src`;
+- in Rust, another crate (a path dependency or `[workspace]` in any
+  `Cargo.toml`) or any `.rs` file outside `src-tauri/src` other than
+  `src-tauri/build.rs`, and any file llvm-cov measured outside
+  `src-tauri/src`'s files (such as an `include!` from elsewhere, or
+  `build.rs` output), other than dependencies' and the toolchain's;
+- in Rust, `include_str!` or `include_bytes!` of a `.py` file outside
+  `src-tauri/src`, which coverage.py doesn't measure.
+
+Known limits, left to code review: a macro that builds the `cfg`
+attribute (such as `#[$name(target_os = "macos")]` with `cfg` passed in);
+module declarations arranged to make a production file look test-only
+(a stray `mod.rs` under `#[cfg(test)]`, or the same module declared under
+both `cfg(test)` and `cfg(not(test))`); an inner `#![cfg(test)]` file,
+which counts as production; escaped forms of the names vitest skips
+(`import.meta/**/.vitest`, `\u0076itest`); and code squeezed onto fewer
+lines (a `macro_rules!` body, one-line JS or Python), since the share is by
+line.
 
 ## Pull requests
 
