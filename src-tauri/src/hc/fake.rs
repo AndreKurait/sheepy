@@ -687,8 +687,16 @@ pub mod answer {
 
         /// herdr-core's error: one line of JSON on stderr, nothing on
         /// stdout, the kind's exit code (crates/herdr-core/src/cli.rs,
-        /// `fail`; the hint is always there, "" when it has none).
+        /// `fail`; the hint is always there, "" when it has none). A
+        /// cancelled with no message (Esc in its picker) prints nothing.
         pub fn error(kind: Kind, message: &str, hint: &str) -> Answer {
+            if kind == Kind::Cancelled && message.is_empty() {
+                return Answer {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    code: kind.exit_code(),
+                };
+            }
             let mut error = Map::new();
             error.insert("hint".into(), hint.into());
             error.insert("kind".into(), kind.name().into());
@@ -1312,6 +1320,12 @@ mod tests {
         assert_eq!(
             (out.code, out.stdout, out.stderr),
             (9, String::new(), e.stderr)
+        );
+        // Esc in herdr-core's picker: nothing printed, only the code.
+        let esc = Answer::error(Kind::Cancelled, "", "");
+        assert_eq!(
+            (esc.stdout.as_str(), esc.stderr.as_str(), esc.code),
+            ("", "", 130)
         );
         let codes: Vec<(&str, i32)> = [
             Kind::Usage,
