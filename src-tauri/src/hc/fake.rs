@@ -438,6 +438,33 @@ impl Drop for Registered {
     }
 }
 
+/// Processes a test started and means to see ended, by pid: killed
+/// (SIGKILL) if the test fails before they end, so a failed assertion
+/// leaves none of them running on the developer's computer. A test that
+/// passes has seen them end itself, so nothing is signalled then.
+#[derive(Default)]
+pub struct EndsOnPanic(RefCell<Vec<libc::pid_t>>);
+
+impl EndsOnPanic {
+    /// Adds the process whose pid is `pid` (as text, as a script wrote it).
+    pub fn add(&self, pid: &str) {
+        self.0
+            .borrow_mut()
+            .push(pid.trim().parse().expect("a pid is a number"));
+    }
+}
+
+impl Drop for EndsOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for &pid in self.0.borrow().iter() {
+                // SAFETY: kill takes two integers and touches no memory.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+    }
+}
+
 /// A fresh folder only this user can enter (0700), made new (never one
 /// that was there), and removed with everything in it when dropped, a
 /// panic included.
@@ -1157,11 +1184,9 @@ mod tests {
             .output()
             .unwrap();
         let outside = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let mut ours = crate::hc::local_command("sleep")
-            .arg("30")
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
+        let started = EndsOnPanic::default();
+        started.add(&outside);
+        let mut ours = crate::hc::local_command("sleep").arg("30").spawn().unwrap();
         let mine = ours.id().unwrap().to_string();
         let listed = crate::hc::sh(None, "ps -e -o pid= -o args=", &[], 5)
             .await

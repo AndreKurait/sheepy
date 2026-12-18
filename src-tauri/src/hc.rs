@@ -53,13 +53,16 @@ pub fn program_allowed(on: Option<&str>, path: &str) -> bool {
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
 /// runs reaches the real home, shell or PATH. Run it with `spawn_local` or
 /// `output_local` (ended, with all it started, if Sheepy stops waiting), or,
-/// for an installer, `installer_output` (never ended).
+/// for an installer, `installer_output` (never ended). Started any other
+/// way, it is still ended (alone) when dropped unwaited.
 #[allow(clippy::disallowed_methods)] // The one place programs are made.
 pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     #[cfg(test)]
-    return Command::from(fake::command(program));
+    let mut cmd = Command::from(fake::command(program));
     #[cfg(not(test))]
-    Command::new(program)
+    let mut cmd = Command::new(program);
+    cmd.kill_on_drop(true);
+    cmd
 }
 
 /// A program started on this computer in a process group of its own. If
@@ -108,12 +111,15 @@ impl LocalChild {
         self.child.stdin.take()
     }
 
-    /// Its stdout, when it was made piped.
+    /// Its stdout, when it was made piped (for tests that read it as it
+    /// comes).
+    #[cfg(test)]
     pub fn stdout(&mut self) -> Option<tokio::process::ChildStdout> {
         self.child.stdout.take()
     }
 
-    /// Its pid (and its group's id), until it's reaped.
+    /// Its pid (and its group's id), until it's reaped (for tests).
+    #[cfg(test)]
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
@@ -733,11 +739,32 @@ mod tests {
         panic!("no pid in {} after 10 s", file.display())
     }
 
+    /// A program made with `local_command` but started some other way is
+    /// ended all the same when dropped before it ends.
+    #[tokio::test]
+    async fn a_local_program_dropped_unwaited_is_ended() {
+        let home = fake::Home::new();
+        let started = fake::EndsOnPanic::default();
+        let child = local_command("sh")
+            .args([
+                "-c",
+                r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = pid_in(&home.join("pid")).await;
+        started.add(&pid);
+        drop(child);
+        assert!(ends(&pid).await);
+    }
+
     /// A call Sheepy stops waiting for ends its process, here or through
     /// herdr-core, rather than leaving it running.
     #[tokio::test]
     async fn a_call_given_up_on_ends_its_process() {
         let home = fake::Home::new();
+        let started = fake::EndsOnPanic::default();
         let err = sh(
             None,
             r#"echo $$ > "$HOME/pid.part"; mv "$HOME/pid.part" "$HOME/pid"; exec sleep 30"#,
@@ -746,11 +773,10 @@ mod tests {
         )
         .await
         .unwrap_err();
+        let pid = pid_in(&home.join("pid")).await;
+        started.add(&pid);
         assert_eq!(err, "sh took longer than 1s");
-        assert!(
-            ends(&pid_in(&home.join("pid")).await).await,
-            "the local one"
-        );
+        assert!(ends(&pid).await, "the local one");
         // And what it started: a pipeline's programs (as in `curl … | sh`)
         // and one it left running.
         let err = sh(
@@ -762,15 +788,15 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
         )
         .await
         .unwrap_err();
+        let (piped, left) = (
+            pid_in(&home.join("piped")).await,
+            pid_in(&home.join("left")).await,
+        );
+        started.add(&piped);
+        started.add(&left);
         assert_eq!(err, "sh took longer than 1s");
-        assert!(
-            ends(&pid_in(&home.join("piped")).await).await,
-            "a program in its pipeline"
-        );
-        assert!(
-            ends(&pid_in(&home.join("left")).await).await,
-            "a program it left running"
-        );
+        assert!(ends(&piped).await, "a program in its pipeline");
+        assert!(ends(&left).await, "a program it left running");
 
         let herdr = fake::Herdr::new(
             r#"echo $$ > "$HERDR_STAND_IN/pid.part"; mv "$HERDR_STAND_IN/pid.part" "$HERDR_STAND_IN/pid"; exec sleep 30"#,
@@ -780,6 +806,7 @@ sh -c 'echo $$ > "$HOME/piped.part"; mv "$HOME/piped.part" "$HOME/piped"; exec s
             _ = run(&["events", "--json"]) => panic!("it ended by itself"),
             pid = pid_in(&file) => pid,
         };
+        started.add(&pid);
         assert!(ends(&pid).await, "herdr-core's");
     }
 

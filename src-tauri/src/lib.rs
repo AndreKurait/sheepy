@@ -2203,13 +2203,16 @@ mod tests {
     async fn stop_ends_what_the_process_started_too() {
         let _home = hc::fake::Home::new();
         // A launcher (sh) whose real program (sleep) runs below it.
-        let mut child = hc::local_command("sh")
-            .args(["-c", "sleep 30 & echo $! ; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Started in a group of its own: ended, sleep and all, if the test
+        // fails before STOP ends it.
+        let mut child = hc::spawn_local(
+            hc::local_command("sh")
+                .args(["-c", "sleep 30 & echo $! ; wait"])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let pid = child.id().unwrap().to_string();
-        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
         let mut kid = String::new();
         tokio::io::AsyncBufReadExt::read_line(&mut out, &mut kid)
             .await
@@ -2271,7 +2274,7 @@ mod tests {
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
         let _home = hc::fake::Home::new();
-        let mut child = hc::local_command("sleep").arg("30").spawn().unwrap();
+        let child = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
