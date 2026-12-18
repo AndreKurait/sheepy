@@ -1015,6 +1015,35 @@ test("Codex: a Stop before Codex has answered the turn/start stops that turn onc
   assert.deepEqual(settled(refused.states.at(-1)), idle(1));
 });
 
+// The person also presses Stop before the compaction's turn has a name: it
+// stops that turn, and only that one.
+test("Codex: a message sent as /compact starts waits for the compaction's turn, as it would for any turn, even one that never says it started", async () => {
+  const compacting = (compaction) => run("codex", [[gate("queued"), ...compaction], [turn("main", "T2"), turn("main", "T2", "completed")]],
+    [send("/compact"), { ...send("next"), when: (s) => s.state === "working" }, { c: "interrupt", when: (s) => s.queued === 1 }],
+    { gates: { queued: (s) => s.queued === 1 && s.stopped } });
+  const [started, unsaid] = await Promise.all([compacting([turn("main", "C1"), turn("main", "C1", "completed")]), compacting([turn("main", "C1", "completed")])]);
+  for (const [how, { states, events, requests }] of [["started", started], ["unsaid", unsaid]]) {
+    assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 }, `${how}: queued, not a second turn`);
+    assert.deepEqual(requests.filter((r) => r.method === "thread/compact/start" || r.method === "turn/start").map((r) => r.method), ["thread/compact/start", "turn/start"], how);
+    assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+  assert.deepEqual(started.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }], "the compaction is stopped once it's named");
+  assert.deepEqual(unsaid.requests.filter((r) => r.method === "turn/interrupt"), [], "a Stop for a turn that ended unnamed doesn't stop the next");
+});
+
+test("Codex: /compact sent while a turn runs waits for it, as a message would", async () => {
+  const { states, events, requests } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("queued"), turn("main", "T1", "completed")],
+    [turn("main", "C1"), turn("main", "C1", "completed")],
+  ], [send(), { ...send("/compact now"), when: (s) => s.title === "Busy" }], { gates: { queued: (s) => s.queued === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 });
+  assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["/compact"], []]);
+  assert.deepEqual(requests.filter((r) => r.method === "thread/compact/start" || r.method === "turn/start").map((r) => r.method), ["turn/start", "thread/compact/start"]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
 test("Codex: a turn it ends as interrupted is a stopped one, though no Stop came from here", async () => {
   const { states, events, requests } = await run("codex", [[turn("main", "T1"), turn("main", "T1", "interrupted")]], [send()]);
   assert.deepEqual(trail(events), ["status idle", "status working", "status idle"], "not an error");

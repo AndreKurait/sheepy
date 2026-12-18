@@ -681,6 +681,10 @@ CODEX_ASKS = {
     "mcpServer/elicitation/request": "Question",
 }
 
+# The one Codex slash command Sheepy's chat runs: its own request
+# (thread/compact/start), a turn of its own once Codex starts it.
+COMPACT = "/compact"
+
 
 IMAGE_EXTS = {"png", "jpeg", "jpg", "gif", "webp"}
 
@@ -708,9 +712,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
     asks = {}     # Codex's request id -> (method, the turn that asks; None when Codex doesn't say)
     thread = [None]
     turn = [None]  # the turn in progress
-    starting = [False]  # a turn/start sent that Codex hasn't answered yet
+    starting = [False]  # a turn asked for (turn/start, or /compact's) that Codex hasn't named yet
     stop_asked = [False]  # a Stop pressed while a turn starts: sent once Codex names the turn
-    queue = []     # messages sent while a turn starts or runs: the next turns'
+    queue = []     # messages (and /compact) sent while a turn starts or runs: the next turns'
     # turn, starting, stop_asked and queue are changed by the reader (a turn's
     # start and end) and by the person's messages, on two threads: each change
     # is under queue_lock, so a message sent as a turn ends is either started at
@@ -796,6 +800,14 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         busy(stopped=False)
         request("turn/start", params)
 
+    def start(text, images=()):
+        """A turn of its own for what the person sent: /compact's, or the message's."""
+        if text == COMPACT:
+            busy()
+            request("thread/compact/start", {"threadId": thread[0]})
+        else:
+            start_turn(text, images)
+
     def next_turn():
         """The oldest queued message's turn, once none of its own starts or runs."""
         with queue_lock:
@@ -803,7 +815,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 return
             text, images = queue.pop(0)
             starting[0] = True
-        start_turn(text, images)
+        start(text, images)
         queued()
 
     def interrupt(turn_id):
@@ -858,10 +870,9 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                         # A turn it won't start: what it's doing without it,
                         # and the next queued message's turn. A Stop pressed
                         # for it has nothing left to stop.
-                        if what == "turn/start":
-                            with queue_lock:
-                                starting[0] = False
-                                stop_asked[0] = False
+                        with queue_lock:
+                            starting[0] = False
+                            stop_asked[0] = False
                         with asks_lock:
                             h.set(state=now())
                         next_turn()
@@ -933,8 +944,11 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 busy()
             elif method == "turn/completed":
                 t = par.get("turn") or {}
+                # Its one turn is over, even one Codex never said had started.
                 with queue_lock:
                     turn[0] = None
+                    starting[0] = False
+                    stop_asked[0] = False
                 if t.get("status") == "failed":
                     h.emit("error", text=((t.get("error") or {}).get("message")) or "the turn failed")
                 if t.get("status") == "interrupted":
@@ -991,17 +1005,17 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                 # Codex's slash commands aren't words to it here: its own requests, or said.
                 if text.startswith("/"):
                     name = text.split()[0]
-                    if name == "/compact" and thread[0]:
-                        busy()
-                        request("thread/compact/start", {"threadId": thread[0]})
-                    else:
+                    if not (name == COMPACT and thread[0]):
                         h.emit("error", text="Codex's %s isn't available in Sheepy's chat: open the session in a terminal to use it." % name)
-                    continue
-                images = save_images(h.dir, cmd.get("images"))
-                if first[0] and not h.state.get("title") and text:
-                    h.set(title=short(text))
-                first[0] = False
-                h.set(input_at=int(time.time() * 1000), stopped=False)
+                        continue
+                    # A turn of its own, so it starts or waits as a message does.
+                    text, images = COMPACT, []
+                else:
+                    images = save_images(h.dir, cmd.get("images"))
+                    if first[0] and not h.state.get("title") and text:
+                        h.set(title=short(text))
+                    first[0] = False
+                    h.set(input_at=int(time.time() * 1000), stopped=False)
                 with queue_lock:
                     start_now = thread[0] is not None and not queue and not own_turn()
                     if start_now:
@@ -1009,7 +1023,7 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
                     else:
                         queue.append((text, images))
                 if start_now:
-                    start_turn(text, images)
+                    start(text, images)
                 else:
                     queued()
             elif c == "answer":
