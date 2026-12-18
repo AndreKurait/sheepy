@@ -597,8 +597,9 @@ esac"#,
         )
     }
 
-    /// The hint of every error herdr-core gives starting a core
-    /// (client.rs:68-70, `unavailable`).
+    /// The hint of herdr-core's `unavailable` errors (client.rs:68-70),
+    /// which it gives when it can't start a core or reach one. A core that
+    /// listens where this shell doesn't look has its own (client.rs:163-173).
     const CORE_LOG: &str = "check the core log in the state directory";
 
     const INSTALLER_FILE: &str = "downloads/herdr-core-install.sh";
@@ -642,12 +643,21 @@ esac"#,
     async fn a_core_that_wont_start_says_why() {
         let home = Home::new();
         home.write(INSTALLER_FILE, "true");
-        // Starting it fails, and so does status, which on Unix starts one
-        // the same way (client.rs:140; platform/unix.rs:97).
-        let herdr = Herdr::new(&says(
-            Kind::Unavailable,
-            "cannot start core: Permission denied (os error 13)",
-            CORE_LOG,
+        // Starting it fails (client.rs:140), and so does status, which on
+        // Unix tries to start one too (platform/unix.rs:97) and here gives up
+        // waiting (client.rs:141, :287): start's words say why.
+        let herdr = Herdr::new(&format!(
+            r#"case "$*" in "server start") {} ;; "server status") {} ;; esac"#,
+            says(
+                Kind::Unavailable,
+                "cannot start core: Permission denied (os error 13)",
+                CORE_LOG,
+            ),
+            says(
+                Kind::Unavailable,
+                "core did not start within 15 s",
+                CORE_LOG
+            )
         ));
         assert_eq!(
             install_herdr_core().await,

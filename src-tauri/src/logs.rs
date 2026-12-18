@@ -1027,21 +1027,37 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         tokio::time::sleep(std::time::Duration::ZERO)
     }
 
+    /// The app's own pace really waits: the tests' doesn't.
+    #[tokio::test]
+    async fn the_live_pace_waits_as_long_as_its_told() {
+        let three = std::time::Duration::from_secs(3);
+        let before = tokio::time::Instant::now();
+        let waited = (Pace::LIVE.rest)(three).deadline() - before;
+        assert!(
+            (three..three + std::time::Duration::from_secs(1)).contains(&waited),
+            "{waited:?}"
+        );
+        assert_eq!(Pace::LIVE.poll, std::time::Duration::from_secs(2));
+        assert_eq!(Pace::LIVE.retry, 3);
+    }
+
     #[tokio::test]
     async fn retries_wait_less_again_after_a_read_that_works() {
         let herdr = fake::Herdr::machine("");
         let busy = ("", "encontra: busy\n", 2);
+        // encontra's own error, as JSON: a wait after it too.
+        let gone = (r#"{"error":"no such file"}"#, "", 1);
         encontra(
             &herdr.home(),
             &[
-                busy,
+                gone,
                 busy,
                 (
                     r#"{"from":0,"to":10,"size":10,"lines":[{"at":0,"line":"L1"}]}"#,
                     "",
                     0,
                 ),
-                busy,
+                gone,
                 busy,
                 (
                     r#"{"from":10,"to":10,"size":10,"lines":[],"reset":false}"#,

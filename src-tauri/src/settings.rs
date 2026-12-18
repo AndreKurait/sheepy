@@ -456,6 +456,32 @@ mod tests {
         );
     }
 
+    /// The new file is made beside the file it replaces, not beside the
+    /// link: a dotfiles tool may keep the link's folder read-only. (Root
+    /// writes any folder, so this tells only when not run as root, as CI
+    /// isn't.)
+    #[tokio::test]
+    async fn a_link_in_a_folder_that_cant_be_written_is_saved_through() {
+        let home = fake::Home::new();
+        let links = home.join(".claude");
+        std::fs::create_dir_all(home.join("dotfiles")).unwrap();
+        std::fs::create_dir_all(&links).unwrap();
+        std::os::unix::fs::symlink("../dotfiles/claude.json", links.join("settings.json")).unwrap();
+        set_mode(&links, 0o500);
+        let saved = write(None, "claude", "{}").await;
+        set_mode(&links, 0o700);
+        assert_eq!(
+            saved.unwrap(),
+            format!("{}/.claude/settings.json", home.display())
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join("dotfiles/claude.json")).unwrap(),
+            "{}"
+        );
+        assert_eq!(names_in(&links), ["settings.json"]);
+        assert_eq!(names_in(&home.join("dotfiles")), ["claude.json"]);
+    }
+
     #[tokio::test]
     async fn the_backup_is_never_writable_by_others_and_keeps_up() {
         let home = fake::Home::new();
