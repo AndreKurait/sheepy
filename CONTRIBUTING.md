@@ -50,7 +50,7 @@ CI also holds each part to at least 90% of its lines run by the tests, and
 fails below it. The three parts are:
 
 - the window: every JS or TS file in the repository, except those in
-  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `.github/`,
+  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `.github/`, `public/`,
   `node_modules/` and build output, and the tools' config at the top
   (`*.config.js`, `.ts`, `.mjs`, `.cjs`) (`scripts/window-files.mjs`);
 - the helper's Python: every `.py` file under `src-tauri/src`;
@@ -106,20 +106,32 @@ Code the measurement can't count fails too, named:
 - in the window, code its production build ships that isn't counted as the
   window's: a module imported from `scripts/`, `test/`, `src-tauri/` or
   outside the repository (by the app or by a Web Worker), a worker
-  (`?worker`, `?sharedworker`) or `?url` import of such a script, a file
-  git doesn't list (a gitignored generated file, a submodule's), or a
-  plugin's virtual module. `coverage.mjs` runs `vite build` without
-  writing, and reads which modules it loaded and what it copies from
-  `public/`. `?raw` and `?inline` imports, `?url` of an asset, styles,
-  images and the bundler's own helpers are fine;
+  (`?worker`, `?sharedworker`) of such a script, or one loaded as an asset
+  (`?url`, `new URL("...", import.meta.url)`), a file git doesn't list (a
+  gitignored generated file, a submodule's), or a plugin's virtual module.
+  `coverage.mjs` runs `vite build` without writing, and reads which
+  modules it loaded, which files the assets it emits come from, and what
+  it copies from `public/`. `?raw` and `?inline` imports, assets that
+  aren't scripts, styles, images and the bundler's own helpers are fine;
+- a script in `public/`, which the build copies as it is: third-party code
+  comes in as an npm dependency (import it, or import it with `?url`), and
+  the project's own goes in `src/`, with tests;
 - an inline `<script>` with code, module or classic, or an `on...=` event
   handler, in any page the build ships (`index.html`, `public/*.html`) or
   Rust embeds: load the code from a JS or TS file instead. Comments and
   data scripts (`application/json`, `application/ld+json`, `importmap`)
   are fine;
-- a symbolic link to code (a JS, TS, Python or Rust file) or to a folder,
-  in the window's folders or under `src-tauri/src`. A link to a doc or an
-  image, such as `CLAUDE.md -> AGENTS.md`, is fine;
+- a symbolic link to code (a JS, TS, Python or Rust file), to a folder
+  with code in it, or that loops, in the window's folders or under
+  `src-tauri/src`. A link to a doc, an image or a folder of them, such as
+  `CLAUDE.md -> AGENTS.md`, is fine;
+- code Tauri bundles into the app as a resource or sidecar
+  (`bundle.resources` or `bundle.externalBin` in any
+  `src-tauri/tauri*.conf.json`, such as `tauri.macos.conf.json`, which a
+  Mac build merges in): a code file, or a folder or glob with code in it.
+  Embed such code with `include_str!` where a part counts it instead. A
+  Tauri config in another format (`Tauri.toml`, `.json5`) fails, since
+  the check reads JSON only;
 - in Rust, another crate (a `path` or `workspace` key or a `[workspace]`
   table in any `Cargo.toml`; a `[lib]` or `[[bin]]` path inside
   `src-tauri/src` is fine, and its out-of-line test modules are test-only,
@@ -151,9 +163,8 @@ which counts as production; escaped forms of the names vitest skips
 (`import.meta/**/.vitest`, `\u0076itest`); a quoted `"path" =` key in a
 `Cargo.toml`, or a `[patch]` in `.cargo/config.toml`; a page's script
 written in markup the scan misreads, or run from a `javascript:` URL; and
-code squeezed
-onto fewer lines (a `macro_rules!` body, one-line JS or Python), since the
-share is by line.
+code squeezed onto fewer lines (a `macro_rules!` body, one-line JS or
+Python), since the share is by line.
 
 ## Pull requests
 
