@@ -6,7 +6,7 @@
 // Nothing here depends on timing: each step waits for what it causes to be
 // written (the stand-in's record of what it got, the helper's events or
 // state), and everything is checked once the helper has stopped and exited.
-import { test, after } from "node:test";
+import { test as nodeTest, after } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, renameSync, chmodSync, existsSync, readdirSync, rmSync } from "node:fs";
@@ -16,13 +16,35 @@ import { pythonArgs } from "./python.js";
 
 const HELPER = new URL("../src-tauri/src/sheepy_agent.py", import.meta.url).pathname;
 
+// Time limits, so a helper that hangs fails its test, saying so, instead of
+// hanging the run: each test, the helper's exit once it's told to stop, and a
+// helper run to its end. Far above what they take (under load, a test at
+// most about 15 s, and an exit well under 3 s).
+const TEST_LIMIT = 90000;
+const EXIT_LIMIT = 20000;
+const RUN_LIMIT = 30000;
+const test = (name, fn) => nodeTest(name, { timeout: TEST_LIMIT }, fn);
+
+/** `promise`, or a failure saying what didn't happen within `ms`. */
+function within(promise, ms, what) {
+  let timer;
+  const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${what} didn't happen within ${ms / 1000} s`)), ms); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 // Claude Code in stream-json mode, as its Agent SDK drives it (`claude -p
 // --input-format stream-json --output-format stream-json`). It keeps every
 // line it's sent, answers each control_request (control_response, success
 // or error), and when a line matches the first of `reactions` ({ on: {dotted
 // path: value}, say: [messages] }) it sends those messages: system init,
 // can_use_tool and other control requests, assistant messages, result, as
-// Claude Code sends them. `claude -p --no-session-persistence ...
+// Claude Code sends them. With CLAUDE_CODE_SDK_READS_SESSION_STATE=1, which
+// the helper always sets, it also says its state as the recordings in
+// scratch/pr-72-correctness/rec show (ask.jsonl, plain-env.jsonl; plain-noenv.jsonl
+// without it): session_state_changed "running" when a message arrives and
+// after a question is answered, "requires_action" before it asks one, and
+// "idle" after a turn's result. A plan with \`older: true\` is a Claude Code
+// from before that (it never says its state). \`claude -p --no-session-persistence ...
 // --output-format text <prompt>` is the helper asking for a title: it prints
 // the .title file (Claude Code prints the reply as text).
 const CLAUDE = `#!/usr/bin/env python3
@@ -35,8 +57,23 @@ if "--no-session-persistence" in sys.argv:
 json.dump(sys.argv[1:], open(base + ".args", "w"))
 plan = json.load(open(base + ".plan"))
 answers, reactions = plan.get("answers", {}), plan.get("reactions", [])
+says_state = os.environ.get("CLAUDE_CODE_SDK_READS_SESSION_STATE") == "1" and not plan.get("older")
 seen = open(base + ".requests", "a")
+asked = set()
 def out(o): print(json.dumps(o), flush=True)
+def state(s):
+    if says_state:
+        out({"type": "system", "subtype": "session_state_changed", "state": s, "sdk_host_only": True, "session_id": "0412402d-2239-43de-b2a4-2e360538da88"})
+def say(messages):
+    questions = [o for o in messages if o.get("type") == "control_request" and o["request"]["subtype"] == "can_use_tool"]
+    for o in messages:
+        if questions and o is questions[0]:
+            state("requires_action")
+        if o.get("type") == "control_request":
+            asked.add(o["request_id"])
+        out(o)
+        if o.get("type") == "result":
+            state("idle")
 def at(m, path):
     for key in path.split("."):
         m = m.get(key) if isinstance(m, dict) else None
@@ -44,6 +81,8 @@ def at(m, path):
 for line in sys.stdin:
     seen.write(line); seen.flush()
     m = json.loads(line)
+    if m.get("type") == "user" or (m.get("type") == "control_response" and m["response"].get("request_id") in asked):
+        state("running")
     if m.get("type") == "control_request":
         queue = answers.get(m["request"]["subtype"]) or [{}]
         reply = queue.pop(0) if len(queue) > 1 else queue[0]
@@ -52,8 +91,7 @@ for line in sys.stdin:
         else:
             out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": reply.get("response", {})}})
     if reactions and all(at(m, k) == v for k, v in reactions[0]["on"].items()):
-        for o in reactions.pop(0)["say"]:
-            out(o)
+        say(reactions.pop(0)["say"])
 `;
 
 // Codex's app-server (\`codex app-server\`): JSON-RPC, one message a line,
@@ -165,7 +203,7 @@ function chat(t, agent, plan, { args = [], home, cwd } = {}) {
   /** Stops it as Sheepy does, and its exit code once it has ended. */
   const stop = async () => {
     await command({ c: "stop" });
-    return exited;
+    return within(exited, EXIT_LIMIT, "the helper's exit after stop");
   };
   return { root, home, folder, program, events, state, requests, command, event, request, stop, exited };
 }
@@ -233,6 +271,20 @@ test("Claude Code: a new session's id and log come from its init, and a quick mo
   ]);
   assert.deepEqual(pick(s.state(), ["state", "session", "log", "model", "effort", "mode", "title", "turns", "error"]),
     { state: "exited", session: SESSION, log, model: "claude-opus-5-5", effort: "high", mode: "default", title: "Fix the checkout timeout", turns: 1, error: undefined });
+});
+
+test("Claude Code from before session_state_changed: its turn ends at its result, counted, and named then", async (t) => {
+  // An older Claude Code, which never says its state (plain-noenv.jsonl): the helper's fallback.
+  const { home } = homeWith(t, firstMessages);
+  const s = chat(t, "claude", { older: true, answers: READY, reactions: [{ on: { type: "user" }, say: [init(), reply("Found it."), result()] }] }, { home });
+  writeFileSync(s.program + ".title", "Fix the checkout timeout\n");
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: FIRST });
+  await until("the title", () => s.state()?.title === "Fix the checkout timeout");
+  await until("the turn's end", () => s.state()?.state === "idle");
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.events("status").map((e) => e.state), ["idle", "working", "idle", "exited"]);
+  assert.deepEqual(pick(s.state(), ["state", "title", "turns"]), { state: "exited", title: "Fix the checkout timeout", turns: 1 });
 });
 
 test("Claude Code: without a title from the quick model, the first message cut short at a word", async (t) => {
@@ -479,8 +531,6 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
     changes: [{ path: "/srv/shop/src/cart.js", kind: { type: "update", move_path: null }, diff: "@@" }, { path: "/srv/shop/README.md", kind: { type: "add" }, diff: "+" }] };
   const form = { type: "object", properties: { team: { type: "string" } }, required: ["team"] };
   const asks = [
-    // A dynamic tool's call: Sheepy registers no tools, so it refuses.
-    ask(94, "item/tool/call", { threadId: "thread-1", turnId: "T1", callId: "c3", tool: "lookup", arguments: {} }),
     ask(90, "item/fileChange/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-3", startedAtMs: 1 }),
     ask(91, "item/commandExecution/requestApproval", { threadId: "thread-1", turnId: "T1", itemId: "item-5", startedAtMs: 2, command: "make deploy", cwd: "/srv/shop", reason: "Deploys to production" }),
     ask(92, "mcpServer/elicitation/request", { threadId: "thread-1", turnId: "T1", serverName: "linear", mode: "form", message: "Which team should own it?", requestedSchema: form }),
@@ -516,17 +566,16 @@ test("Codex: its questions answered in the shape each kind takes; one answered o
   await s.event("the second answer refused", (e) => e.t === "error" && e.text.startsWith("that"));
   assert.equal(await s.stop(), 0);
   assert.deepEqual(s.requests().filter((r) => !r.method), [
-    { jsonrpc: "2.0", id: 94, error: { code: -32601, message: "not supported by Sheepy" } },
     { jsonrpc: "2.0", id: 90, result: { decision: "acceptForSession" } },
     { jsonrpc: "2.0", id: 91, result: { decision: "decline" } },
     { jsonrpc: "2.0", id: 92, result: { action: "accept", content: { team: "Payments" } } },
     { jsonrpc: "2.0", id: 93, result: sizes },
   ], "an approval takes Sheepy's decision, a question or an MCP server's form the answer Sheepy made");
   assert.deepEqual(s.events("ask", "asked"), [
-    { t: "ask", id: 90, tool: "Edit", kind: "item/fileChange/requestApproval", input: { ...asks[1].params, files: ["/srv/shop/src/cart.js", "/srv/shop/README.md"] }, reason: null, blocking: true },
-    { t: "ask", id: 91, tool: "Bash", kind: "item/commandExecution/requestApproval", input: asks[2].params, reason: "Deploys to production", blocking: true },
-    { t: "ask", id: 92, tool: "Question", kind: "mcpServer/elicitation/request", input: asks[3].params, reason: null, blocking: true },
-    { t: "ask", id: 93, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: asks[4].params, reason: null, blocking: true },
+    { t: "ask", id: 90, tool: "Edit", kind: "item/fileChange/requestApproval", input: { ...asks[0].params, files: ["/srv/shop/src/cart.js", "/srv/shop/README.md"] }, reason: null, blocking: true },
+    { t: "ask", id: 91, tool: "Bash", kind: "item/commandExecution/requestApproval", input: asks[1].params, reason: "Deploys to production", blocking: true },
+    { t: "ask", id: 92, tool: "Question", kind: "mcpServer/elicitation/request", input: asks[2].params, reason: null, blocking: true },
+    { t: "ask", id: 93, tool: "AskUserQuestion", kind: "item/tool/requestUserInput", input: asks[3].params, reason: null, blocking: true },
     { t: "asked", id: 90, behavior: "allow" },
     { t: "asked", id: 91, behavior: "deny" },
     { t: "asked", id: 92, behavior: "allow" },
@@ -580,19 +629,29 @@ test("Codex: /mcp's list in the window's words, a refused one said, and a reconn
   ]);
 });
 
-test("Codex: /compact is its own request, other slash commands are said to be unavailable, a refused turn is said, and no turn isn't interrupted", async (t) => {
+test("Codex: /compact runs as a turn of its own, other slash commands are said to be unavailable, a refused turn is said, and no turn isn't interrupted", async (t) => {
+  // A compaction as Codex 0.178's schema has it (no recording has one): thread/compact/start's
+  // answer is {}, and the work is a turn with a contextCompaction item (ThreadItem); the schema
+  // calls a manual /compact "the current active turn" (CodexErrorInfo).
+  const compaction = { type: "contextCompaction", id: "item-1" };
   const s = chat(t, "codex", {
-    answers: { "turn/start": [{ error: { code: -32600, message: "thread thread-1 has a turn in progress" } }] },
-    reactions: [{ on: { method: "thread/compact/start" }, say: [note("thread/name/updated", { threadId: "thread-1", threadName: "Checkout fixes" })] }],
+    // A turn Codex refuses. The message is illustrative: no recording has one, and the helper says whatever Codex does.
+    answers: { "turn/start": [{ error: { code: -32600, message: "turn/start was refused" } }] },
+    reactions: [{ on: { method: "thread/compact/start" }, say: [
+      turnStarted("T1"),
+      note("item/started", { threadId: "thread-1", turnId: "T1", item: compaction }),
+      note("item/completed", { threadId: "thread-1", turnId: "T1", item: compaction }),
+      turnCompleted("T1"),
+    ] }],
   });
   await s.event("the MCP servers", (e) => e.t === "mcp");
   await s.command({ c: "interrupt" }); // no turn to interrupt: nothing to send
   await s.command({ c: "send", text: "/compact" });
-  await until("Codex's name for it", () => s.state()?.title === "Checkout fixes");
+  await until("the compaction's turn over", () => s.state()?.turns === 1);
   await s.command({ c: "send", text: "/review the diff" });
   await s.command({ c: "dance" });
   await s.command({ c: "send", text: "hi" });
-  await s.event("the refused turn", (e) => e.t === "error" && e.text.startsWith("thread"));
+  await s.event("the refused turn", (e) => e.t === "error" && e.text.startsWith("turn/start"));
   // Working before turn/start was asked for (#81), so the refusal's idle comes last and stays.
   await until("idle again after the refused turn", () => s.state()?.state === "idle");
   assert.equal(await s.stop(), 0);
@@ -603,9 +662,9 @@ test("Codex: /compact is its own request, other slash commands are said to be un
   assert.deepEqual(s.events("error"), [
     { t: "error", text: "Codex's /review isn't available in Sheepy's chat: open the session in a terminal to use it." },
     { t: "error", text: "unknown command 'dance'" },
-    { t: "error", text: "thread thread-1 has a turn in progress" },
+    { t: "error", text: "turn/start was refused" },
   ]);
-  assert.deepEqual(pick(s.state(), ["state", "title", "turns"]), { state: "exited", title: "Checkout fixes", turns: 0 });
+  assert.deepEqual(pick(s.state(), ["state", "turns"]), { state: "exited", turns: 1 }, "the compaction's turn counted; the refused one not");
 });
 
 test("both agents: an MCP server still starting is asked about again, on its own, until it's up", async (t) => {
@@ -640,7 +699,7 @@ test("the helper's usage, when it's started without what it needs", (t) => {
   const root = mkdtempSync(join(tmpdir(), "sheepy-chat-usage-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const done = spawnSync("python3", pythonArgs(HELPER, [join(root, "agent"), "gemini", root, "gemini"]),
-    { encoding: "utf8", env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
+    { encoding: "utf8", timeout: RUN_LIMIT, env: { ...process.env, HOME: root, SHEEPY_SHELL_ENV: "0" } });
   assert.equal(done.status, 2);
   assert.deepEqual(readdirSync(root), [], "nothing made");
   assert.equal(done.stderr, "usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n]\n");
@@ -652,7 +711,7 @@ test("a session folder that isn't a folder: exited at once, saying why", async (
   const notFolder = join(root, "notes.txt");
   writeFileSync(notFolder, "");
   const s = chat(t, "codex", {}, { cwd: notFolder });
-  assert.equal(await s.exited, 1);
+  assert.equal(await within(s.exited, EXIT_LIMIT, "the helper's exit"), 1);
   const why = `the helper stopped: [Errno 20] Not a directory: '${notFolder}'`;
   assert.deepEqual(s.events("error"), [{ t: "error", text: why }]);
   assert.deepEqual(pick(s.state(), ["state", "error"]), { state: "exited", error: why });

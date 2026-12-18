@@ -6,7 +6,7 @@
 // The stand-ins' processes have ids from 5000000 up. Linux never gives out a
 // process id over 4194304 and macOS none over 99999, so /proc never has them,
 // and agents.py asks lsof (the stand-in) for their folders on both.
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, utimesSync, realpathSync, rmSync } from "node:fs";
@@ -15,6 +15,12 @@ import { join, dirname } from "node:path";
 import { pythonArgs } from "./python.js";
 
 const AGENTS = new URL("../src-tauri/src/agents.py", import.meta.url).pathname;
+
+// Time limits, so an agents.py that hangs fails its test, saying so, instead of
+// hanging the run: each run of it, and each test. Far above what they take
+// (under load, a run at most about 2.5 s).
+const RUN_LIMIT = 30000;
+const test = (name, fn) => nodeTest(name, { timeout: 120000 }, fn);
 
 // ps(1): the processes in procs.json beside it ({ pid, ppid, tty, comm, args,
 // etime, cwd }), in the columns asked for (-o name=), every one (-e) or one
@@ -72,8 +78,10 @@ function machine(t, procs = []) {
   const run = (...args) => {
     const done = spawnSync("python3", pythonArgs(AGENTS, args), {
       encoding: "utf8",
+      timeout: RUN_LIMIT,
       env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}`, PYTHONDONTWRITEBYTECODE: "1" },
     });
+    assert.equal(done.error?.code, undefined, `agents.py ${args.join(" ")} ended within ${RUN_LIMIT / 1000} s`);
     assert.equal(done.stderr, "", "agents.py said nothing on stderr");
     return { code: done.status, out: done.stdout };
   };
@@ -139,7 +147,7 @@ test("locate: a new Codex's log is the one in its folder that began closest to w
 
 test("locate: a log begun over a minute before the Codex, or over ten minutes after, isn't its own", (t) => {
   const began = Date.now() - 1200 * SECOND; // ps says it has run for 20 minutes
-  for (const [offset, note] of [[-90, "90 s before"], [700, "700 s after"]]) {
+  for (const [offset, note] of [[-90, "90 s before"], [630, "630 s after"]]) {
     const m = machine(t);
     const project = join(m.root, "shop");
     mkdirSync(project);
@@ -289,7 +297,8 @@ test("discover: a Codex with no log yet is still found, in the folder it runs in
 // Codex's state database: the threads table with the columns agents.py reads
 // (named as in a real ~/.codex/state_5.sqlite), one row per [id, ...values].
 const THREADS = ["id", "rollout_path", "updated_at", "updated_at_ms", "recency_at_ms", "source", "cwd", "title", "name", "archived", "first_user_message", "model", "reasoning_effort"];
-function codexDatabase(file, rows) {
+function codexDatabase(home, path, rows) {
+  const file = join(home, path);
   const make = `import json, sqlite3, sys
 con = sqlite3.connect(sys.argv[1])
 cols = json.loads(sys.argv[2])
@@ -297,14 +306,16 @@ con.execute("create table threads (%s)" % ", ".join(cols))
 con.executemany("insert into threads values (%s)" % ", ".join("?" * len(cols)), json.loads(sys.argv[3]))
 con.commit()`;
   mkdirSync(dirname(file), { recursive: true });
-  execFileSync("python3", ["-c", make, file, JSON.stringify(THREADS), JSON.stringify(rows)]);
+  // Isolated (-I) and in the test's home, so nothing of the developer's own Python setup runs.
+  execFileSync("python3", ["-I", "-c", make, file, JSON.stringify(THREADS), JSON.stringify(rows)],
+    { env: { ...process.env, HOME: home }, timeout: RUN_LIMIT });
 }
 
 test("codex-tasks: Codex's own list, newest first, with the running ones live", (t) => {
   const m = machine(t, codexUnder(5000001, 5000003, `resume ${ID.a}`));
   m.write(`.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/api", "2026-12-17T10:00:00.000Z")));
-  codexDatabase(join(m.home, ".codex/state_9.sqlite"), [[ID.c, "/r/stale.jsonl", 900, 900000, 900000, "cli", "/srv/x", "From an older database", null, 0, "x", "m", null]]);
-  codexDatabase(join(m.home, ".codex/state_10.sqlite"), [
+  codexDatabase(m.home, ".codex/state_9.sqlite", [[ID.c, "/r/stale.jsonl", 900, 900000, 900000, "cli", "/srv/x", "From an older database", null, 0, "x", "m", null]]);
+  codexDatabase(m.home, ".codex/state_10.sqlite", [
     [ID.a, "/r/a.jsonl", 300, 300000, 300500, "cli", "/srv/api", "Ignored title", "Speed up the API tests", 0, "make them fast", "gpt-5.5", "high"],
     [ID.b, "/r/b.jsonl", 100, null, null, "vscode", "/srv/shop", "Fix checkout", "  ", 0, "", "gpt-5.4", null],
     ["t-archived", "/r/x.jsonl", 400, 400000, 400000, "cli", "/srv/x", "Archived", null, 1, "", "m", null],
