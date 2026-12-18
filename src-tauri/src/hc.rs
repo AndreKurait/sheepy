@@ -444,18 +444,25 @@ pub async fn exec_with_input(
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     // herdr-core stops reading when it has had enough (or ends early): what
     // it says then is the answer, not the broken pipe.
-    match stdin.write_all(input).await {
-        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => return Err(e.to_string()),
-        _ => {}
-    }
-    drop(stdin);
-    let out = tokio::time::timeout(
-        std::time::Duration::from_secs(timeout + 10),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| format!("took longer than {timeout}s on {machine}"))?
-    .map_err(|e| e.to_string())?;
+    let write = async move {
+        let written = stdin.write_all(input).await;
+        drop(stdin);
+        match written {
+            Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    };
+    // Written while its output is read, all within the time: herdr-core
+    // that stops reading without closing its input, or that answers before
+    // it has read it all, can't hold Sheepy past it.
+    let talk = async {
+        let (written, out) = tokio::join!(write, child.wait_with_output());
+        written?;
+        out.map_err(|e| e.to_string())
+    };
+    let out = tokio::time::timeout(std::time::Duration::from_secs(timeout + 10), talk)
+        .await
+        .map_err(|_| format!("took longer than {timeout}s on {machine}"))??;
     let code = out.status.code().unwrap_or(-1);
     if code != 0 {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -626,6 +633,19 @@ mod tests {
             ]]
         );
         assert_eq!(herdr.stdin(0).as_deref(), Some(&b"some input"[..]));
+    }
+
+    /// herdr-core that never reads the input (more than a pipe holds) nor
+    /// closes it doesn't hold Sheepy past the time it gave the call.
+    #[tokio::test]
+    async fn input_herdr_core_never_reads_is_given_up_on_in_time() {
+        let herdr = fake::Herdr::new("");
+        herdr.stall_before_reading();
+        let input = vec![b'x'; 1 << 20];
+        let err = exec_with_input("vps", &["cat"], &input, 0)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "took longer than 0s on vps");
     }
 
     /// herdr-core's own failures are errors; the program's exit code,

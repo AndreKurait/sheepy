@@ -660,6 +660,13 @@ fi
         herdr
     }
 
+    /// From now on, an `exec -i` call reads none of its input and never
+    /// ends, its input left open: herdr-core still reaching the machine,
+    /// or stuck.
+    pub fn stall_before_reading(&self) {
+        std::fs::write(self.dir().join("stalls"), "").unwrap();
+    }
+
     /// A stand-in that gives `answer` to every call.
     pub fn answering(answer: &answer::Answer) -> Herdr {
         Herdr::new(&answer.script())
@@ -749,6 +756,7 @@ if [ "${{1:-}}" = exec ]; then
     case $a in --) break ;; -i|--stdin) reads=1 ;; esac
   done
 fi
+if [ "$reads" = 1 ] && [ -e "$d/stalls" ]; then exec sleep 30; fi
 if [ "$reads" = 1 ]; then
   head -c {over} > "$w/stdin"
   mv "$w/stdin" "$d/stdin/$n"
