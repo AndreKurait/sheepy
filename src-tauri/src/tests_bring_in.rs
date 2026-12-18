@@ -172,8 +172,9 @@ fn agents_in(home: &Path) {
 
 /// A session running outside Sheepy (a terminal app's): the agent at
 /// `program` with `args`, in a machine's environment. Ended when dropped,
-/// if nothing ended it.
-struct Outside(std::process::Child);
+/// if nothing ended it, and no longer listed on its machine
+/// (`fake::processes`) from then.
+struct Outside(std::process::Child, PathBuf);
 
 impl Outside {
     fn start(home: &Path, program: &Path, args: &[&str]) -> Outside {
@@ -187,12 +188,14 @@ impl Outside {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let outside = Outside(child);
+        let outside = Outside(child, home.to_path_buf());
         // Started for real (its arguments noted) before a test ends it.
         let until = Instant::now() + WAIT;
         while !runs(home).iter().any(|r| r[1..] == *args) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(5));
         }
+        let line = format!("{} {}", program.display(), args.join(" "));
+        list_running(home, outside.pid(), &line);
         outside
     }
 
@@ -210,7 +213,26 @@ impl Drop for Outside {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        fake::remove_process(&self.1, self.0.id().into());
     }
+}
+
+/// Process `pid`, which this test started and which runs, listed on
+/// `home`'s machine (`fake::add_process`) as this account's, running
+/// `line`, with its real start time: what the look for copies reads of it,
+/// and what STOP checks it against.
+fn list_running(home: &Path, pid: u64, line: &str) {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let start = stat
+        .rsplit(") ")
+        .next()
+        .unwrap()
+        .split(' ')
+        .nth(19)
+        .unwrap();
+    let mut listed = fake::Process::new(fake::my_uid(), pid, 1, line);
+    listed.start = start.parse().unwrap();
+    fake::add_process(home, &listed);
 }
 
 /// The agents started on a machine, each one's program and arguments.
@@ -804,8 +826,16 @@ async fn a_conversation_the_agent_cant_resume_shows_its_words_at_once() {
                 "no rollout found for thread id 01a2ffff-0000-7000-8000-000000000000",
             ),
         };
-        // It ran before its log went: a process to take over.
+        // It ran before its log went: a process to take over. Claude Code
+        // keeps a record of the session it runs; Codex none.
         let outside = Outside::start(&home, &home.join("bin").join(agent), &[]);
+        if agent == "claude" {
+            let pid = outside.pid();
+            home.write(
+                &format!(".claude/sessions/{pid}.json"),
+                &serde_json::json!({ "pid": pid, "sessionId": session }).to_string(),
+            );
+        }
         let r = take_over_of(None, &outside, agent, session, &home.join("w")).await;
         assert_eq!(r.as_deref(), Ok("t2"), "{agent}");
         assert_eq!(
@@ -2032,6 +2062,8 @@ async fn an_agent_in_a_terminal_of_its_own_is_taken_over() {
     agents_in(&home);
     let herdr = Herdr::with_terminals("");
     let (t, pid) = claude_in_a_terminal(&home).await;
+    let claude = home.join("bin/claude");
+    list_running(&home, pid, &format!("{} --resume {SID}", claude.display()));
     let r = take_over_timed(
         &mut timing::Clock::new(),
         None,
@@ -2643,6 +2675,49 @@ async fn a_record_left_by_a_process_that_ended_stops_nothing() {
     assert_eq!(resume_sid(None, &home.join("w")).await.as_deref(), Ok("t1"));
 }
 
+/// A take-over of a pid the window saw, now another program's whose
+/// command line merely says "claude" (an editor on a file in ~/.claude):
+/// nothing is ended or started (pr-79-round7.md, defect 2).
+#[tokio::test]
+async fn a_take_over_of_a_pid_another_program_has_now_ends_nothing() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let notes = home.join(".claude/notes.md");
+    let mut editor = fake::command("sh")
+        .args(["-c", "sleep 30", "editor"])
+        .arg(&notes)
+        .spawn()
+        .unwrap();
+    let pid = u64::from(editor.id());
+    list_running(
+        &home,
+        pid,
+        &format!("sh -c sleep editor {}", notes.display()),
+    );
+    let r = take_over_timed(
+        &mut timing::Clock::new(),
+        None,
+        pid,
+        "claude".into(),
+        SID.into(),
+        home.join("w").to_str().unwrap().into(),
+        None,
+    )
+    .await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "Sheepy can't tell whether process {pid} on this computer still runs it, so it was \
+             left running there: refresh the list, then take it over again."
+        ))
+    );
+    assert!(editor.try_wait().unwrap().is_none(), "left running");
+    assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
+    let _ = editor.kill();
+    let _ = editor.wait();
+}
+
 /// Taking over one copy of the conversation while another copy runs: the
 /// one taken over and the processes it runs under or runs don't count,
 /// the other does, so nothing is ended or started.
@@ -2652,13 +2727,8 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     agents_in(&home);
     let herdr = Herdr::with_terminals("");
     let mut first = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    // Each is listed on the machine as it starts (`list_running`).
     let mut second = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
-    let me = fake::my_uid();
-    let (one, other) = (
-        copy(&home, me, first.pid(), 1),
-        copy(&home, me, second.pid(), 1),
-    );
-    fake::processes(&home, &[one.as_process(), other.as_process()]);
     let r = take_over_of(None, &first, "claude", SID, &home.join("w")).await;
     assert_eq!(
         r,
@@ -2669,8 +2739,8 @@ async fn a_take_over_beside_another_copy_ends_nothing() {
     );
     assert!(first.running() && second.running(), "both left running");
     assert_eq!(starts(&herdr), Vec::<Vec<String>>::new());
+    // Ended, and no longer listed.
     drop(second);
-    fake::processes(&home, &[one.as_process()]);
     assert_eq!(
         take_over_of(None, &first, "claude", SID, &home.join("w"))
             .await

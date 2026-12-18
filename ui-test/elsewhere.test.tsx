@@ -146,7 +146,7 @@ describe("a conversation running twice", () => {
     expect(screen.queryByText("Continue in Sheepy")).toBeNull();
     fireEvent.click(screen.getByText("End this copy"));
     fireEvent.click(within(screen.getByRole("alertdialog")).getByText("End this copy"));
-    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex" }]));
+    await waitFor(() => expect(callsOf("end_outside")).toEqual([{ machine: null, pid: 10, agent: "codex", session: "c1" }]));
     expect(callsOf("take_over")).toEqual([]);
   });
 });

@@ -25,9 +25,11 @@
 //!   (`SYSTEM_TOOLS`: `sh`, `cat`, `tar`, `curl`, `python3`…) and nothing
 //!   else of `/usr/bin` or `/bin`, so a real `codex` or `claude` there can't
 //!   be run by name; a `ps` that lists only the test's own processes (so
-//!   nothing can find, or `kill`, any other), and for the look for another
-//!   copy of a conversation just those the test states (`processes`); and
-//!   an `ssh` that reads only
+//!   nothing can find, or `kill`, any other; Sheepy's STOP, which reads
+//!   /proc itself, is built for tests to see only those processes too), and
+//!   for the look for another
+//!   copy of a conversation just those the test states (`processes`,
+//!   `add_process`, `remove_process`); and an `ssh` that reads only
 //!   `<home>/.ssh/config`. `SHELL` reads `<home>/.profile` and never the
 //!   system's `/etc/profile`. A program `find_program` finds on this
 //!   computer outside a test's folder counts as not found, and so does one
@@ -393,42 +395,70 @@ pub fn processes(home: &Path, list: &[Process]) {
     }
     let mut lines = String::new();
     for p in all {
-        let program = p.args.split(' ').next().unwrap_or("");
-        let comm: String = program
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .chars()
-            .take(15)
-            .collect();
-        // A zombie's command line is gone: ps shows its name alone.
-        let (state, args, shown) = if p.zombie {
-            ('Z', "", "<defunct>")
-        } else {
-            ('S', p.args, p.args)
-        };
-        lines.push_str(&format!("{} {} {} {shown}\n", p.pid, p.ppid, p.uid));
-        let dir = proc.join(p.pid.to_string());
-        std::fs::create_dir_all(&dir).unwrap();
-        let stat = format!(
-            "{} ({comm}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0\n",
-            p.pid, p.ppid, p.pid, p.pid, p.start
-        );
-        std::fs::write(dir.join("stat"), stat).unwrap();
-        let cmdline: String = args
-            .split(' ')
-            .filter(|a| !a.is_empty())
-            .map(|a| format!("{a}\0"))
-            .collect();
-        std::fs::write(dir.join("cmdline"), cmdline).unwrap();
-        let u = p.uid;
-        let status = format!(
-            "Name:\t{comm}\nState:\t{state}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\n",
-            p.ppid
-        );
-        std::fs::write(dir.join("status"), status).unwrap();
+        lines.push_str(&write_process(&proc, p));
     }
     std::fs::write(home.join(PROCESSES), lines).unwrap();
+}
+
+/// From now on, `home`'s machine also runs `p` (`processes`).
+pub fn add_process(home: &Path, p: &Process) {
+    let line = write_process(&home.join(PROC), p);
+    let mut lines = std::fs::read_to_string(home.join(PROCESSES)).unwrap_or_default();
+    lines.push_str(&line);
+    std::fs::write(home.join(PROCESSES), lines).unwrap();
+}
+
+/// From now on, `home`'s machine no longer runs process `pid`.
+pub fn remove_process(home: &Path, pid: u64) {
+    let _ = std::fs::remove_dir_all(home.join(PROC).join(pid.to_string()));
+    let Ok(lines) = std::fs::read_to_string(home.join(PROCESSES)) else {
+        return;
+    };
+    let kept: String = lines
+        .lines()
+        .filter(|l| l.split(' ').next() != Some(&pid.to_string()))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(home.join(PROCESSES), kept).unwrap();
+}
+
+/// Writes process `p`'s folder in stand-in /proc `proc`: its `ps` line.
+fn write_process(proc: &Path, p: &Process) -> String {
+    let program = p.args.split(' ').next().unwrap_or("");
+    let comm: String = program
+        .rsplit('/')
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(15)
+        .collect();
+    // A zombie's command line is gone: ps shows its name alone.
+    let (state, args, shown) = if p.zombie {
+        ('Z', "", "<defunct>")
+    } else {
+        ('S', p.args, p.args)
+    };
+    let line = format!("{} {} {} {shown}\n", p.pid, p.ppid, p.uid);
+    let dir = proc.join(p.pid.to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let stat = format!(
+        "{} ({comm}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0\n",
+        p.pid, p.ppid, p.pid, p.pid, p.start
+    );
+    std::fs::write(dir.join("stat"), stat).unwrap();
+    let cmdline: String = args
+        .split(' ')
+        .filter(|a| !a.is_empty())
+        .map(|a| format!("{a}\0"))
+        .collect();
+    std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+    let u = p.uid;
+    let status = format!(
+        "Name:\t{comm}\nState:\t{state}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\n",
+        p.ppid
+    );
+    std::fs::write(dir.join("status"), status).unwrap();
+    line
 }
 
 /// Where in a test machine's home its own process list is, as `ps` shows

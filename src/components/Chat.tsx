@@ -605,7 +605,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
   const unlock = async (endOther: boolean) => {
     setUnlocking(endOther ? "Ending the other copy…" : "Retrying…");
     try {
-      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent);
+      if (endOther && otherCopy) await core.endOutside(machine, otherCopy.pid, otherCopy.agent, otherCopy.session);
       await core.keys(target.address, ["r"]);
       setTimeout(() => core.screen(target.address, 0).then((scr) => setLocked(lockedElsewhere(scr))).catch(() => {}), 1500);
     } catch (e) { setRenameError(plainError(e)); } finally { setUnlocking(null); }
@@ -1014,7 +1014,7 @@ export function Chat({ target, terminal, onLog, onOpenSubagent, onBack, onForwar
               run: async () => {
                 setContinuing(true);
                 setTakeError(null);
-                try { await core.endOutside(machine, ext.pid, ext.agent); core.refreshNow().catch(() => {}); }
+                try { await core.endOutside(machine, ext.pid, ext.agent, ext.session); core.refreshNow().catch(() => {}); }
                 catch (e) { setTakeError(String(e)); } finally { setContinuing(false); }
               },
             })}>{continuing ? "Ending…" : "End this copy"}</button>
