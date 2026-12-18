@@ -2,9 +2,10 @@
 #
 # Codex: which log a running Codex writes, and the model and effort of its
 # latest turn. Codex records no process id, so a log is found the way a
-# person would: a resumed session's id or name is on its command line (`codex
-# resume <id or name>`); a new one is the log in the process's folder that
-# began when the process did. When which one can't be told, none.
+# person would: a resumed session's id or label is on its command line
+# (`codex resume <id or label>`); a new one is the log in the process's folder
+# that began when the process did. When which one can't be told, none (for
+# now: Sheepy asks again).
 #
 # Discovery: every Claude Code and Codex session running here, wherever it
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
@@ -19,8 +20,15 @@ import glob, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
-# A Codex session's id (Codex's are UUIDs), as `codex resume <id>` and its index hold it.
-SESSION_ID = r"[0-9A-Za-z-]{16,}"
+# What Codex takes for a session's id in `codex resume <id>`: its ThreadId::from_string
+# (codex-rs/protocol/src/thread_id.rs:41-45, tried first at tui/src/lib.rs:826), which is
+# uuid 1.20's Uuid::parse_str (src/parser.rs:147-163): 32 hex digits, or 8-4-4-4-12 ones
+# with dashes, alone, in braces or after "urn:uuid:", in either case.
+_DASHED = "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+SESSION_ID = re.compile(r"[0-9A-Fa-f]{32}|(?:urn:uuid:)?%s|\{%s\}" % (_DASHED, _DASHED))
+# ps gives a process's age in whole seconds, and some filesystems keep a file's
+# time in whole seconds: a write as a process started can look up to 2 s older.
+CLOCK_SLACK = 2
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -91,55 +99,96 @@ def locate(root):
         args = run("ps", "-o", "args=", "-p", str(pid)).strip()
         if not args or not os.path.basename(args.split()[0]).startswith("codex"):
             continue
-        m = re.search(r"\bresume\s+(%s)" % SESSION_ID, args)
-        if m:
+        words = args.split()
+        session = resumed_id(words)
+        if session:
             # `codex resume <id>`: that session's log, or none when it isn't
             # here (no other log is this one's, nor a process under it's).
-            hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1)))
-            return max(hits, key=os.path.getmtime) if hits else None
-        words = args.split()
+            return newest(session_logs(session))
         if len(words) > 1 and words[1] == "resume":
-            # `codex resume <name>`: a session resumed goes on writing the log it
-            # began. Its log only when its name is one session's and no other log
-            # could be this process's; else none, and no process under it is asked
+            # `codex resume <label>`, or a new Codex's prompt that begins with
+            # "resume" (ps shows both the same way). A log only once it's shown
+            # which session it is; else none, and no process under it is asked
             # (a command Codex runs could take another session's log by its start).
             rest = " ".join(words[2:])
             if not rest or rest.startswith("-"):
                 return None  # --last or the picker: which one isn't on its command line
-            ids = codex_named(rest)
+            ids = codex_candidates(rest)
             if ids is None or len(ids) > 1:
                 return None
             if ids:
-                return named_log(ids.pop(), pid)
-            # No session has that name, so Codex wouldn't be running it: a prompt
-            # that begins with "resume" (ps shows it without quotes).
+                return resumed_log(ids.pop(), pid)
+            # No session has that label, so Codex wouldn't be resuming one: a
+            # prompt that begins with "resume".
         own = begun_with(pid)
         if own:
             return own
     return None
 
 
-def named_log(session, pid):
-    """The log of the session Codex process `pid` resumed by its name, or None:
-    a new Codex's prompt can begin with "resume <that name>", and ps shows it
-    the same way, so a log begun as `pid` started, in its folder, makes it
-    one that can't be told."""
-    hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % session))
-    if not hits:
+def session_id(text):
+    """The session id `text` is, if Codex would take it for one (SESSION_ID),
+    as its logs' names hold it (lowercase, with dashes); else None."""
+    if not isinstance(text, str) or not SESSION_ID.fullmatch(text):
+        return None
+    digits = text[len("urn:uuid:"):] if text.startswith("urn:uuid:") else text
+    digits = digits.strip("{}").replace("-", "").lower()
+    return "-".join((digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:]))
+
+
+def resumed_id(words):
+    """The id of the session a Codex command line resumes by its id, or None."""
+    for word, after in zip(words, words[1:]):
+        if word == "resume":
+            return session_id(after)
+    return None
+
+
+def session_logs(session):
+    """The log files of the session with id `session`."""
+    return glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s.jsonl" % session))
+
+
+def newest(paths):
+    """The one written last, or None."""
+    return max(paths, key=os.path.getmtime) if paths else None
+
+
+def resumed_log(session, pid):
+    """The log of the one session Codex process `pid` could be resuming by its
+    label, or None until that's shown. A new Codex's prompt can begin with
+    "resume <that label>", and ps shows it the same way. The proof is that
+    the session's log has been written since the process started: a resumed
+    session appends to its log (codex-rs/rollout/src/recorder.rs:983-985), and
+    a new one writes its own instead. A resume writes at its start only when
+    the session's settings changed, else with its first turn
+    (codex-rs/core/src/session/mod.rs:2045-2060), so until then it's none.
+    It's none too when a log began as `pid` started, in its folder: then
+    which one it is can't be told."""
+    log = newest(session_logs(session))
+    start = started_at(pid)
+    if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
         return None
     new = begun_with(pid)
-    if new and new not in hits:
+    if new and new != log:
         return None
-    return max(hits, key=os.path.getmtime)
+    return log
+
+
+def started_at(pid):
+    """When process `pid` started (a time.time()), or None."""
+    elapsed = run("ps", "-o", "etime=", "-p", str(pid))
+    if not elapsed.strip():
+        return None
+    return time.time() - seconds(elapsed)
 
 
 def begun_with(pid):
     """A new Codex's log: the one in process `pid`'s folder that began closest
     to when it did, or None."""
-    elapsed = run("ps", "-o", "etime=", "-p", str(pid))
-    if not elapsed.strip():
+    start = started_at(pid)
+    if start is None:
         return None
-    start = time.time() - seconds(elapsed)
     cwd = cwd_of(pid)
     best = None
     for path in glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*.jsonl")):
@@ -310,21 +359,30 @@ def codex_tasks_from_files(limit=200):
     return out
 
 
-def codex_named(text):
-    """The ids of the sessions `codex resume <text>` could mean, where `text`
-    is what follows `resume` on its command line: each session one of whose
-    names (Codex keeps every name it gives a session in its session index,
-    and the latest in its database's threads.name) is `text` or its first
-    words, since ps shows the name and any prompt after it as one line.
-    None when that can't be told: an entry with such a name has no session's
-    id, or no name matched but Codex's database, which could hold one, can't
-    be read."""
-    found = []
+def codex_candidates(text):
+    """The ids of the sessions `codex resume <text>` could resume, where `text`
+    is what follows `resume` on its command line; None when that can't be told.
 
-    def take(sid, name):
-        name = " ".join(str(name or "").split())
-        if name and (text == name or text.startswith(name + " ")):
-            found.append(sid)
+    Codex resumes the one session, not archived and not one it started itself
+    (a sub-agent), whose label is exactly its session argument: its name, or,
+    without one, its preview, which is usually its first message
+    (codex-rs/tui/src/named_session_lookup.rs:46-53, 129-131; tui/src/lib.rs:863-871).
+    ps shows that argument and any prompt after it as one line, so a session
+    counts when a label of its is `text` or its first words. Its labels here:
+    every name its session index has given it, its database's name, a legacy
+    session's title when that isn't its first message, else its preview
+    (codex-rs/thread-store/src/local/helpers.rs:131-134, 273-303). Counting a
+    label Codex wouldn't only gives none more often.
+
+    None: an entry that counts has no session's id; or Codex's database,
+    which holds the previews, is there and can't be read, and no label is the
+    whole of `text` (any other could be the first words of a preview there)."""
+    found = []  # (session id, whether its label is the whole of text)
+
+    def take(sid, label):
+        label = " ".join(str(label or "").split())
+        if label and (text == label or text.startswith(label + " ")):
+            found.append((sid, text == label))
     try:
         with open(os.path.expanduser("~/.codex/session_index.jsonl")) as f:
             for line in f:
@@ -336,21 +394,66 @@ def codex_named(text):
                     take(d.get("id"), d.get("thread_name"))
     except Exception:
         pass
-    path = codex_db()
-    if path:
-        try:
-            import sqlite3
-            con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)
-            for sid, name in con.execute("select id, name from threads"):
-                take(sid, name)
-            con.close()
-        except Exception:
-            # Locked, damaged, or an SQLite before 3.8 (Codex's indexes need it).
-            if not found:
-                return None
-    if not all(isinstance(sid, str) and re.fullmatch(SESSION_ID, sid) for sid in found):
+    rows = codex_threads()
+    if rows is None and not (found and all(whole for _, whole in found)):
         return None
-    return set(found)
+    unresumable = set()
+    for row in rows or []:
+        if row.get("archived") or is_subagent(row.get("source")):
+            unresumable.add(row.get("id"))
+            continue
+        for label in codex_labels(row):
+            take(row.get("id"), label)
+    ids = [session_id(sid) for sid, _ in found if sid not in unresumable]
+    if not all(ids):
+        return None
+    return set(ids)
+
+
+def codex_threads():
+    """Every row of Codex's database's threads table, each a dict of the
+    columns it has (an older Codex's has no name or preview); [] without a
+    database; None when it's there but can't be read: locked, damaged, or an
+    SQLite before 3.8 (its partial indexes need it). Read only."""
+    path = codex_db()
+    if not path:
+        return []
+    try:
+        import sqlite3
+        con = sqlite3.connect("file:%s?mode=ro" % path, uri=True, timeout=2)
+        con.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in con.execute("select * from threads")]
+        finally:
+            con.close()
+    except Exception:
+        return None
+
+
+def is_subagent(source):
+    """Whether a thread's source (threads.source) is one of Codex's own
+    sub-agents or reviews, which `codex resume` never resumes."""
+    try:
+        source = json.loads(source)
+    except Exception:
+        return False
+    return isinstance(source, dict) and "subagent" in source
+
+
+def codex_labels(row):
+    """The labels a row of Codex's threads table gives its session: its name,
+    a legacy session's title when that isn't its first message, and its
+    preview (else its first message) when it has no name."""
+    strip = lambda v: v.strip() if isinstance(v, str) else ""
+    name = strip(row.get("name"))
+    title = strip(row.get("title"))
+    first = strip(row.get("first_user_message"))
+    labels = [name]
+    if row.get("history_mode", "legacy") == "legacy" and title != first:
+        labels.append(title)
+    if not name:
+        labels.append(strip(row["preview"]) if "preview" in row else first)
+    return [label for label in labels if label]
 
 
 def codex_names():
