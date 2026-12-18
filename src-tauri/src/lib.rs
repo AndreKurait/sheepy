@@ -1042,10 +1042,11 @@ async fn codex_tasks(machine: Option<String>) -> Result<Value, String> {
     logs::codex_tasks(machine.as_deref()).await
 }
 
-/// Continues a session that runs outside Sheepy here: ends its process
+/// Continues a session that runs outside Sheepy here. First checks it can
+/// (`can_take_over`), leaving it running when not; then ends its process
 /// there (a polite SIGTERM, only if it's still that agent), waits for it to
-/// go, then resumes the same conversation in a Sheepy terminal in its
-/// folder. The new address.
+/// go, and resumes the same conversation in its folder, in Sheepy's chat or
+/// else a terminal (`chat_else_terminal`). The new address.
 #[tauri::command]
 async fn take_over(
     app: AppHandle,
@@ -1184,7 +1185,7 @@ impl Drop for Moving {
     }
 }
 
-/// Where Sheepy writes its log./// Where Sheepy writes its log.
+/// Where Sheepy writes its log.
 #[tauri::command]
 fn log_dir(app: AppHandle) -> Result<String, String> {
     app.path()
