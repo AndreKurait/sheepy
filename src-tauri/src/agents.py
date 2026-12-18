@@ -17,7 +17,7 @@
 #   python3 agents.py discover          -> {"sessions": [...]} as JSON
 #   python3 agents.py codex-models <codex path>
 #                                       -> {"models": [{slug, name, efforts, effort}], "default": slug}
-import glob, json, os, re, subprocess, sys, time
+import functools, glob, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
@@ -30,6 +30,9 @@ SESSION_ID = re.compile(r"[0-9A-Fa-f]{32}|(?:urn:uuid:)?%s|\{%s\}" % (_DASHED, _
 # ps gives a process's age in whole seconds, and some filesystems keep a file's
 # time in whole seconds: a write as a process started can look up to 2 s older.
 CLOCK_SLACK = 2
+# What a run of this script learns of a process or of Codex's files, kept for
+# the run: telling one Codex's log asks about every other Codex running.
+once_per_run = functools.lru_cache(maxsize=None)
 # Where Linux shows each process's folder and open files; macOS has no /proc, so
 # lsof is asked there. The tests point it at a stand-in.
 PROC = os.environ.get("SHEEPY_PROC", "/proc")
@@ -76,6 +79,7 @@ def seconds(etime):
     return days * 86400 + h * 3600 + m * 60 + s
 
 
+@once_per_run
 def cwd_of(pid):
     try:
         return os.path.realpath(os.readlink(os.path.join(PROC, str(pid), "cwd")))
@@ -123,6 +127,7 @@ def codex_log(pid, words):
     return held_log(pid) or told_log(pid, words)
 
 
+@once_per_run
 def held_log(pid):
     """The log Codex process `pid` has open, or None. Codex keeps a session's
     log open while it runs (codex-rs/rollout/src/recorder.rs:1741-1743): from
@@ -269,6 +274,7 @@ def resumed_log(session, pid):
     return log
 
 
+@once_per_run
 def codex_processes():
     """{pid: command line words} of every outermost Codex running: not one a
     Codex started (its sandbox, a command it runs), nor Codex's shared
@@ -322,6 +328,7 @@ def log_session(path):
     return session_id((meta_of(path) or {}).get("id"))
 
 
+@once_per_run
 def started_at(pid):
     """When process `pid` started (a time.time()), or None."""
     elapsed = run("ps", "-o", "etime=", "-p", str(pid))
@@ -330,6 +337,7 @@ def started_at(pid):
     return time.time() - seconds(elapsed)
 
 
+@once_per_run
 def begun_with(pid):
     """A new Codex's log: the one in process `pid`'s folder that began closest
     to when it did, not a sub-agent's (its source is an object), or None. A
@@ -568,6 +576,7 @@ def codex_candidates(text):
     return set(ids)
 
 
+@once_per_run
 def codex_threads():
     """Every row of Codex's database's threads table, each a dict of the
     columns it has (an older Codex's has no name or preview); [] without a
