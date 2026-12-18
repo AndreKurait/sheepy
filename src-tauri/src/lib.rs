@@ -1087,7 +1087,14 @@ async fn take_over_timed(
     }
     clock.step("stop");
     log::info!("took over {} {pid} ({session})", kind.program());
-    resume_timed(clock, machine, cwd, session, title, Some(agent)).await
+    resume_timed(clock, machine, cwd, session, title, Some(agent))
+        .await
+        .map_err(|e| {
+            format!(
+                "It ended there, but couldn't start here: {e}. The conversation is kept: \
+                 resume it from Archived (⌘⇧F)."
+            )
+        })
 }
 
 /// Whether conversation `session` of `agent`, running outside Sheepy in

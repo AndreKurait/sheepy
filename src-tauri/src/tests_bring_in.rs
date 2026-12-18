@@ -690,6 +690,30 @@ async fn a_machine_that_cant_be_reached_ends_nothing() {
     assert!(herdr.calls().iter().all(|c| c[0] == "exec"));
 }
 
+/// The machine drops once the session there was ended, before it starts in
+/// Sheepy: the person is told it ended there, so they know where it is.
+#[tokio::test]
+async fn a_machine_that_drops_after_the_end_says_so() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    herdr.drop_on("run", 0);
+    let began = Instant::now();
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "took {:?}",
+        began.elapsed()
+    );
+    assert!(!outside.running());
+    assert_eq!(
+        r,
+        Err("It ended there, but couldn't start here: cannot reach vps: ssh: connect to host vps port 22: Connection refused. The conversation is kept: resume it from Archived (⌘⇧F).".into())
+    );
+}
+
 /// The machine drops while the chat starts there: Sheepy stops waiting at
 /// once rather than for its 20 s.
 #[tokio::test]
