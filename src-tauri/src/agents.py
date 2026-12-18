@@ -93,9 +93,10 @@ def locate(root):
             continue
         m = re.search(r"\bresume\s+(%s)" % SESSION_ID, args)
         if m:
+            # `codex resume <id>`: that session's log, or none when it isn't
+            # here (no other log is this one's, nor a process under it's).
             hits = glob.glob(os.path.join(HOME, "*", "*", "*", "rollout-*%s*.jsonl" % m.group(1)))
-            if hits:
-                return max(hits, key=os.path.getmtime)
+            return max(hits, key=os.path.getmtime) if hits else None
         words = args.split()
         if len(words) > 1 and words[1] == "resume":
             # `codex resume <name>`: a session resumed goes on writing the log it

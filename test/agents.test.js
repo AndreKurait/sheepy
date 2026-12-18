@@ -261,6 +261,7 @@ test("locate: a Codex resumed by a name that can't be told has no log, not one b
     ["resume --last", "the most recent one Codex chose: not on its command line"],
     ["resume", "Codex's picker: not on its command line"],
     ["resume Lost", "the one session so named has no log here"],
+    [`resume ${ID.e}`, "the session by its id, which has no log here"],
     ["resume Weird", "the index's entry for that name has no session's id"],
     ["resume Unnumbered", "the index's entry for that name has no id"],
     ["resume Payments review", READS_CODEX_DATABASE ? "named in the database, but also a log begun as it started" : "a name only the database could hold, and it can't be read"],
