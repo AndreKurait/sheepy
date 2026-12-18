@@ -29,6 +29,11 @@ CLOCK_SLACK = 2
 # gives it a new id: sheepy_agent.py's run_claude), and -p (--print) answers
 # one prompt and isn't a terminal session (Sheepy's own helper runs it so).
 NOT_WATCHED_RESUME = ("--fork-session", "-p", "--print")
+# How much of a transcript's end is read for the folder Claude Code last wrote
+# it in (transcript_folder): as much as latest_turn reads of a Codex log.
+# Claude Code writes the folder in every message's record, so the end holds
+# many; the bound keeps a long session's transcript from being read whole.
+TRANSCRIPT_TAIL = 3_000_000
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -138,8 +143,10 @@ def resumed_claude(pid, words):
       - a prompt's words, which ps shows without their quotes;
       - after /clear or /resume inside it, which move it to another transcript.
     So it counts only when its transcript has been written since the process
-    started, and no other transcript in the same project folder has been
-    since: one /clear began, one /resume took up, or a new session's own."""
+    started, no other transcript in the same project folder has been since
+    (one /clear began, one /resume took up, or a new session's own), and
+    Claude Code last wrote it in the process's own folder (a prompt can name a
+    session running in another). None when either folder can't be read."""
     if not is_claude(words) or any(word in NOT_WATCHED_RESUME for word in words):
         return None
     session = next((after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")), None)
@@ -150,7 +157,31 @@ def resumed_claude(pid, words):
     others = [path for path in glob.glob(os.path.join(os.path.dirname(log), "*.jsonl")) if path != log]
     if any(os.path.getmtime(path) >= start - CLOCK_SLACK for path in others):
         return None
+    folder = cwd_of(pid)
+    if folder is None or transcript_folder(log) != folder:
+        return None
     return session, log
+
+
+def transcript_folder(log):
+    """The real path of the folder Claude Code last wrote transcript `log` in:
+    the cwd of its latest record that has one, in its last TRANSCRIPT_TAIL
+    bytes. None when none there says, or it can't be read."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TRANSCRIPT_TAIL))
+            tail = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(tail):
+        try:
+            cwd = json.loads(line).get("cwd")
+        except Exception:
+            continue  # cut by the read, half-written, or not a record
+        if isinstance(cwd, str) and cwd:
+            return os.path.realpath(cwd)
+    return None
 
 
 def locate_transcript(root):

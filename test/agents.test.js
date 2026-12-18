@@ -10,7 +10,7 @@
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, utimesSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, utimesSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { pythonArgs } from "./python.js";
@@ -416,8 +416,15 @@ const claudeUnder = (shell, claude, args, more = {}) => [
   { pid: shell, ppid: 1, tty: "pts/1", comm: "-zsh" },
   { pid: claude, ppid: shell, tty: "pts/1", comm: "claude", args: `/home/me/.local/bin/claude ${args}`.trim(), etime: "10:00", cwd: "/srv/shop", ...more },
 ];
-// A transcript in the project folder Claude Code keeps for /srv/shop, or another one's.
-const transcript = (m, id, mtime, folder = "-srv-shop") => m.write(`.claude/projects/${folder}/${id}.jsonl`, "{}\n", mtime);
+// A transcript's records as Claude Code writes them: each message's with the
+// folder it ran in (cwd), and a summary's without one.
+const claudeRecords = (id, ...cwds) => lines(
+  ...cwds.map((cwd) => ({ type: "user", cwd, sessionId: id, message: { role: "user", content: "hi" } })),
+  { type: "summary", summary: "A greeting", leafUuid: "u-1" },
+);
+// A transcript in the project folder Claude Code keeps for /srv/shop, or another one's, written in folder `cwd`.
+const transcript = (m, id, mtime, folder = "-srv-shop", cwd = "/srv/shop") =>
+  m.write(`.claude/projects/${folder}/${id}.jsonl`, claudeRecords(id, cwd), mtime);
 // What Sheepy is told of a pane: its transcript (locate), and the sessions running (discover).
 const told = (m, pane) => {
   const located = m.run("locate", String(pane));
@@ -438,7 +445,7 @@ test("a resumed Claude with no record: its transcript, from the id after --resum
   const own = transcript(m, CLAUDE.a, SINCE_START());
   transcript(m, CLAUDE.a, nowSeconds() - 7200, "-srv-old"); // an older copy, in another folder
   transcript(m, CLAUDE.b, BEFORE_START()); // another session in its folder, not written since it started
-  transcript(m, CLAUDE.c, nowSeconds(), "-srv-api"); // another session, written now, in another folder
+  transcript(m, CLAUDE.c, nowSeconds(), "-srv-api", "/srv/api"); // another session, written now, in another folder
   assert.deepEqual(told(m, 5000011), { located: own, sessions: [
     { agent: "claude", pid: 5000011, ancestors: [5000010, 1], cwd: "/srv/shop", session: CLAUDE.a, log: own, title: null, status: null, app: "herdr" },
   ] }, "the newest copy of its transcript; listed once; not the Claude that wasn't resumed, or one on no terminal");
@@ -453,12 +460,12 @@ test("a resumed Claude with no record: its transcript, from the id after --resum
   // A shell script named claude that runs Claude Code: located through it.
   const script = machine(t, [
     { pid: 5000001, ppid: 1, tty: "pts/1", comm: "-zsh" },
-    { pid: 5000002, ppid: 5000001, tty: "pts/1", comm: "claude", args: `/bin/bash /usr/local/bin/claude --resume ${CLAUDE.a}`, etime: "10:00" },
-    { pid: 5000003, ppid: 5000002, tty: "pts/1", comm: "claude", args: `/opt/claude/bin/claude --resume ${CLAUDE.a}`, etime: "10:00" },
+    { pid: 5000002, ppid: 5000001, tty: "pts/1", comm: "claude", args: `/bin/bash /usr/local/bin/claude --resume ${CLAUDE.a}`, etime: "10:00", cwd: "/srv/shop" },
+    { pid: 5000003, ppid: 5000002, tty: "pts/1", comm: "claude", args: `/opt/claude/bin/claude --resume ${CLAUDE.a}`, etime: "10:00", cwd: "/srv/shop" },
   ]);
   const scriptOwn = transcript(script, CLAUDE.a, SINCE_START());
   assert.deepEqual(told(script, 5000001), { located: scriptOwn, sessions: [
-    { agent: "claude", pid: 5000003, ancestors: [5000002, 5000001, 1], cwd: null, session: CLAUDE.a, log: scriptOwn, title: null, status: null, app: null },
+    { agent: "claude", pid: 5000003, ancestors: [5000002, 5000001, 1], cwd: "/srv/shop", session: CLAUDE.a, log: scriptOwn, title: null, status: null, app: null },
   ] }, "the script isn't Claude Code; the Claude it runs is");
 });
 
@@ -489,6 +496,55 @@ test("a new Claude whose prompt mentions --resume <id> isn't taken for that sess
   transcript(live, CLAUDE.a, SINCE_START());
   transcript(live, CLAUDE.b, SINCE_START()); // its own, begun in the same folder
   assert.deepEqual(told(live, 5000001), { located: null, sessions: [] }, "the session it names, running in the same folder");
+  const elsewhere = machine(t, claudeUnder(5000001, 5000002, args));
+  transcript(elsewhere, CLAUDE.a, SINCE_START(), "-srv-api", "/srv/api");
+  assert.deepEqual(told(elsewhere, 5000001), { located: null, sessions: [] },
+    "the session it names, running in another folder, before this one has written its own");
+});
+
+test("a resumed Claude with no record: its transcript only when Claude Code last wrote it in the process's own folder", (t) => {
+  // By real path: the transcript names the folder by a link to it.
+  const m = machine(t);
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  symlinkSync(project, join(m.root, "link"));
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`, { cwd: project })));
+  const own = transcript(m, CLAUDE.a, SINCE_START(), "-srv-shop", join(m.root, "link"));
+  assert.deepEqual(told(m, 5000001), { located: own, sessions: [
+    { agent: "claude", pid: 5000002, ancestors: [5000001, 1], cwd: project, session: CLAUDE.a, log: own, title: null, status: null, app: null },
+  ] }, "the same folder through a link");
+
+  // Its latest record with a folder decides, not an earlier one.
+  const cases = [
+    [claudeRecords(CLAUDE.a, "/srv/other", "/srv/shop"), true, "written elsewhere before, and here last"],
+    [claudeRecords(CLAUDE.a, "/srv/shop", "/srv/other"), false, "written here before, and elsewhere last"],
+    [claudeRecords(CLAUDE.a, "/srv/shop") + '{"type":"user","cwd":"/srv/ot', true, "written here last, then a record still being written"],
+  ];
+  for (const [records, isOwn, why] of cases) {
+    const moved = machine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`));
+    const log = moved.write(`.claude/projects/-srv-shop/${CLAUDE.a}.jsonl`, records, SINCE_START());
+    assert.equal(told(moved, 5000001).located, isOwn ? log : null, why);
+  }
+
+  // Only the end of the transcript is read (agents.py's TRANSCRIPT_TAIL, 3 MB): a
+  // folder said only before that is none.
+  const long = machine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`));
+  const progress = JSON.stringify({ type: "progress", data: "x".repeat(1000) }) + "\n";
+  long.write(`.claude/projects/-srv-shop/${CLAUDE.a}.jsonl`, claudeRecords(CLAUDE.a, "/srv/shop") + progress.repeat(3500), SINCE_START());
+  assert.deepEqual(told(long, 5000001), { located: null, sessions: [] }, "a folder only in the first 3.5 MB of records");
+});
+
+test("a resumed Claude with no record: none when its folder or its transcript's can't be read", (t) => {
+  const unknown = machine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`, { cwd: undefined }));
+  transcript(unknown, CLAUDE.a, SINCE_START());
+  assert.deepEqual(told(unknown, 5000001), { located: null, sessions: [] }, "the process's folder can't be read");
+  const unsaid = machine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`));
+  const unsaidRecords = '{"type":"user","cwd":7}\n{}\n["not a record"]\n{"type":"user","cwd":"/srv/sh';
+  unsaid.write(`.claude/projects/-srv-shop/${CLAUDE.a}.jsonl`, unsaidRecords, SINCE_START());
+  assert.deepEqual(told(unsaid, 5000001), { located: null, sessions: [] }, "no whole record in the transcript says its folder");
+  const neither = machine(t, claudeUnder(5000001, 5000002, `--resume ${CLAUDE.a}`, { cwd: undefined }));
+  neither.write(`.claude/projects/-srv-shop/${CLAUDE.a}.jsonl`, unsaidRecords, SINCE_START());
+  assert.deepEqual(told(neither, 5000001), { located: null, sessions: [] }, "neither can be read");
 });
 
 test("only the outermost agent under a pane counts: not a Claude a Codex or a Claude started", (t) => {
@@ -502,8 +558,8 @@ test("only the outermost agent under a pane counts: not a Claude a Codex or a Cl
     { pid: 5000013, ppid: 5000012, tty: "pts/1", comm: "claude", args: `claude -r ${CLAUDE.c}`, etime: "00:30", cwd: "/srv/shop" },
   ]);
   const rollout = m.write(`.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/api", "2026-12-17T10:00:00.000Z")));
-  transcript(m, CLAUDE.a, nowSeconds(), "-srv-api");
-  transcript(m, CLAUDE.b, nowSeconds(), "-srv-api-b");
+  transcript(m, CLAUDE.a, nowSeconds(), "-srv-api", "/srv/api");
+  transcript(m, CLAUDE.b, nowSeconds(), "-srv-api-b", "/srv/api");
   transcript(m, CLAUDE.c, nowSeconds(), "-srv-shop-c");
   assert.deepEqual(told(m, 5000001), { located: rollout, sessions: [
     { agent: "codex", pid: 5000003, ancestors: [5000002, 5000001, 1], cwd: "/srv/api", session: ID.a, log: rollout, title: null, status: null, app: null },
@@ -526,11 +582,11 @@ test("discover: a Claude's record claims it whatever its kind (Sheepy's own help
     ...claudeUnder(5000011, 5000012, `--resume ${CLAUDE.b}`),
     // A wrapper with no record above the recorded Claude it runs.
     ...claudeUnder(5000021, 5000022, `--resume ${CLAUDE.c}`),
-    { pid: 5000023, ppid: 5000022, tty: "pts/1", comm: "claude", args: `/home/me/.local/bin/claude --resume ${CLAUDE.c}`, etime: "10:00" },
+    { pid: 5000023, ppid: 5000022, tty: "pts/1", comm: "claude", args: `/home/me/.local/bin/claude --resume ${CLAUDE.c}`, etime: "10:00", cwd: "/srv/shop" },
     // A recorded Claude that isn't named claude (Node's), whose tool runs claude -r on its terminal.
     { pid: 5000031, ppid: 1, tty: "pts/4", comm: "-zsh" },
     { pid: 5000032, ppid: 5000031, tty: "pts/4", comm: "node", args: "node /usr/lib/node_modules/claude-code/cli.js" },
-    { pid: 5000033, ppid: 5000032, tty: "pts/4", comm: "claude", args: `claude -r ${CLAUDE.b}`, etime: "10:00" },
+    { pid: 5000033, ppid: 5000032, tty: "pts/4", comm: "claude", args: `claude -r ${CLAUDE.b}`, etime: "10:00", cwd: "/srv/shop" },
   ]);
   transcript(m, CLAUDE.a, SINCE_START());
   transcript(m, CLAUDE.b, SINCE_START(), "-srv-api");
