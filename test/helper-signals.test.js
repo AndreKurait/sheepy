@@ -9,7 +9,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, chmodSync, existsSync, openSync, closeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -70,7 +70,9 @@ for line in lines:
 // Codex's app-server: answers initialize and the thread, then plays a
 // script for each turn/start (or /compact, a turn of its own): lines out, a wait (ms), a gate, "answer"
 // (until Sheepy answers one of its requests), "interrupt" (until Sheepy asks
-// it to stop the turn) or "exit".
+// it to stop the turn), "exit", "reply" (its answer to the turn/start, there
+// rather than first) or "refuse" (an error answer instead; its words are REFUSED).
+const REFUSED = "refused by the stand-in";
 const CODEX = `#!/usr/bin/env python3
 import json, os, sys, time
 base = sys.argv[0]${GATE}
@@ -86,12 +88,19 @@ for line in lines:
     if m["method"] == "thread/start":
         out({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": {"id": "main", "path": "/tmp/rollout.jsonl"}, "model": "gpt"}})
     elif m["method"] in ("turn/start", "thread/compact/start"):
-        out({"jsonrpc": "2.0", "id": m["id"], "result": {"turn": {"id": "T1"}} if m["method"] == "turn/start" else {}})
-        for step in (scripts.pop(0) if scripts else []):
+        reply = {"jsonrpc": "2.0", "id": m["id"], "result": {"turn": {"id": "T1"}} if m["method"] == "turn/start" else {}}
+        script = scripts.pop(0) if scripts else []
+        if "reply" not in script and "refuse" not in script:
+            out(reply)
+        for step in script:
             if isinstance(step, (int, float)):
                 time.sleep(step / 1000)
             elif isinstance(step, str) and step.startswith("until:"):
                 gate(step)
+            elif step == "reply":
+                out(reply)
+            elif step == "refuse":
+                out({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32600, "message": "${REFUSED}"}})
             elif step == "answer":
                 for l in lines:
                     seen.write(l); seen.flush()
@@ -123,7 +132,9 @@ for line in lines:
 //       request id is looked up by its hash);
 //     "emit:<type>" or "emit:status:<state>": writing that event;
 //     "set:<state>": inside Helper.set, as it reads the state it changes
-//       (to <state>).
+//       (to <state>);
+//     "line:<code>": just before it runs the helper's line that is <code>
+//       (the whole line, without its indent).
 //   While held, it puts `write` in the inbox (and waits until it's taken),
 //   opens the stand-in's gate `open`, then waits up to a second for `until`
 //   from the other thread: "asked", "status:<state>", "exit" (events), or
@@ -214,6 +225,18 @@ def at(point):
     with open(program + ".held", "w") as fh:
         fh.write("met" if ok else "waited")
 
+if held.get("at", "").startswith("line:"):
+    code = held["at"][len("line:"):]
+    numbers = {n for n, text in enumerate(open(sa.__file__), 1) if text.strip() == code}
+    def line(frame, event, arg):
+        if event == "line" and frame.f_lineno in numbers:
+            at(held["at"])
+        return line
+    def tracing(frame, event, arg):
+        return line if frame.f_code.co_filename == sa.__file__ else None
+    threading.settrace(tracing)
+    sys.settrace(tracing)
+
 ask_text = sa.ask_text
 def held_text(*a):
     at("asking")
@@ -255,8 +278,14 @@ const state = (s) => sys("session_state_changed", { state: s });
 const tasks = (...types) => sys("background_tasks_changed", { tasks: types.map((task_type, i) => ({ task_id: `t${i}`, task_type, description: "x", start_time: 1000 + i })) });
 const said = (text) => ({ type: "assistant", message: { content: [{ type: "text", text }] } });
 const result = (more = {}) => ({ type: "result", subtype: "success", is_error: false, ...more });
+// A turn's end as an error, as a Stop ends it.
+const ede = (more = {}) => result({ subtype: "error_during_execution", is_error: true, ...more });
 const askOf = (id, tool_name, input, more = {}) => ({ type: "control_request", request_id: id, request: { subtype: "can_use_tool", tool_name, input, tool_use_id: "u1", ...more } });
 const note = (method, params) => ({ jsonrpc: "2.0", method, params });
+// Claude Code's session in every run: its log is in the run's own home, so the
+// helper finds it at once when Claude Code says `init`, as it does at each turn's start.
+const SESSION = "0412402d-2239-43de-b2a4-2e360538da88";
+const init = sys("init", { session_id: SESSION, model: "claude-test", permissionMode: "default" });
 
 /**
  * Runs the helper on a stand-in playing `scripts` (one per message), sends
@@ -275,13 +304,16 @@ async function run(agent, scripts, commands, { gap = 300, settle = 600, gates = 
   writeFileSync(program + ".script", JSON.stringify(scripts));
   chmodSync(program, 0o755);
   const home = join(dir, "agent");
+  const userHome = join(dir, "home");
+  mkdirSync(join(userHome, ".claude", "projects", "sheepy"), { recursive: true });
+  writeFileSync(join(userHome, ".claude", "projects", "sheepy", `${SESSION}.jsonl`), "");
   let argv = [HELPER, home, agent, dir, program];
   if (hold) {
     writeFileSync(join(dir, "hold.py"), HOLD);
     argv = [join(dir, "hold.py"), HELPER, JSON.stringify(hold), ...argv.slice(1)];
   }
   const err = openSync(join(dir, "helper.err"), "w");
-  const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", SHEEPY_SHELL_ENV: "0" } });
+  const p = spawn("python3", argv, { stdio: ["ignore", "ignore", err], env: { ...process.env, HOME: userHome, PYTHONDONTWRITEBYTECODE: "1", PYTHONUNBUFFERED: "1", SHEEPY_SHELL_ENV: "0" } });
   closeSync(err);
   const states = [];
   let last = "";
@@ -473,7 +505,6 @@ test("Claude Code: a turn that ends for an error when the person didn't stop it 
 });
 
 test("Claude Code: a Stop hides only its own turn's error_during_execution", async () => {
-  const ede = (more = {}) => result({ subtype: "error_during_execution", is_error: true, ...more });
   const working = (s) => s.state === "working";
   const pause = (s) => s.state === "idle" && s.turns === 1;
   const [unended, idleStop, after, other] = await Promise.all([
@@ -496,6 +527,65 @@ test("Claude Code: a Stop hides only its own turn's error_during_execution", asy
   assert.deepEqual(trail(idleStop.events), ["status idle", "status working", "status idle", "status working", "error API Error: 500", "status idle"], "a Stop while idle stops nothing");
   assert.deepEqual(trail(after.events), ["status idle", "status working", "status idle", "status working", "error API Error: 500", "status idle"], "one turn only");
   assert.deepEqual(trail(other.events), ["status idle", "status working", "error error_max_turns", "status idle"], "only error_during_execution");
+});
+
+// As recorded (bgagent): after a turn's result, a sub-agent still runs and
+// Claude Code says no idle, so the state reads working; once the sub-agent is
+// done, Claude Code starts a turn of its own with `init`, and no `running`.
+test("Claude Code: a Stop between turns, while a sub-agent runs, isn't a Stop of the turn it then starts itself: that turn's error shows, and it's new work", async () => {
+  // Here the sub-agent is said after the result, so the Stop comes after the turn's end.
+  const { states, events, requests } = await run("claude", [[
+    state("running"), init, said("started"), result(), tasks("local_agent"), "interrupt", gate("stopped"),
+    tasks(), init, said("agent done"), ede({ result: "API Error: 500" }), state("idle"),
+  ]], [send(), { c: "interrupt", when: (s) => s.background.includes("agent") }], { gates: { stopped: (s) => s.stopped } });
+  assert.deepEqual(settled(states.find((s) => s.stopped)), { ...idle(0), state: "working", background: ["agent"], stopped: true });
+  assert.deepEqual(trail(events), ["status idle", "status working", "error API Error: 500", "status idle"], "its own turn's error is shown");
+  assert.deepEqual(settled(states.at(-1)), idle(1), "not stopped: the person didn't stop that turn");
+  assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"]);
+});
+
+test("Claude Code: a Stop as its turn ends well is over with that turn: the next turn it starts itself shows its error, and isn't stopped", async () => {
+  const { states, events } = await run("claude", [[
+    state("running"), init, tasks("local_bash"), said("started"), "interrupt", result(), state("idle"), gate("pause"),
+    tasks(), state("running"), init, ede({ result: "API Error: 500" }), state("idle"),
+  ]], [send(), { c: "interrupt", when: (s) => s.state === "working" }], { gates: { pause: (s) => s.state === "idle" && s.turns === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.state === "idle" && s.turns === 1)), idle(1, { background: ["command"], stopped: true }));
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "error API Error: 500", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+// Not recorded: what Claude Code does with a question open when the person
+// stops it. It withdraws questions (control_cancel_request); here before its
+// turn's end, and after it.
+test("Claude Code: the person stopping it while a question is open: no error, and the question goes, before or after it's idle", async () => {
+  const waiting = (s) => s.state === "waiting";
+  const withdraw = { type: "control_cancel_request", request_id: "r1" };
+  const [before, after] = await Promise.all([
+    run("claude", [[state("running"), init, bash("r1", "make deploy"), "interrupt", withdraw, ede(), state("idle")]],
+      [send(), { c: "interrupt", when: waiting }]),
+    run("claude", [[state("running"), init, bash("r1", "make deploy"), "interrupt", ede(), state("idle"), gate("idle"), withdraw]],
+      [send(), { c: "interrupt", when: waiting }], { gates: { idle: (s) => s.state === "idle" && s.turns === 1 } }),
+  ]);
+  assert.deepEqual(trail(before.events), ["status idle", "status working", "ask r1", "status waiting", "asked r1 cancelled", "status working", "status idle"]);
+  assert.deepEqual(trail(after.events), ["status idle", "status working", "ask r1", "status waiting", "status idle", "asked r1 cancelled"]);
+  for (const [how, { states, requests }] of [["before", before], ["after", after]]) {
+    assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }), `${how}: idle, not working, once the question goes`);
+    assert.deepEqual(requests.filter((r) => r.type === "control_request").map((r) => r.request.subtype), ["initialize", "mcp_status", "interrupt"], how);
+  }
+});
+
+// HOLD stops the reader as it lists a new question; the person's message,
+// sent then, waits for that list, so it never says working over the question.
+test("Claude Code: a message sent as a question is being listed waits for the list", async () => {
+  const { states, events, requests, stderr, held } = await run("claude", [[
+    state("running"), init, bash("r1", "make deploy"), "answer", state("running"), said("deployed"), result(), state("idle"),
+  ]], [send(), { c: "answer", id: "r1", behavior: "allow", when: (s) => s.state === "waiting" }],
+  { hold: { hold: { at: "asking", thread: "reader", write: send("also"), until: "status:waiting" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "waited", "the list, then the message");
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask r1", "status waiting", "asked r1", "status working", "status idle"]);
+  assert.deepEqual(requests.filter((r) => r.type === "user").map((r) => r.message.content), ["go", "also"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1));
 });
 
 test("Claude Code: while a question is open it stays waiting, when it says it's running and when the person sends another message (not recorded)", async () => {
@@ -785,6 +875,196 @@ test("Codex: a message queued before the person stopped the turn is new work whe
   assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
   assert.deepEqual(settled(states.at(-1)), idle(2), "the queued message's turn isn't the stopped one");
   assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "go" }], [{ type: "text", text: "next" }]]);
+});
+
+// Codex's schema: an MCP server's question carries a turnId only "if
+// app-server could correlate one" (McpServerElicitationRequestParams).
+const elicitation = (id) => ask(id, "mcpServer/elicitation/request", { threadId: "main", turnId: null, serverName: "auth", mode: "url",
+  message: "Sign in to auth", url: "https://auth.example/sign-in", elicitationId: "e1", _meta: null });
+const answers = (requests) => requests.filter((r) => "result" in r && !("method" in r));
+
+test("Codex: a turn's end withdraws only the questions that turn asked; an MCP server's question with no turn stays answerable", async () => {
+  const { states, events, requests } = await run("codex", [[
+    turn("main", "T1"), approval(6, "make deploy"), elicitation(7), gate("both"), turn("main", "T1", "completed"), "answer",
+  ]], [send(), { c: "answer", id: 7, behavior: "allow", result: { action: "accept", content: null }, when: (s) => s.state === "waiting" && s.turns === 1 }],
+  { gates: { both: (s) => s.asks.length === 2 } });
+  assert.deepEqual(settled(states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 7, text: "Sign in to auth" }] },
+    "the turn's own approval went with it; the MCP server's question is still listed");
+  assert.deepEqual(trail(events), ["status idle", "status working", "ask 6", "status waiting", "ask 7", "asked 6 cancelled", "asked 7", "status idle"]);
+  assert.deepEqual(answers(requests), [{ jsonrpc: "2.0", id: 7, result: { action: "accept", content: null } }], "the person's answer reached it");
+  assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
+test("Codex: a sub-agent's turn end withdraws its questions too: idle once the main turn is over, working while it runs", async () => {
+  const waiting = (s) => s.state === "waiting";
+  const [afterMain, duringMain] = await Promise.all([
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("main", "T1", "completed"), gate("pause"),
+      turn("sub-1", "S1", "completed")]], [send()], { gates: { waiting, pause: (s) => s.turns === 1 } }),
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), subApproval(5, "make sub"), gate("waiting"), turn("sub-1", "S1", "completed"), gate("subDone"),
+      turn("main", "T1", "completed")]], [send()], { gates: { waiting, subDone: (s) => s.background.length === 0 && s.asks.length === 0 } }),
+  ]);
+  assert.deepEqual(settled(afterMain.states.find((s) => s.turns === 1)), { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] });
+  assert.deepEqual(trail(afterMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status idle"]);
+  assert.deepEqual(trail(duringMain.events), ["status idle", "status working", "ask 5", "status waiting", "asked 5 cancelled", "status working", "status idle"]);
+  for (const { states } of [afterMain, duringMain]) assert.deepEqual(settled(states.at(-1)), idle(1));
+});
+
+test("Codex: a refused turn says why and still waits while a sub-agent's question is listed; a refused /compact isn't working for good", async () => {
+  // Its name, said after the refusal, says the helper has read it.
+  const refused = ["refuse", note("thread/name/updated", { threadId: "main", threadName: "Refused" })];
+  const [message, compact] = await Promise.all([
+    run("codex", [[turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")], refused],
+      [send(), { ...send("again"), when: (s) => s.state === "waiting" }, { c: "answer", id: 5, behavior: "allow", when: (s) => s.title === "Refused" }]),
+    run("codex", [refused], [send("/compact")]),
+  ]);
+  assert.deepEqual(settled(message.states.find((s) => s.title === "Refused")),
+    { ...idle(1), state: "waiting", asks: [{ id: 5, text: "Wants to run make sub" }], background: ["agent"] }, "never idle while it lists a question");
+  assert.deepEqual(trail(message.events), ["status idle", "status working", "status idle", "ask 5", "status waiting", `error ${REFUSED}`, "asked 5", "status idle"]);
+  assert.deepEqual(settled(message.states.at(-1)), idle(1, { background: ["agent"] }));
+  assert.deepEqual(trail(compact.events), ["status idle", "status working", `error ${REFUSED}`, "status idle"]);
+  assert.deepEqual(settled(compact.states.at(-1)), idle(0));
+});
+
+test("Codex: a message sent before Codex has answered the last turn/start waits for that turn, and starts once it ends or is refused", async () => {
+  const gates = { queued: (s) => s.queued === 1 };
+  const second = { ...send("second"), when: (s) => s.state === "working" };
+  const [ended, refused] = await Promise.all([
+    run("codex", [[gate("queued"), "reply", turn("main", "T1"), turn("main", "T1", "completed")], [turn("main", "T2"), turn("main", "T2", "completed")]],
+      [send("first"), second], { gates }),
+    run("codex", [[gate("queued"), "refuse"], [turn("main", "T2"), turn("main", "T2", "completed")]], [send("first"), second], { gates }),
+  ]);
+  for (const [how, { states, requests }] of [["ended", ended], ["refused", refused]]) {
+    assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 }, `${how}: queued, not a second turn/start`);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]], how);
+  }
+  assert.deepEqual(trail(ended.events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(ended.states.at(-1)), idle(2));
+  assert.deepEqual(trail(refused.events), ["status idle", "status working", `error ${REFUSED}`, "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(refused.states.at(-1)), idle(1), "the refused turn isn't one of its turns");
+});
+
+test("Codex: a message sent before Codex has answered a queued message's turn/start waits for that turn too", async () => {
+  // Its names say where it is: "Busy" in the first turn, "Next" once it's asked for the second.
+  const { states, requests, events } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("second"), turn("main", "T1", "completed")],
+    [note("thread/name/updated", { threadId: "main", threadName: "Next" }), gate("third"), "reply", turn("main", "T2"), turn("main", "T2", "completed")],
+    [turn("main", "T3"), turn("main", "T3", "completed")],
+  ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }, { ...send("third"), when: (s) => s.title === "Next" }],
+  { gates: { second: (s) => s.queued === 1, third: (s) => s.title === "Next" && s.queued === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.title === "Next" && s.queued === 1) ?? {}), { ...idle(1), state: "working", queued: 1 });
+  assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input[0].text), ["first", "second", "third"]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(3));
+});
+
+// HOLD stops the commands thread as the turn ends: just before it queues the
+// person's message, or just before it writes how many are queued. The turn's
+// end then waits for it, and starts the message.
+test("Codex: a message sent just as a turn ends is never left queued", async () => {
+  const racing = (line) => run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("end"), turn("main", "T1", "completed")],
+    [turn("main", "T2"), turn("main", "T2", "completed")],
+  ], [send("first"), { ...send("second"), when: (s) => s.title === "Busy" }],
+  { hold: { hold: { at: `line:${line}`, thread: "main", open: "end", until: "status:idle" } } });
+  const [queueing, counting] = await Promise.all([racing("queue.append((text, images))"), racing("h.set(queued=len(queue))")]);
+  for (const [how, { states, events, requests, stderr, held }] of [["queueing", queueing], ["counting", counting]]) {
+    assert.equal(stderr, "", how);
+    assert.equal(held, "waited", `${how}: the message is queued and counted, then the turn ends`);
+    assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"], how);
+    assert.deepEqual(requests.filter((r) => r.method === "turn/start").map((r) => r.params.input), [[{ type: "text", text: "first" }], [{ type: "text", text: "second" }]], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+});
+
+test("Codex: answering a sub-agent's question while Codex has yet to answer the person's turn/start is working, not idle", async () => {
+  // Its name, said before it answers the turn/start, says the helper has asked for the turn.
+  const { states, events } = await run("codex", [
+    [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],
+    [note("thread/name/updated", { threadId: "main", threadName: "Starting" }), gate("answered"), "reply", turn("main", "T2"), turn("sub-1", "S1", "completed"), turn("main", "T2", "completed")],
+  ], [send(), { ...send("again"), when: (s) => s.state === "waiting" }, { c: "answer", id: 5, behavior: "allow", when: (s) => s.title === "Starting" }],
+  { gates: { answered: (s) => s.title === "Starting" && s.asks.length === 0 } });
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "ask 5", "status waiting", "asked 5", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+test("Codex: /compact while a sub-agent's question is listed still waits on the person", async () => {
+  const { states, events, requests } = await run("codex", [
+    [turn("main", "T1"), turn("sub-1", "S1"), turn("main", "T1", "completed"), subApproval(5, "make sub")],
+    [turn("main", "C1"), turn("main", "C1", "completed"), "answer", turn("sub-1", "S1", "completed")],
+  ], [send(), { ...send("/compact"), when: (s) => s.state === "waiting" }, { c: "answer", id: 5, behavior: "allow", when: (s) => s.turns === 2 }]);
+  assert.deepEqual(requests.filter((r) => r.method === "thread/compact/start").map((r) => r.params), [{ threadId: "main" }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "ask 5", "status waiting", "asked 5", "status idle"], "never working while it lists a question");
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+test("Codex: a Stop before Codex has answered the turn/start stops that turn once Codex names it, or leaves nothing behind when it's refused", async () => {
+  const stopped = { stopped: (s) => s.stopped };
+  const stop = { c: "interrupt", when: (s) => s.state === "working" };
+  const [answered, refused] = await Promise.all([
+    run("codex", [[gate("stopped"), "reply", turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")]], [send(), stop], { gates: stopped }),
+    // Its name, said in the next turn, says that turn runs; a Stop left over would stop it.
+    run("codex", [[gate("stopped"), "refuse"], [turn("main", "T2"), note("thread/name/updated", { threadId: "main", threadName: "Next" }), turn("main", "T2", "completed")]],
+      [send(), stop, { ...send("again"), when: (s) => s.state === "idle" && s.stopped }], { gates: stopped }),
+  ]);
+  assert.deepEqual(settled(answered.states.find((s) => s.stopped) ?? {}), { ...idle(0), state: "working", stopped: true }, "stopped as the person pressed Stop");
+  assert.deepEqual(answered.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
+  assert.deepEqual(trail(answered.events), ["status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(answered.states.at(-1)), idle(1, { stopped: true }));
+  assert.deepEqual(refused.requests.filter((r) => r.method === "turn/interrupt"), [], "the refused turn never started; the next isn't stopped");
+  assert.deepEqual(trail(refused.events), ["status idle", "status working", `error ${REFUSED}`, "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(refused.states.at(-1)), idle(1));
+});
+
+// HOLD stops the commands thread inside the Stop, once it has seen no turn
+// named and before it keeps the Stop, while Codex names the turn and then
+// says an error (the sign the reader has gone on). The naming waits for the
+// Stop, so the Stop still stops that turn.
+test("Codex: a Stop as Codex names the turn still stops it", async () => {
+  const { states, events, requests, stderr, held } = await run("codex", [
+    [gate("naming"), "reply", note("error", { error: { message: "named" }, willRetry: false }), turn("main", "T1"), "interrupt", turn("main", "T1", "interrupted")],
+  ], [send(), { c: "interrupt", when: (s) => s.state === "working" }],
+  { hold: { hold: { at: "line:stop_asked[0] = running is None and starting[0]", thread: "main", open: "naming", until: "error" } } });
+  assert.equal(stderr, "");
+  assert.equal(held, "waited", "Codex naming the turn waits for the Stop");
+  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "T1" }]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "error named", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }));
+});
+
+// The person also presses Stop before the compaction's turn has a name: it
+// stops that turn, and only that one.
+test("Codex: a message sent as /compact starts waits for the compaction's turn, as it would for any turn, even one that never says it started", async () => {
+  const compacting = (compaction) => run("codex", [[gate("queued"), ...compaction], [turn("main", "T2"), turn("main", "T2", "completed")]],
+    [send("/compact"), { ...send("next"), when: (s) => s.state === "working" }, { c: "interrupt", when: (s) => s.queued === 1 }],
+    { gates: { queued: (s) => s.queued === 1 && s.stopped } });
+  const [started, unsaid] = await Promise.all([compacting([turn("main", "C1"), turn("main", "C1", "completed")]), compacting([turn("main", "C1", "completed")])]);
+  for (const [how, { states, events, requests }] of [["started", started], ["unsaid", unsaid]]) {
+    assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 }, `${how}: queued, not a second turn`);
+    assert.deepEqual(requests.filter((r) => r.method === "thread/compact/start" || r.method === "turn/start").map((r) => r.method), ["thread/compact/start", "turn/start"], how);
+    assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"], how);
+    assert.deepEqual(settled(states.at(-1)), idle(2), how);
+  }
+  assert.deepEqual(started.requests.filter((r) => r.method === "turn/interrupt").map((r) => r.params), [{ threadId: "main", turnId: "C1" }], "the compaction is stopped once it's named");
+  assert.deepEqual(unsaid.requests.filter((r) => r.method === "turn/interrupt"), [], "a Stop for a turn that ended unnamed doesn't stop the next");
+});
+
+test("Codex: /compact sent while a turn runs waits for it, as a message would", async () => {
+  const { states, events, requests } = await run("codex", [
+    [turn("main", "T1"), note("thread/name/updated", { threadId: "main", threadName: "Busy" }), gate("queued"), turn("main", "T1", "completed")],
+    [turn("main", "C1"), turn("main", "C1", "completed")],
+  ], [send(), { ...send("/compact now"), when: (s) => s.title === "Busy" }], { gates: { queued: (s) => s.queued === 1 } });
+  assert.deepEqual(settled(states.find((s) => s.queued === 1) ?? {}), { ...idle(0), state: "working", queued: 1 });
+  assert.deepEqual(events.filter((e) => e.t === "queue").map((e) => e.texts), [["/compact"], []]);
+  assert.deepEqual(requests.filter((r) => r.method === "thread/compact/start" || r.method === "turn/start").map((r) => r.method), ["turn/start", "thread/compact/start"]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle", "status working", "status idle"]);
+  assert.deepEqual(settled(states.at(-1)), idle(2));
+});
+
+test("Codex: a turn it ends as interrupted is a stopped one, though no Stop came from here", async () => {
+  const { states, events, requests } = await run("codex", [[turn("main", "T1"), turn("main", "T1", "interrupted")]], [send()]);
+  assert.deepEqual(trail(events), ["status idle", "status working", "status idle"], "not an error");
+  assert.deepEqual(settled(states.at(-1)), idle(1, { stopped: true }));
+  assert.deepEqual(requests.filter((r) => r.method === "turn/interrupt"), []);
 });
 
 test("what a question is about, in a line, for any kind of question", async () => {
