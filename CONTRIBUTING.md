@@ -106,13 +106,15 @@ Code the measurement can't count fails too, named:
 - in the window, code its production build ships that isn't counted as the
   window's: a module imported from `scripts/`, `test/`, `src-tauri/` or
   outside the repository (by the app or by a Web Worker), a worker
-  (`?worker`, `?sharedworker`) of such a script, or one loaded as an asset
-  (`?url`, `new URL("...", import.meta.url)`), a file git doesn't list (a
+  (`?worker`, `?sharedworker`) of such a script, one inlined (`?inline`,
+  `?url&inline`), or one loaded as an asset (`?url`,
+  `new URL("...", import.meta.url)`), a file git doesn't list (a
   gitignored generated file, a submodule's), or a plugin's virtual module.
   `coverage.mjs` runs `vite build` without writing, and reads which
   modules it loaded, which files the assets it emits come from, and what
-  it copies from `public/`. `?raw` and `?inline` imports, assets that
-  aren't scripts, styles, images and the bundler's own helpers are fine;
+  it copies from `public/`. `?raw` imports, assets that aren't scripts,
+  styles (`?inline` of CSS too), images and the bundler's own helpers are
+  fine;
 - a script in `public/`, which the build copies as it is: third-party code
   comes in as an npm dependency (import it, or import it with `?url`), and
   the project's own goes in `src/`, with tests;
@@ -128,10 +130,14 @@ Code the measurement can't count fails too, named:
 - code Tauri bundles into the app as a resource or sidecar
   (`bundle.resources` or `bundle.externalBin` in any
   `src-tauri/tauri*.conf.json`, such as `tauri.macos.conf.json`, which a
-  Mac build merges in): a code file, or a folder or glob with code in it.
+  Mac build merges in): a code file, or a folder or glob with code in it,
+  as a resource; as a sidecar, a program Tauri bundles for it
+  (`<path>-<target triple>`, with or without `.exe`) that is a script (a
+  code extension or a `#!` line) or that git doesn't list, such as one the
+  build makes. A prebuilt binary, and a build script beside it, are fine.
   Embed such code with `include_str!` where a part counts it instead. A
-  Tauri config in another format (`Tauri.toml`, `.json5`) fails, since
-  the check reads JSON only;
+  Tauri config in another format (`Tauri.toml`, `Tauri.macos.toml`,
+  `.json5`) fails, since the check reads JSON only;
 - in Rust, another crate (a `path` or `workspace` key or a `[workspace]`
   table in any `Cargo.toml`; a `[lib]` or `[[bin]]` path inside
   `src-tauri/src` is fine, and its out-of-line test modules are test-only,
@@ -162,8 +168,11 @@ both `cfg(test)` and `cfg(not(test))`); an inner `#![cfg(test)]` file,
 which counts as production; escaped forms of the names vitest skips
 (`import.meta/**/.vitest`, `\u0076itest`); a quoted `"path" =` key in a
 `Cargo.toml`, or a `[patch]` in `.cargo/config.toml`; a page's script
-written in markup the scan misreads, or run from a `javascript:` URL; and
-code squeezed onto fewer lines (a `macro_rules!` body, one-line JS or
+written in markup the scan misreads, or run from a `javascript:` URL; a
+Tauri resource the build makes (missing from the checkout, so its contents
+can't be read), an HTML page bundled as a resource (not scanned for inline
+scripts), and `bundle.macOS.files` (not read); and code squeezed onto
+fewer lines (a `macro_rules!` body, one-line JS or
 Python), since the share is by line.
 
 ## Pull requests
