@@ -19,7 +19,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 /// The latest full picture from `herdr-core events` (terminals with their
-/// foreground program, labels and title; machines), for a window that opens
+/// foreground program, labels and title, and its `seq`), for a window that opens
 /// or reloads after it arrived. `ls --json` is only a summary.
 #[derive(Default)]
 struct Latest(Mutex<Option<Value>>);
@@ -5029,12 +5029,23 @@ mod tests {
 
     /// After a `missed` line, its fresh picture is the latest: kept, so a
     /// window opened later starts from it, and sent as a picture, so the
-    /// window showing now has it without waiting for the next refresh.
+    /// window showing now has it without waiting for the next refresh. The
+    /// lines after it (a heartbeat, a change) are sent as they come and
+    /// leave it the latest: neither carries a picture.
     #[tokio::test]
     async fn a_missed_lines_fresh_picture_is_kept_and_sent() {
         let change = title_event(13);
         let fresh = missed(20);
-        let _herdr = Herdr::new(&events(&[snapshot(), change.clone(), fresh.clone()]));
+        // As herdr-core sends one every 15 s (events.rs:298-299).
+        let heartbeat = json!({ "jsonrpc": "2.0", "method": "heartbeat", "params": { "seq": 20 } });
+        let later = title_event(21);
+        let _herdr = Herdr::new(&events(&[
+            snapshot(),
+            change.clone(),
+            fresh.clone(),
+            heartbeat.clone(),
+            later.clone(),
+        ]));
         let (app, terminals) = mock_app_hearing("terminals");
         follow_events(app.handle(), EVENTS_QUIET).await;
         let picture = fresh["params"].clone();
@@ -5045,6 +5056,8 @@ mod tests {
             picture,
             "the picture, not the notification"
         );
+        assert_eq!(heard(&terminals), heartbeat);
+        assert_eq!(heard(&terminals), later);
         assert_eq!(terminals.try_recv().ok(), None);
         assert_eq!(
             app.state::<Latest>().0.lock().unwrap().clone(),
