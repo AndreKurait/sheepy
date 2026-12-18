@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -51,15 +51,18 @@ test("only the schedule and Run workflow start a release: a pushed tag doesn't",
 
 // The version step's script, run as GitHub would on `ref`, in a scratch
 // repository of two commits. `latest` is the latest release's tag ("" for
-// none), put on the first commit, or on HEAD when `latestAtHead`; `base` is
+// none), put on the first commit, or on HEAD when `latestAtHead`, or on
+// neither when not `tagged`; `base` is
 // tauri.conf.json's version. Returns its exit code, its log and its outputs.
-function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0" } = {}) {
+function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0", tagged = true } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "sheepy-release-"));
   try {
     const bin = join(dir, "bin");
     mkdirSync(bin);
     // `gh release view --json tagName -q .tagName`: the latest release's tag, or a failure when there's none.
-    writeFileSync(join(bin, "gh"), latest ? `#!/bin/sh\necho ${latest}\n` : "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    // It records each question, so a test can tell a changed question from "no release yet".
+    const asked = '"$*" = "release view --repo o/r --json tagName -q .tagName"';
+    writeFileSync(join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${join(dir, "gh-calls")}"\n[ ${asked} ] || exit 2\n${latest ? `echo ${latest}` : "exit 1"}\n`, { mode: 0o755 });
     mkdirSync(join(dir, "src-tauri"));
     writeFileSync(join(dir, "src-tauri", "tauri.conf.json"), JSON.stringify({ version: base }));
     // No system or user git config, so the machine's settings can't change the result.
@@ -68,15 +71,16 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0" } 
     const commit = (m) => git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", m);
     git("init", "-q");
     commit("first");
-    if (latest && !latestAtHead) git("tag", latest);
+    if (latest && tagged && !latestAtHead) git("tag", latest);
     commit("second");
-    if (latest && latestAtHead) git("tag", latest);
+    if (latest && tagged && latestAtHead) git("tag", latest);
     const output = join(dir, "out");
     writeFileSync(output, "");
     const script = release.jobs.version.steps.find((s) => s.id === "v").run;
     const env = { ...gitEnv, PATH: `${bin}:${process.env.PATH}`, GITHUB_REF: ref, GITHUB_REPOSITORY: "o/r", GITHUB_OUTPUT: output };
     const r = spawnSync("bash", ["-c", script], { cwd: dir, env, encoding: "utf8" });
-    return { status: r.status, log: r.stdout + r.stderr, outputs: readFileSync(output, "utf8") };
+    const calls = existsSync(join(dir, "gh-calls")) ? readFileSync(join(dir, "gh-calls"), "utf8") : "";
+    return { status: r.status, log: r.stdout + r.stderr, outputs: readFileSync(output, "utf8"), calls };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -85,11 +89,12 @@ function versionStep(ref, { latest = "", latestAtHead = false, base = "0.3.0" } 
 const outputs = ({ tag, release, previous }) => `tag=${tag}\nversion=${tag.slice(1)}\nrelease=${release}\nprevious=${previous}\n`;
 
 test("a run started anywhere but main stops before it decides a version", () => {
-  for (const ref of ["refs/heads/feature", "refs/tags/v9.9.9", "refs/pull/1/merge"]) {
+  for (const ref of ["refs/heads/feature", "refs/tags/v9.9.9", "refs/pull/1/merge", "refs/heads/main-old", "refs/heads/feature/main", "refs/tags/main"]) {
     const r = versionStep(ref, { latest: "v0.2.8" });
     assert.equal(r.status, 1, ref);
     assert.match(r.log, new RegExp(`Releases are built from main only, not ${ref}\\.`));
     assert.equal(r.outputs, "", `${ref}: no tag or version is handed on`);
+    assert.equal(r.calls, "", `${ref}: it stops before asking GitHub anything`);
   }
 });
 
@@ -100,16 +105,18 @@ test("on main: the next version, or nothing when main hasn't changed since the l
     [{ latest: "v0.2.8", base: "0.2.0" }, { tag: "v0.2.9", release: true, previous: "v0.2.8" }, "main moved on: the latest's patch plus one"],
     [{ latest: "v0.2.8", base: "0.3.0" }, { tag: "v0.3.0", release: true, previous: "v0.2.8" }, "a newer configured version wins"],
     [{ latest: "v0.2.8", base: "0.2.8" }, { tag: "v0.2.9", release: true, previous: "v0.2.8" }, "the same configured version: patch plus one"],
+    [{ latest: "v0.2.8", base: "0.2.0", tagged: false }, { tag: "v0.2.9", release: true, previous: "v0.2.8" }, "the latest's tag isn't in the clone: main counts as changed"],
   ];
   for (const [given, want, why] of cases) {
     const r = versionStep("refs/heads/main", given);
     assert.equal(r.status, 0, `${why}: ${r.log}`);
     assert.equal(r.outputs, outputs(want), why);
+    assert.equal(r.calls, "release view --repo o/r --json tagName -q .tagName\n", `${why}: asks for the latest release, once`);
   }
 });
 
-test("runs elsewhere wait in their own line, not main's", () => {
-  assert.equal(release.concurrency.group, "release-${{ github.ref }}");
+test("main waits in the line older copies of the workflow use; other branches in their own", () => {
+  assert.equal(release.concurrency.group, "${{ github.ref == 'refs/heads/main' && 'release' || format('release-{0}', github.ref) }}");
   assert.equal(release.concurrency["cancel-in-progress"], false);
 });
 
