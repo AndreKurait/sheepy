@@ -1053,7 +1053,9 @@ con.commit()
     }
 
     /// A Codex running here as `codex …` with `args` after it (a stand-in:
-    /// python3 named codex, sleeping), ended when dropped.
+    /// python3 named codex, sleeping), ended when dropped. Its script has no
+    /// space: ps joins the words with spaces, and `-c`'s value is one word
+    /// to agents.py, as it is to Codex.
     struct Codex(std::process::Child);
 
     impl Codex {
@@ -1061,7 +1063,7 @@ con.commit()
             use std::os::unix::process::CommandExt;
             let child = crate::hc::fake::command("python3")
                 .arg0("codex")
-                .args(["-c", "import time; time.sleep(60)"])
+                .args(["-c", "__import__('time').sleep(60)"])
                 .args(args)
                 .spawn()
                 .unwrap();
