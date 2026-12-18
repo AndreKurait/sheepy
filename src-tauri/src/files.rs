@@ -456,7 +456,7 @@ mod tests {
     #[tokio::test]
     async fn the_script_for_another_machine_reads_the_same() {
         // READ, run by this computer's shell: what another machine would answer.
-        let dir = crate::hc::fake::Folder::new();
+        let dir = crate::hc::fake::Home::new();
         let f = dir.join("notes.txt");
         std::fs::write(&f, "first line\nsecond line\n".repeat(40)).unwrap();
         let path = f.to_str().unwrap();
@@ -590,7 +590,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_written_path_is_found_in_the_first_folder_that_has_it() {
-        let dir = crate::hc::fake::Folder::new();
+        let dir = crate::hc::fake::Home::new();
         let session = dir.join("session");
         let review = dir.join("review/src/Shop");
         let older = dir.join("older");
@@ -647,11 +647,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_folder_inside_a_repository_looks_through_the_whole_repository() {
-        let dir = crate::hc::fake::Folder::new();
+        let dir = crate::hc::fake::Home::new();
         let repo = dir.join("Shop");
         let deep = repo.join("crates/workflow/src/handlers");
         std::fs::create_dir_all(&deep).unwrap();
-        let ok = std::process::Command::new("git")
+        let ok = crate::hc::fake::command("git")
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()

@@ -291,8 +291,9 @@ pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hc::fake::command as local;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     /// Ended helpers' folders go (stopped, or silent an hour); a running
     /// one's stays, whatever its state says.
@@ -375,7 +376,7 @@ mod tests {
         ))
         .await;
         assert_eq!(start_of(&live), None, "{live}");
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
@@ -394,7 +395,7 @@ mod tests {
 
     #[test]
     fn ended_helpers_folders_are_cleared() {
-        let home = crate::hc::fake::Folder::new();
+        let home = hc::fake::Home::new();
         for (k, state) in [
             ("aaaa0001", "exited"),
             ("aaaa0002", "idle"),
@@ -404,9 +405,8 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
         }
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", CLEAN, "sh", "aaaa0003"])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aaaa0001");
@@ -461,7 +461,8 @@ mod tests {
     fn the_helper_writes_events_whatever_their_fields() {
         let dir = crate::hc::fake::Folder::new();
         let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
-        let out = Command::new("python3")
+        let _home = hc::fake::Home::new();
+        let out = local("python3")
             .args(["-c", call, HELPER, dir.to_str().unwrap()])
             .output()
             .unwrap();
@@ -534,25 +535,21 @@ mod tests {
     /// repository: Python run as it is mustn't import that folder's modules.
     #[test]
     fn the_helper_never_imports_the_session_folders_modules() {
-        let dir =
-            std::env::temp_dir().join(format!("sheepy-helper-isolated-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("json.py"),
+        let _home = hc::fake::Home::new();
+        let dir = hc::fake::Folder::new();
+        dir.write(
+            "json.py",
             "raise SystemExit(\"the folder's json.py ran\")\n",
-        )
-        .unwrap();
+        );
         let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
         // Python and its options up to `-c`, with other code to run.
         let code = argv.iter().position(|a| a == "-c").unwrap();
-        let out = Command::new(&argv[0])
+        let out = local(&argv[0])
             .args(&argv[1..=code])
             .arg("import json, sys; sys.stdout.write(json.dumps(sys.path[0]))")
             .current_dir(&dir)
             .output()
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(String::from_utf8_lossy(&out.stderr), "");
         assert!(out.status.success());
         let first: String = serde_json::from_slice(&out.stdout).unwrap();
@@ -581,10 +578,9 @@ mod tests {
     /// the inbox, and every state is listed with its key.
     #[test]
     fn the_inbox_and_states_scripts() {
-        let home = crate::hc::fake::Folder::new();
-        let mut child = Command::new("sh")
+        let home = hc::fake::Home::new();
+        let mut child = local("sh")
             .args(["-c", SEND, "sh", "abc12345", "000000000000001-000000"])
-            .env("HOME", home.path())
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -606,17 +602,12 @@ mod tests {
             "{\"state\":\n\"idle\"}",
         )
         .unwrap();
-        let out = Command::new("sh")
-            .args(["-c", STATES])
-            .env("HOME", home.path())
-            .output()
-            .unwrap();
+        let out = local("sh").args(["-c", STATES]).output().unwrap();
         let got = parse_states(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["state"], "idle");
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", ENSURE, "sh", "abc99999"])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         let path = String::from_utf8_lossy(&out.stdout).to_string();

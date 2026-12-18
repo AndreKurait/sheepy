@@ -49,12 +49,19 @@ pub fn program_allowed(path: &str) -> bool {
 /// A program to run on this computer, with the environment Sheepy has. In
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
 /// runs reaches the real home, shell or PATH.
+#[allow(clippy::disallowed_methods)] // The one place programs are made.
 pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut cmd = Command::new(program);
     #[cfg(test)]
-    cmd.env_clear().envs(fake::machine_env(&fake::home()));
-    cmd
+    return Command::from(fake::command(program));
+    #[cfg(not(test))]
+    Command::new(program)
+}
+
+/// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
+/// environment (see `fake`).
+#[allow(clippy::disallowed_methods)]
+pub fn core_command() -> Command {
+    Command::new(bin())
 }
 
 /// The test harness: a fake home and a herdr-core stand-in (see its docs).
@@ -119,7 +126,7 @@ impl CoreError {
 
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
-    let out = Command::new(bin())
+    let out = core_command()
         .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -206,7 +213,7 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
-    let mut child = Command::new(bin())
+    let mut child = core_command()
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -473,7 +480,7 @@ mod tests {
     /// only waiting to be reaped, within 5 s.
     async fn ends(pid: &str) -> bool {
         for _ in 0..50 {
-            let ps = std::process::Command::new("ps")
+            let ps = fake::command("ps")
                 .args(["-o", "stat=", "-p", pid])
                 .output()
                 .unwrap();

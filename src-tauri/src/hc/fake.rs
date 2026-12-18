@@ -12,12 +12,19 @@
 //!   reads it.
 //! - Every program Sheepy runs on this computer (`hc::exec(None, ..)`,
 //!   `hc::sh(None, ..)`, anything made with `hc::local_command`, so
-//!   `find_program`'s login shell, `setup::status`, agentd's inbox) runs
-//!   with exactly `HOME=<home>`, `SHELL=/bin/sh`, `TMPDIR=<home>/.tmp` and
-//!   `PATH=<home>/bin:/usr/bin:/bin:/usr/sbin:/sbin` (no `~/.local/bin`),
-//!   and nothing else of the test's environment. Scripts' `"$HOME"/.sheepy/…`
-//!   land in the fake home; a program put in `<home>/bin` is found first; a
-//!   login shell (`/bin/sh -l`) reads `<home>/.profile`.
+//!   `find_program`'s login shell, `setup::status`, agentd's inbox), and
+//!   every one a test starts itself with `fake::command`, runs with exactly
+//!   `HOME=<home>`, `SHELL=<home>/.harness/login-sh`, `TMPDIR=<home>/.tmp`,
+//!   `PATH=<home>/.harness/bin:<home>/bin:/usr/bin:/bin:/usr/sbin:/sbin` (no
+//!   `~/.local/bin`) and `SHEEPY_TEST_PROCESS=<the test's pid>`, and nothing
+//!   else of the test's environment. Scripts' `"$HOME"/.sheepy/…` land in
+//!   the fake home; a program put in `<home>/bin` is found first.
+//! - That `SHELL` is a login shell that reads `<home>/.profile` and never
+//!   the system's `/etc/profile`; `.harness/bin` holds a `ps` that lists
+//!   only the test's own processes (so nothing can find, or `kill`, any
+//!   other) and an `ssh` that reads only `<home>/.ssh/config`. A program
+//!   Sheepy finds outside a test's folder (`find_program`) counts as not
+//!   found, so no test runs a real `claude` or `codex`.
 //! - Downloads come from `file://<home>/downloads/<name>`, never the
 //!   internet: `herdr-core-install.sh` (herdr-core's installer, run with
 //!   `sh`), `encontra/` (a release: `encontra-<target>.tar.gz` and its
@@ -80,9 +87,16 @@
 //! - Only the crate's own unit tests (`cargo test` of the library) have the
 //!   harness: an integration test (`tests/`), doc test, example or a test
 //!   in `main.rs` would link the real `hc::bin()` and home. There are none.
-//! - Not isolated: what a program finds without `HOME` (`ssh` reads the
-//!   account's own `~/.ssh` from the password database), and
-//!   `std::process::Command`s a test makes itself.
+//! - A test starts its own programs with `fake::command`, never
+//!   `Command::new`, which would hand them the developer's whole
+//!   environment.
+//! - Not isolated: what a program finds without `HOME` other than ssh's
+//!   config (the account's own `~/.ssh` keys and known hosts, from the
+//!   password database), and a program run by absolute path.
+
+// The harness is where test programs are made: its own tools (`cp`, the
+// stand-in) and, in its tests, the system's `ps` and `kill` on purpose.
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
@@ -115,13 +129,16 @@ pub(super) fn bin() -> PathBuf {
 }
 
 /// The whole environment of a program run on a test machine whose home is
-/// `home`.
+/// `home`. A home that isn't there (`NO_HOME`) has no harness `ps` to put
+/// first, so its PATH has no system folders either: nothing is found on it.
 pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
     let mut path = home.join(HARNESS_BIN).into_os_string();
     path.push(":");
     path.push(home.join("bin"));
-    path.push(":");
-    path.push(SYSTEM_PATH);
+    if home.join(HARNESS_BIN).is_dir() {
+        path.push(":");
+        path.push(SYSTEM_PATH);
+    }
     [
         ("HOME", home.into()),
         ("SHELL", home.join(LOGIN_SHELL).into()),
@@ -129,6 +146,15 @@ pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
         ("PATH", path),
         (TEST_PROCESS, std::process::id().to_string().into()),
     ]
+}
+
+/// A program to run on this computer as Sheepy runs one in tests: with only
+/// the fake home's environment (`machine_env(home())`). For the programs a
+/// test starts itself; `hc::local_command` is this, for tokio.
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    cmd.env_clear().envs(machine_env(&home()));
+    cmd
 }
 
 /// Where in a test machine's home the harness keeps its own programs,
@@ -910,6 +936,18 @@ mod tests {
             download("sheepy-install.sh"),
             "file:///dev/null/no-fake-home-on-this-thread/downloads/sheepy-install.sh"
         );
+    }
+
+    /// Without a home there's no harness `ps` either, so a program Sheepy
+    /// runs here finds nothing on PATH: not the system's `ps` (which lists
+    /// every process) nor anything else.
+    #[tokio::test]
+    async fn without_a_home_programs_find_nothing_to_run() {
+        let err = crate::hc::sh(None, "true", &[], 5).await.unwrap_err();
+        assert_eq!(err, "can't run sh: Not a directory (os error 20)");
+        let argv = ["/bin/sh", "-c", "ps -e -o pid="].map(String::from);
+        let out = crate::hc::exec(None, &argv, 5).await.unwrap();
+        assert_eq!((out.code, out.stdout.as_str()), (127, ""), "{}", out.stderr);
     }
 
     #[tokio::test]

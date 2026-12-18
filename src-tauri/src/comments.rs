@@ -259,30 +259,29 @@ mod tests {
         );
     }
 
-    /// APPEND, run by this computer's shell with a stand-in home: what
-    /// another machine would do.
-    fn run_script(home: &Path, name: &str, lines: &str) -> std::process::Output {
-        std::process::Command::new("sh")
+    /// APPEND, run by this computer's shell in the fake home: what another
+    /// machine would do.
+    fn run_script(name: &str, lines: &str) -> std::process::Output {
+        crate::hc::fake::command("sh")
             .args(["-c", APPEND, "sh", name, lines])
-            .env("HOME", home)
             .output()
             .unwrap()
     }
 
     #[test]
     fn the_script_for_another_machine_appends_the_same() {
-        let home = crate::hc::fake::Folder::new();
+        let home = crate::hc::fake::Home::new();
         let name = "00000000000000cc.jsonl";
         // Quotes, $(…) and backticks in a comment are only its words.
         let odd = "{\"text\":\"it's $(touch pwned) `id` \\\"x\\\"\"}\n";
-        let out = run_script(&home, name, odd);
+        let out = run_script(name, odd);
         assert!(out.status.success(), "{out:?}");
         let path = home.join(".sheepy/comments").join(name);
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             path.to_str().unwrap()
         );
-        run_script(&home, name, "{\"a\":2}\n");
+        run_script(name, "{\"a\":2}\n");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("{odd}{{\"a\":2}}\n")
@@ -294,7 +293,7 @@ mod tests {
         std::fs::write(&target, "keep\n").unwrap();
         let link = "00000000000000dd.jsonl";
         std::os::unix::fs::symlink(&target, home.join(".sheepy/comments").join(link)).unwrap();
-        let out = run_script(&home, link, "{}\n");
+        let out = run_script(link, "{}\n");
         assert_eq!(out.status.code(), Some(4));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep\n");
     }

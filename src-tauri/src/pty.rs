@@ -307,7 +307,8 @@ mod tests {
 
     #[test]
     fn a_shell_quoted_word_stays_one_word() {
-        let out = std::process::Command::new("sh")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("sh")
             .args([
                 "-c",
                 &format!("printf %s {}", shell_quote("a 'b' $HOME; `x`")),
@@ -337,8 +338,13 @@ mod tests {
     /// its output comes back, what's written reaches it.
     #[test]
     fn a_pty_carries_both_ways() {
+        let home = crate::hc::fake::Home::new();
         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
         let mut cmd = CommandBuilder::new("sh");
+        cmd.env_clear();
+        for (k, v) in crate::hc::fake::machine_env(&home) {
+            cmd.env(k, v);
+        }
         cmd.args(["-c", "read line; echo got:$line"]);
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);

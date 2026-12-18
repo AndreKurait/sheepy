@@ -218,7 +218,7 @@ mod tests {
         };
         std::fs::write(dir.join("encontra"), "#!/bin/sh\necho fake\n").unwrap();
         let tgz = dir.join(format!("encontra-{target}.tar.gz"));
-        let made = std::process::Command::new("tar")
+        let made = hc::fake::command("tar")
             .args([
                 "-czf",
                 tgz.to_str().unwrap(),
@@ -241,7 +241,7 @@ mod tests {
         assert!(!home.join(".local/bin/encontra").exists());
 
         // With the right checksum it installs.
-        let sum = std::process::Command::new("shasum")
+        let sum = hc::fake::command("shasum")
             .args(["-a", "256", tgz.to_str().unwrap()])
             .output()
             .unwrap();

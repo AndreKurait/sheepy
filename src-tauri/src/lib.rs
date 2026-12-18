@@ -30,7 +30,7 @@ struct Latest(Mutex<Option<Value>>);
 fn watch_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let child = tokio::process::Command::new(hc::bin())
+            let child = hc::core_command()
                 .args(["events", "--json"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -69,7 +69,7 @@ fn watch_terminals(app: AppHandle) {
 /// The first picture a fresh `herdr-core events` sends: everything it knows
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
-    let mut child = tokio::process::Command::new(hc::bin())
+    let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -2199,8 +2199,9 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_what_the_process_started_too() {
+        let _home = hc::fake::Home::new();
         // A launcher (sh) whose real program (sleep) runs below it.
-        let mut child = tokio::process::Command::new("sh")
+        let mut child = hc::local_command("sh")
             .args(["-c", "sleep 30 & echo $! ; wait"])
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2267,10 +2268,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let _home = hc::fake::Home::new();
+        let mut child = hc::local_command("sleep").arg("30").spawn().unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
@@ -2332,7 +2331,7 @@ mod tests {
         // Not executable yet: it must not be taken for the program.
         std::fs::write(&exe, "").unwrap();
         let run = |path: &str| {
-            let out = std::process::Command::new("/bin/sh")
+            let out = hc::fake::command("/bin/sh")
                 .arg("-c")
                 .arg(PROGRAM_LOOK)
                 .arg("sh")
@@ -2718,7 +2717,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
                 bin.display()
             ),
         );
-        let out = std::process::Command::new("/bin/sh")
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")
@@ -2750,7 +2749,7 @@ echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list
                 bin.display()
             ),
         );
-        let out = std::process::Command::new("/bin/sh")
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")

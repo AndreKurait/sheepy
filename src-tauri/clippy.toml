@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "use hc::local_command (or hc::fake::command in a test): in tests it runs with the fake home's environment, never the developer's" },
+    { path = "tokio::process::Command::new", reason = "use hc::local_command: in tests it runs with the fake home's environment, never the developer's" },
+]
