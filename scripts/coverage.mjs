@@ -15,7 +15,7 @@ import astV8ToIstanbul from "ast-v8-to-istanbul";
 import { parseAstAsync } from "vitest/node";
 
 /** The least share of lines the tests must run, in percent, for each part. */
-export const FLOORS = { window: 80, helper: 80, rust: 80 };
+export const FLOORS = { window: 90, helper: 90, rust: 90 };
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SRC = join(ROOT, "src") + "/";

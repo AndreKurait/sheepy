@@ -46,7 +46,7 @@ unit tests only, so add Rust tests there, not in `src-tauri/tests/`.
 CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.
 
-CI also holds each part to at least 80% of its lines run by the tests, and
+CI also holds each part to at least 90% of its lines run by the tests, and
 fails below it: the window (`src/`), the helper's Python
 (`src-tauri/src/*.py`) and the Rust side (`src-tauri/src/`). Check a
 change's tests with:

@@ -9,8 +9,8 @@ const file = (statements) => ({
   s: Object.fromEntries(statements.map(([, count], i) => [i, count])),
 });
 
-test("every part is held to at least 80% of its lines: the window, the helper's Python and the Rust side", () => {
-  assert.deepEqual(FLOORS, { window: 80, helper: 80, rust: 80 });
+test("every part is held to at least 90% of its lines: the window, the helper's Python and the Rust side", () => {
+  assert.deepEqual(FLOORS, { window: 90, helper: 90, rust: 90 });
 });
 
 test("a line is tested when any statement on it ran", () => {
