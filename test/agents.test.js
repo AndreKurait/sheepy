@@ -91,7 +91,7 @@ const turnContext = (timestamp, model, effort, collaborationEffort) => ({
   payload: { cwd: "/srv/shop", approval_policy: "on-request", model, effort, summary: "auto",
     collaboration_mode: { mode: "default", settings: { model, reasoning_effort: collaborationEffort } } },
 });
-const ID = { a: "01a23855-5da6-7f80-8d85-de4997dc944b", b: "01a23855-5da6-7f80-8d85-de4997dc944c", c: "01a23855-5da6-7f80-8d85-de4997dc944d" };
+const ID = { a: "01a23855-5da6-7f80-8d85-de4997dc944b", b: "01a23855-5da6-7f80-8d85-de4997dc944c", c: "01a23855-5da6-7f80-8d85-de4997dc944d", d: "01a23855-5da6-7f80-8d85-de4997dc944e" };
 const iso = (ms) => new Date(ms).toISOString();
 const SECOND = 1000;
 const HOUR = 3600 * SECOND;
@@ -106,31 +106,35 @@ const codexUnder = (shell, codex, args, more = {}) => [
 
 test("locate: a resumed Codex's log is the newest one with the id on its command line", (t) => {
   const m = machine(t, codexUnder(5000001, 5000003, `resume ${ID.a}`));
-  const older = m.write(`.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/shop", iso(Date.now()))), Date.now() / 1000 - 7200);
-  const newer = m.write(`.codex/sessions/2026/12/02/rollout-2026-12-02T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/shop", iso(Date.now()))), Date.now() / 1000 - 60);
+  // The one written last, whatever its name says: here the first one, written to again.
+  const newer = m.write(`.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/shop", iso(Date.now()))), Date.now() / 1000 - 60);
+  const older = m.write(`.codex/sessions/2026/12/02/rollout-2026-12-02T10-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/shop", iso(Date.now()))), Date.now() / 1000 - 7200);
   m.write(`.codex/sessions/2026/12/03/rollout-2026-12-03T10-00-00-${ID.b}.jsonl`, lines(sessionMeta(ID.b, "/srv/shop", iso(Date.now()))));
   assert.notEqual(older, newer);
   assert.deepEqual(m.run("locate", "5000001"), { code: 0, out: newer + "\n" }, "from the terminal's shell, two levels down");
 });
 
 test("locate: a new Codex's log is the one in its folder that began closest to when it did", (t) => {
-  const now = Date.now();
-  const began = now - 300 * SECOND; // ps says it has run for 5 minutes
-  const m = machine(t);
-  const project = join(m.root, "shop");
-  mkdirSync(project);
-  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(codexUnder(5000001, 5000003, "", { etime: "05:00", cwd: project })));
-  const day = ".codex/sessions/2026/12/17";
-  const best = m.write(`${day}/rollout-best-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(began + 5 * SECOND))));
-  m.write(`${day}/rollout-later-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(began + 90 * SECOND))));
-  m.write(`${day}/rollout-earlier-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(began - 30 * SECOND))));
-  m.write(`${day}/rollout-elsewhere-${ID.c}.jsonl`, lines(sessionMeta(ID.c, join(m.root, "other"), iso(began))));
-  m.write(`${day}/rollout-before-${ID.c}.jsonl`, lines(sessionMeta(ID.c, project, iso(began - HOUR))));
-  m.write(`${day}/rollout-untouched-${ID.c}.jsonl`, lines(sessionMeta(ID.c, project, iso(began))), (began - HOUR) / 1000);
-  m.write(`${day}/rollout-no-meta-${ID.c}.jsonl`, lines(turnContext(iso(began), "gpt-5.5", "low", "low")));
-  m.write(`${day}/rollout-empty-${ID.c}.jsonl`, "");
-  assert.deepEqual(m.run("locate", "5000001"), { code: 0, out: best + "\n" },
-    "not one begun earlier or later in its time, one from another folder, one begun an hour before, one not written to since, or one without a session's first line");
+  // Three logs begun in its time, 5 s after it, 90 s after and 30 s before. A folder lists
+  // its files in no set order, so the closest is put in each of the three files in turn.
+  const offsets = [5, 90, -30];
+  for (const turn of [0, 1, 2]) {
+    const began = Date.now() - 300 * SECOND; // ps says it has run for 5 minutes
+    const m = machine(t);
+    const project = join(m.root, "shop");
+    mkdirSync(project);
+    writeFileSync(join(m.bin, "procs.json"), JSON.stringify(codexUnder(5000001, 5000003, "", { etime: "05:00", cwd: project })));
+    const day = ".codex/sessions/2026/12/17";
+    const logs = [ID.a, ID.b, ID.c].map((id, i) =>
+      m.write(`${day}/rollout-${id}.jsonl`, lines(sessionMeta(id, project, iso(began + offsets[(i + turn) % 3] * SECOND)))));
+    m.write(`${day}/rollout-elsewhere.jsonl`, lines(sessionMeta(ID.d, join(m.root, "other"), iso(began))));
+    m.write(`${day}/rollout-before.jsonl`, lines(sessionMeta(ID.d, project, iso(began - HOUR))));
+    m.write(`${day}/rollout-untouched.jsonl`, lines(sessionMeta(ID.d, project, iso(began))), (began - HOUR) / 1000);
+    m.write(`${day}/rollout-no-meta.jsonl`, lines(turnContext(iso(began), "gpt-5.5", "low", "low")));
+    m.write(`${day}/rollout-empty.jsonl`, "");
+    assert.deepEqual(m.run("locate", "5000001"), { code: 0, out: logs[(3 - turn) % 3] + "\n" },
+      `turn ${turn}: not one begun earlier or later in its time, one from another folder, one begun an hour before, one not written to since, or one without a session's first line`);
+  }
 });
 
 test("locate: a log begun over a minute before the Codex, or over ten minutes after, isn't its own", (t) => {
@@ -143,6 +147,19 @@ test("locate: a log begun over a minute before the Codex, or over ten minutes af
     m.write(`.codex/sessions/2026/12/17/rollout-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(began + offset * SECOND))));
     assert.deepEqual(m.run("locate", "5000001"), { code: 1, out: "" }, note);
   }
+});
+
+test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a resumed one", (t) => {
+  // codex "resume 2026-12-17 handoff": ps shows the prompt without its quotes. Only an id
+  // (Codex's are UUIDs) after "resume" means a resumed session, not a date in a log's name.
+  const began = Date.now() - 300 * SECOND;
+  const m = machine(t);
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(codexUnder(5000001, 5000003, "resume 2026-12-17 handoff", { etime: "05:00", cwd: project })));
+  m.write(`.codex/sessions/2026/12/17/rollout-2026-12-17T09-00-00-${ID.a}.jsonl`, lines(sessionMeta(ID.a, join(m.root, "other"), iso(began - HOUR))));
+  const own = m.write(`.codex/sessions/2026/12/18/rollout-2026-12-18T10-00-00-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(began + 2 * SECOND))));
+  assert.deepEqual(m.run("locate", "5000001"), { code: 0, out: own + "\n" }, "its own log, not the one with the date in its name");
 });
 
 test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t) => {
@@ -158,7 +175,14 @@ test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t)
 });
 
 test("locate: nothing, and exit 1, without a Codex under the process or before its log is written", (t) => {
-  const m = machine(t, [{ pid: 5000001, ppid: 1, comm: "-zsh" }, { pid: 5000002, ppid: 5000001, comm: "vim", args: "vim codex.md" }, ...codexUnder(5000010, 5000012, `resume ${ID.a}`)]);
+  const m = machine(t);
+  const project = join(m.root, "shop");
+  mkdirSync(project);
+  // An editor on a file named for Codex, opened when a Codex log in its folder began.
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify([
+    { pid: 5000001, ppid: 1, comm: "-zsh" }, { pid: 5000002, ppid: 5000001, comm: "vim", args: "vim codex.md", etime: "05:00", cwd: project },
+    ...codexUnder(5000010, 5000012, `resume ${ID.a}`)]));
+  m.write(`.codex/sessions/2026/12/17/rollout-${ID.b}.jsonl`, lines(sessionMeta(ID.b, project, iso(Date.now() - 300 * SECOND))));
   assert.deepEqual(m.run("locate", "5000001"), { code: 1, out: "" }, "no Codex there");
   assert.deepEqual(m.run("locate", "5000010"), { code: 1, out: "" }, "a resumed Codex whose log isn't there");
   assert.deepEqual(m.run("locate", "5009999"), { code: 1, out: "" }, "no such process");
@@ -166,7 +190,10 @@ test("locate: nothing, and exit 1, without a Codex under the process or before i
 });
 
 test("models: each Codex's model and effort from its latest turn, the collaboration mode's effort when the turn has none", (t) => {
-  const m = machine(t, [...codexUnder(5000001, 5000003, `resume ${ID.a}`), ...codexUnder(5000011, 5000013, `resume ${ID.b}`), { pid: 5000021, ppid: 1, comm: "-zsh" }]);
+  // The second as Codex's older npm package ran it: bin/codex-<target>.
+  const older = codexUnder(5000011, 5000013, `resume ${ID.b}`).map((p) => (p.pid === 5000013 ? { ...p, comm: "codex-aarch64-apple-darwin",
+    args: `/opt/homebrew/lib/node_modules/@openai/codex/bin/codex-aarch64-apple-darwin resume ${ID.b}` } : p));
+  const m = machine(t, [...codexUnder(5000001, 5000003, `resume ${ID.a}`), ...older, { pid: 5000021, ppid: 1, comm: "-zsh" }]);
   m.write(`.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`, lines(
     sessionMeta(ID.a, "/srv/shop", "2026-12-17T10:00:00.000Z"),
     turnContext("2026-12-17T10:00:01.000Z", "gpt-5.4", "low", "low"),
@@ -204,6 +231,12 @@ test("discover: every interactive Claude Code and outermost terminal Codex runni
     { pid: 5000304, ppid: 5000303, tty: "ttys003", comm: "codex", args: "codex exec --json review" },
     { pid: 5000400, ppid: 1, tty: "??", comm: "codex", args: "codex app-server" },
     { pid: 5000401, ppid: 1, tty: "?", comm: "codex", args: "codex app-server" }, // Linux's "no terminal"
+    // Claude Code in VS Code's extension over Remote-SSH: on the remote host it runs under
+    // VS Code's server (node), started by sshd; it says it's the extension.
+    { pid: 5000210, ppid: 1, comm: "sshd" },
+    { pid: 5000211, ppid: 5000210, comm: "bash" },
+    { pid: 5000212, ppid: 5000211, comm: "node" },
+    { pid: 5000213, ppid: 5000212, comm: "claude" },
     // Claude Code in an attached GNU screen in iTerm2: the nearest app is the one it runs in.
     { pid: 5000500, ppid: 1, comm: "/Applications/iTerm.app/Contents/MacOS/iTerm2" },
     { pid: 5000501, ppid: 5000500, tty: "ttys005", comm: "-zsh" },
@@ -219,6 +252,7 @@ test("discover: every interactive Claude Code and outermost terminal Codex runni
   const record = (pid, sessionId, more) => JSON.stringify({ pid, sessionId, cwd: "/srv/shop", startedAt: 1797540000000, kind: "interactive", entrypoint: "cli", version: "2.1.0", status: "busy", ...more });
   m.write(".claude/sessions/5000102.json", record(5000102, "s-tmux", { name: "Fix checkout", status: "waiting" }));
   m.write(".claude/sessions/5000201.json", record(5000201, "s-code", { entrypoint: "claude-vscode", status: "idle" }));
+  m.write(".claude/sessions/5000213.json", record(5000213, "s-remote", { entrypoint: "claude-vscode", status: "idle" }));
   m.write(".claude/sessions/5000505.json", record(5000505, "s-screen", {}));
   // agents.py lists only "interactive" records (the only kind on this host's; the other kinds' names unverified).
   m.write(".claude/sessions/5000600.json", record(5000600, "s-other", { kind: "background" }));
@@ -236,6 +270,7 @@ test("discover: every interactive Claude Code and outermost terminal Codex runni
   assert.deepEqual(byPid(JSON.parse(out).sessions), [
     { agent: "claude", pid: 5000102, ancestors: [5000101, 5000100, 1], cwd: "/srv/shop", session: "s-tmux", log: tmuxLog, title: "Fix checkout", status: "waiting", app: "tmux" },
     { agent: "claude", pid: 5000201, ancestors: [5000200, 1], cwd: "/srv/shop", session: "s-code", log: null, title: null, status: "idle", app: "VS Code" },
+    { agent: "claude", pid: 5000213, ancestors: [5000212, 5000211, 5000210, 1], cwd: "/srv/shop", session: "s-remote", log: null, title: null, status: "idle", app: "VS Code" },
     { agent: "codex", pid: 5000303, ancestors: [5000302, 5000301, 5000300, 1], cwd: "/srv/api", session: ID.a, log: join(m.home, `.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`), title: "Speed up the API tests", status: null, app: "iTerm" },
     { agent: "claude", pid: 5000505, ancestors: [5000504, 5000503, 5000502, 5000501, 5000500, 1], cwd: "/srv/shop", session: "s-screen", log: null, title: null, status: "busy", app: "screen" },
   ], "the newest copy of a log; not a session that ended, one of another kind, a record being written, the Codex another started, or one with no terminal");
@@ -268,10 +303,10 @@ con.commit()`;
 test("codex-tasks: Codex's own list, newest first, with the running ones live", (t) => {
   const m = machine(t, codexUnder(5000001, 5000003, `resume ${ID.a}`));
   m.write(`.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/api", "2026-12-17T10:00:00.000Z")));
-  codexDatabase(join(m.home, ".codex/state_4.sqlite"), [[ID.c, "/r/stale.jsonl", 900, 900000, 900000, "cli", "/srv/x", "From an older database", null, 0, "x", "m", null]]);
-  codexDatabase(join(m.home, ".codex/state_5.sqlite"), [
+  codexDatabase(join(m.home, ".codex/state_9.sqlite"), [[ID.c, "/r/stale.jsonl", 900, 900000, 900000, "cli", "/srv/x", "From an older database", null, 0, "x", "m", null]]);
+  codexDatabase(join(m.home, ".codex/state_10.sqlite"), [
     [ID.a, "/r/a.jsonl", 300, 300000, 300500, "cli", "/srv/api", "Ignored title", "Speed up the API tests", 0, "make them fast", "gpt-5.5", "high"],
-    [ID.b, "/r/b.jsonl", 100, null, null, "vscode", "/srv/shop", "Fix checkout", "  ", 0, "fix it", "gpt-5.4", null],
+    [ID.b, "/r/b.jsonl", 100, null, null, "vscode", "/srv/shop", "Fix checkout", "  ", 0, "", "gpt-5.4", null],
     ["t-archived", "/r/x.jsonl", 400, 400000, 400000, "cli", "/srv/x", "Archived", null, 1, "", "m", null],
     ["t-guardian", "/r/g.jsonl", 500, 500000, 500000, '{"subagent":{"other":"guardian"}}', "/srv/api", "Guardian review", null, 0, "", "m", null],
   ]);
@@ -280,8 +315,8 @@ test("codex-tasks: Codex's own list, newest first, with the running ones live", 
   assert.deepEqual(JSON.parse(out), { sessions: [
     { agent: "codex", session: ID.a, name: "Speed up the API tests", first: "make them fast", project: "/srv/api", last_ts: 300500, file: "/r/a.jsonl", model: "gpt-5.5", effort: "high",
       live: { pid: 5000003, ancestors: [5000002, 5000001, 1] } },
-    { agent: "codex", session: ID.b, name: "Fix checkout", first: "fix it", project: "/srv/shop", last_ts: 100000, file: "/r/b.jsonl", model: "gpt-5.4", effort: null, live: null },
-  ] }, "the newest database; a blank name gives way to the title; not archived ones or Codex's helpers");
+    { agent: "codex", session: ID.b, name: "Fix checkout", first: null, project: "/srv/shop", last_ts: 100000, file: "/r/b.jsonl", model: "gpt-5.4", effort: null, live: null },
+  ] }, "the newest database by its number; a blank name gives way to the title, an empty first message is none; not archived ones or Codex's helpers");
 });
 
 test("codex-tasks: without a database it can read, from Codex's session index and session files", (t) => {
