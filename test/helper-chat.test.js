@@ -593,6 +593,8 @@ test("Codex: /compact is its own request, other slash commands are said to be un
   await s.command({ c: "dance" });
   await s.command({ c: "send", text: "hi" });
   await s.event("the refused turn", (e) => e.t === "error" && e.text.startsWith("thread"));
+  // Working before turn/start was asked for (#81), so the refusal's idle comes last and stays.
+  await until("idle again after the refused turn", () => s.state()?.state === "idle");
   assert.equal(await s.stop(), 0);
   assert.deepEqual(s.requests().slice(4), [
     { jsonrpc: "2.0", id: 4, method: "thread/compact/start", params: { threadId: "thread-1" } },
