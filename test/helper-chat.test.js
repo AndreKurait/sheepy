@@ -464,6 +464,16 @@ test("Codex: a message sent during a turn waits for the next, and turns take the
     "the queued message's turn is new work, not stopped");
 });
 
+test("Codex: a turn it ends as interrupted without Sheepy asking (stopped from another client) is marked stopped", async (t) => {
+  const s = chat(t, "codex", { reactions: [{ on: { method: "turn/start" }, say: [turnStarted("T1"), turnCompleted("T1", "interrupted")] }] });
+  await s.event("the MCP servers", (e) => e.t === "mcp");
+  await s.command({ c: "send", text: "Fix the flaky checkout test" });
+  await until("the turn's end", () => s.state()?.turns === 1);
+  assert.equal(await s.stop(), 0);
+  assert.deepEqual(s.requests().slice(4).map((r) => r.method), ["turn/start"], "Sheepy sent no interrupt");
+  assert.deepEqual(pick(s.state(), ["state", "turns", "stopped"]), { state: "exited", turns: 1, stopped: true });
+});
+
 test("Codex: its questions answered in the shape each kind takes; one answered of several still waits; a failed turn is said", async (t) => {
   const change = { type: "fileChange", id: "item-3", status: "inProgress",
     changes: [{ path: "/srv/shop/src/cart.js", kind: { type: "update", move_path: null }, diff: "@@" }, { path: "/srv/shop/README.md", kind: { type: "add" }, diff: "+" }] };
