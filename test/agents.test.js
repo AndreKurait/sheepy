@@ -261,7 +261,7 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
   const row = (key, { source = "cli", title = "", name = null, archived = 0, first = "", preview = first, mode = "paginated" } = {}) =>
     [ID[key], logs[key] ?? `/r/${key}.jsonl`, 100, null, null, source, project, title, name, archived, first, "gpt-5.5", null, preview, mode];
   const rows = [
-    row("c", { title: "Review the payments code", name: "Payments review", first: "review payments" }),
+    row("c", { title: "Payments code review", name: "Payments review", first: "review payments" }),
     row("k", { source: JSON.stringify({ subagent: { thread_spawn: { parent_thread_id: ID.c } } }), name: "Payments review", first: "check the totals" }),
     row("d", { title: "Review", first: "" }),
     row("l", { title: "Old checkout notes", first: "fix checkout", mode: "legacy" }),
@@ -343,6 +343,7 @@ test("locate: a new Codex whose prompt begins with \"resume\" and no session's l
     ["resume Reviewer notes", "a prompt that begins with a name's first word"],
     ["resume Draft the release notes", "a named session's preview isn't its label"],
     ["resume Shelved", "an archived session's name: Codex doesn't resume those"],
+    ["resume Payments code review", "a session's title isn't its label once it has a name in the database"],
   ];
   for (const [args, note] of cases) {
     const { m, logs } = resumedByLabel(t, args, { started: true, child: true });
@@ -370,6 +371,8 @@ test("locate: an older Codex's database, without names or previews, is read for 
   assert.deepEqual(prompt.m.run("locate", "5000001"), found(prompt.logs.d), "a prompt: its own log, as it can't be a name there");
   const legacy = resumedByLabel(t, "resume Old checkout notes", { fresh: ["l"], database: "older" });
   assert.deepEqual(legacy.m.run("locate", "5000001"), found(legacy.logs.l), "a title it has");
+  const first = resumedByLabel(t, "resume Speed up the API tests", { fresh: ["q"], database: "older" });
+  assert.deepEqual(first.m.run("locate", "5000001"), found(first.logs.q), "without previews, an unnamed session's first message");
 });
 
 test("locate: when Codex's database can't be read, its index still names sessions, and a label only the database could hold can't be told", (t) => {
@@ -397,9 +400,11 @@ test("locate: an id as Codex takes one, written any of its ways, is that session
     const { m, logs } = resumedByLabel(t, args, { database: "none" });
     assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${args}: ${note}`);
   }
-  const kebab = resumedByLabel(t, "resume checkout-timeout-fix-2", { fresh: ["a"], database: "none" });
-  kebab.m.write(".codex/session_index.jsonl", lines({ id: ID.a, thread_name: "checkout-timeout-fix-2", updated_at: "2026-12-01T11:00:00Z" }));
-  assert.deepEqual(kebab.m.run("locate", "5000001"), found(kebab.logs.a), "a name that looks like an id is that session's name");
+  for (const name of ["checkout-timeout-fix-2", `ticket-${ID.b}`]) {
+    const named = resumedByLabel(t, `resume ${name}`, { fresh: ["a"], database: "none" });
+    named.m.write(".codex/session_index.jsonl", lines({ id: ID.a, thread_name: name, updated_at: "2026-12-01T11:00:00Z" }));
+    assert.deepEqual(named.m.run("locate", "5000001"), found(named.logs.a), `${name}: a name that looks like an id, or has one in it, is that session's name`);
+  }
 });
 
 test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t) => {
