@@ -427,6 +427,51 @@ test("locate: an id as Codex takes one, written any of its ways, is that session
   }
 });
 
+test("locate: only the outermost Codex is asked, not a codex-named process under it begun near another session's log", (t) => {
+  // A new Codex, run for 20 minutes in ~/shop through npm's node wrapper (not codex-named, so the
+  // native codex under it is the outermost), whose own log isn't written yet. 10 s ago it started
+  // a process with a codex name; another session's log began in the folder 10 s before that.
+  const under = [
+    ["codex-linux-sandbox", "/opt/homebrew/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex-linux-sandbox --sandbox-policy-cwd . -- npm test", "its sandbox"],
+    ["codex-code-mode-host", "/opt/homebrew/lib/node_modules/@openai/codex/vendor/aarch64-apple-darwin/codex/codex-code-mode-host", "its code-mode host"],
+    ["codex", "codex exec summarise the diff", "a Codex one of its commands runs"],
+  ];
+  for (const own of [false, true]) {
+    for (const [comm, args, note] of under) {
+      const m = machine(t);
+      const project = join(m.root, "shop");
+      mkdirSync(project);
+      writeFileSync(join(m.bin, "procs.json"), JSON.stringify([
+        ...codexUnder(5000001, 5000003, "", { etime: "20:00", cwd: project }),
+        { pid: 5000004, ppid: 5000003, tty: "ttys003", comm: "bash", args: "/bin/bash -lc npm test", etime: "00:11", cwd: project },
+        { pid: 5000005, ppid: 5000004, tty: "ttys003", comm, args, etime: "00:10", cwd: project },
+      ]));
+      const day = ".codex/sessions/2026/12/18";
+      m.write(`${day}/rollout-2026-12-18T10-19-40-${ID.g}.jsonl`, lines(sessionMeta(ID.g, project, iso(Date.now() - 20 * SECOND))));
+      const log = own ? m.write(`${day}/rollout-2026-12-18T10-00-02-${ID.d}.jsonl`, lines(sessionMeta(ID.d, project, iso(Date.now() - 1198 * SECOND)))) : null;
+      assert.deepEqual(m.run("locate", "5000001"), found(log), own ? `${note}: its own log, once written` : `${note}: none yet, not the log begun as that process started`);
+    }
+  }
+});
+
+test("locate: \"resume\" after other words, Codex's options or a prompt's, can't be told: none", (t) => {
+  // Codex takes its options before a command (`codex [OPTIONS] <COMMAND> [ARGS]`,
+  // codex-rs/cli/src/main.rs:124; its own tests parse `codex --profile work resume`, :3106), and
+  // ps shows a prompt with the word "resume" in it the same way.
+  const none = [
+    ["-m o3 resume Checkout timeout fix", ["a"], "options, then a session's name"],
+    ["--profile work resume", [], "options, then Codex's picker"],
+    ["-c model=o3 resume Review", ["b"], "options, then a name"],
+    ["fix the resume flow", [], "a prompt with the word in it"],
+  ];
+  const got = none.map(([args, fresh, note]) => [args, note, resumedByLabel(t, args, { fresh, started: true, database: "none" }).m.run("locate", "5000001")]);
+  assert.deepEqual(got, none.map(([args, , note]) => [args, note, found(null)]), "not the log begun as it started, nor the named session's");
+  const prompt = resumedByLabel(t, "fix the resumed upload", { started: true, database: "none" });
+  assert.deepEqual(prompt.m.run("locate", "5000001"), found(prompt.logs.d), "a word that only begins with it: a prompt, its own log");
+  const id = resumedByLabel(t, `-m o3 resume ${ID.a}`, { database: "none" });
+  assert.deepEqual(id.m.run("locate", "5000001"), found(id.logs.a), "options, then an id: that session's log");
+});
+
 test("locate: a Codex that has run for days, as ps writes it (dd-hh:mm:ss)", (t) => {
   const began = Date.now() - (2 * 86400 + 3 * 3600 + 4 * 60 + 5) * SECOND;
   const m = machine(t);

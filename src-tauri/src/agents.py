@@ -95,35 +95,45 @@ def meta_of(path):
 
 
 def locate(root):
+    """The log of the outermost Codex under process `root`, or None. Only the
+    outermost is asked, whatever its answer: the processes it starts (its
+    sandbox, its code-mode host, a command it runs, even another Codex) begin
+    later, so their start could match another session's log. npm's node
+    wrapper isn't codex-named, so the native codex under it is the outermost."""
     for pid in tree(root):
         args = run("ps", "-o", "args=", "-p", str(pid)).strip()
-        if not args or not os.path.basename(args.split()[0]).startswith("codex"):
-            continue
-        words = args.split()
-        session = resumed_id(words)
-        if session:
-            # `codex resume <id>`: that session's log, or none when it isn't
-            # here (no other log is this one's, nor a process under it's).
-            return newest(session_logs(session))
-        if len(words) > 1 and words[1] == "resume":
-            # `codex resume <label>`, or a new Codex's prompt that begins with
-            # "resume" (ps shows both the same way). A log only once it's shown
-            # which session it is; else none, and no process under it is asked
-            # (a command Codex runs could take another session's log by its start).
-            rest = " ".join(words[2:])
-            if not rest or rest.startswith("-"):
-                return None  # --last or the picker: which one isn't on its command line
-            ids = codex_candidates(rest)
-            if ids is None or len(ids) > 1:
-                return None
-            if ids:
-                return resumed_log(ids.pop(), pid)
-            # No session has that label, so Codex wouldn't be resuming one: a
-            # prompt that begins with "resume".
-        own = begun_with(pid)
-        if own:
-            return own
+        if args and os.path.basename(args.split()[0]).startswith("codex"):
+            return codex_log(pid, args.split())
     return None
+
+
+def codex_log(pid, words):
+    """The log of Codex process `pid`, whose command line is `words`, or None
+    until which one it is can be told."""
+    session = resumed_id(words)
+    if session:
+        # `codex resume <id>`: that session's log, or none when it isn't here.
+        return newest(session_logs(session))
+    if words[1:2] == ["resume"]:
+        # `codex resume <label>`, or a new Codex's prompt that begins with
+        # "resume" (ps shows both the same way): a log only once it's shown
+        # which session it is.
+        rest = " ".join(words[2:])
+        if not rest or rest.startswith("-"):
+            return None  # --last or the picker: which one isn't on its command line
+        ids = codex_candidates(rest)
+        if ids is None or len(ids) > 1:
+            return None
+        if ids:
+            return resumed_log(ids.pop(), pid)
+        # No session has that label, so Codex wouldn't be resuming one: a
+        # prompt that begins with "resume".
+    elif "resume" in words[2:]:
+        # Codex's options can come before its command (`codex [OPTIONS]
+        # <COMMAND>`, codex-rs/cli/src/main.rs:124), so this is `codex -m o3
+        # resume <label>` or a prompt with the word in it: which can't be told.
+        return None
+    return begun_with(pid)
 
 
 def session_id(text):
