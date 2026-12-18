@@ -45,7 +45,7 @@ const EVENTS_QUIET: std::time::Duration = std::time::Duration::from_secs(300);
 /// kept as the latest too), then "core" says it disconnected. "core" says
 /// herdr-core is missing when it can't be run.
 async fn follow_events<R: Runtime>(app: &AppHandle<R>, quiet: std::time::Duration) {
-    let child = tokio::process::Command::new(hc::bin())
+    let child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -85,7 +85,7 @@ fn keep_if_full<R: Runtime>(app: &AppHandle<R>, v: &Value) -> bool {
 /// The first picture a fresh `herdr-core events` sends: everything it knows
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
-    let mut child = tokio::process::Command::new(hc::bin())
+    let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -434,6 +434,7 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
+        .filter(|p| hc::program_allowed(machine, p))
 }
 
 /// Finds an executable file on PATH, skipping shell functions and aliases:
@@ -446,20 +447,37 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
 /// Prints the answer after SHEEPY-PATH:, or nothing.
 const PROGRAM_LOOK: &str = r#"p=""; IFS=:; for d in $PATH; do if [ -f "$d/$1" ] && [ -x "$d/$1" ]; then p="$d/$1"; break; fi; done; [ -n "$p" ] || p=$(SHEEPY_PROGRAM="$1" "${SHELL:-/bin/sh}" -lic 'whence -p "$SHEEPY_PROGRAM" 2>/dev/null || type -P "$SHEEPY_PROGRAM" 2>/dev/null || command -v "$SHEEPY_PROGRAM" 2>/dev/null' 2>/dev/null | tail -1); printf 'SHEEPY-PATH:%s\n' "$p""#;
 
+/// The programs found so far, by machine and name, for the whole app. In
+/// tests, for the test's thread only, so one test's answers don't leak
+/// into another's.
+fn found_programs<R>(f: impl FnOnce(&mut std::collections::HashMap<String, String>) -> R) -> R {
+    #[cfg(not(test))]
+    {
+        static FOUND: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
+            std::sync::OnceLock::new();
+        f(&mut FOUND.get_or_init(Default::default).lock().unwrap())
+    }
+    #[cfg(test)]
+    {
+        thread_local! {
+            static FOUND: std::cell::RefCell<std::collections::HashMap<String, String>> =
+                Default::default();
+        }
+        FOUND.with(|found| f(&mut found.borrow_mut()))
+    }
+}
+
 /// How to start an agent on `machine`: its path there, found once (a login
 /// shell's PATH when herdr-core's own lacks it), and the flags it always gets.
 async fn agent_argv(machine: Option<&str>, agent: Agent) -> Vec<String> {
-    static FOUND: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> =
-        std::sync::OnceLock::new();
-    let cache = FOUND.get_or_init(Default::default);
     let program = agent.program();
     let key = format!("{}\u{0}{program}", machine.unwrap_or(""));
-    let cached = cache.lock().unwrap().get(&key).cloned();
+    let cached = found_programs(|found| found.get(&key).cloned());
     let path = match cached {
         Some(p) => p,
         None => match find_program(machine, program).await {
             Some(p) => {
-                cache.lock().unwrap().insert(key, p.clone());
+                found_programs(|found| found.insert(key, p.clone()));
                 p
             }
             None => program.into(),
@@ -488,10 +506,11 @@ async fn ssh_hosts() -> Vec<String> {
         set.spawn(async move {
             let out = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                tokio::process::Command::new("ssh")
-                    .args(["-G", "--", &host])
-                    .stdin(std::process::Stdio::null())
-                    .output(),
+                hc::output_local(
+                    hc::local_command("ssh")
+                        .args(["-G", "--", &host])
+                        .stdin(std::process::Stdio::null()),
+                ),
             )
             .await;
             let resolved = match out {
@@ -557,14 +576,9 @@ fn is_git_host(name: &str, user: Option<&str>, hostname: Option<&str>) -> bool {
 /// Every `Host` name in ~/.ssh/config and the files it includes, without
 /// wildcards or negations.
 fn config_hosts() -> Vec<String> {
-    match std::env::var_os("HOME") {
-        Some(home) => config_hosts_in(std::path::Path::new(&home)),
-        None => vec![],
-    }
-}
-
-/// config_hosts, for the ssh config under `home`.
-fn config_hosts_in(home: &std::path::Path) -> Vec<String> {
+    let Some(home) = hc::home() else {
+        return vec![];
+    };
     let mut seen = std::collections::BTreeSet::new();
     let mut files = vec![home.join(".ssh/config")];
     let mut i = 0;
@@ -1314,7 +1328,7 @@ async fn start_session(
         .filter(|f| !f.is_empty())
         .or_else(|| {
             if machine.is_none() {
-                std::env::var("HOME").ok()
+                hc::home().and_then(|h| h.to_str().map(String::from))
             } else {
                 None
             }
@@ -1597,8 +1611,8 @@ async fn save_image(machine: Option<String>, ext: String, data: String) -> Resul
     let name = format!("pasted-{stamp}.{ext}");
     match machine.as_deref() {
         None => {
-            let home = std::env::var("HOME").map_err(|_| "no home folder".to_string())?;
-            let dir = std::path::Path::new(&home).join(".sheepy").join("images");
+            let home = hc::home().ok_or("no home folder")?;
+            let dir = home.join(".sheepy").join("images");
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             let path = dir.join(&name);
             std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
@@ -1759,12 +1773,13 @@ async fn machine_login(machine: String) -> Result<String, String> {
         return Err("not a machine name".into());
     }
     let bin = hc::bin();
-    let run = tokio::process::Command::new("script")
-        .args(["-q", "/dev/null"])
-        .arg(&bin)
-        .args(["machine", "login", &machine])
-        .stdin(std::process::Stdio::null())
-        .output();
+    let run = hc::output_local(
+        hc::local_command("script")
+            .args(["-q", "/dev/null"])
+            .arg(&bin)
+            .args(["machine", "login", &machine])
+            .stdin(std::process::Stdio::null()),
+    );
     let out = tokio::time::timeout(std::time::Duration::from_secs(45), run)
         .await
         .map_err(|_| format!("{machine} is still asking for a login: run `herdr-core machine login {machine}` in a terminal"))?
@@ -2172,60 +2187,26 @@ pub fn run() {
 /// codes include 3 not_found, 7 needs_target, 9 blocked, 10
 /// status_mismatch, 11 finished") and from answers it gave to `hc get`,
 /// `hc exec` and `hc machine ls`.
+/// herdr-core's answers that the tests of several files share, made with
+/// the harness's builders (`hc::fake::answer`).
 #[cfg(test)]
 pub(crate) mod answers {
-    use base64::Engine as _;
+    use crate::hc::fake::answer::{Answer, Kind};
     use serde_json::{Value, json};
 
-    /// `s` as one word for sh.
-    pub fn quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "'\\''"))
-    }
-
-    /// sh that prints `text` and a newline, on stdout.
-    pub fn say(text: &str) -> String {
-        format!("printf '%s\\n' {}", quote(text))
-    }
-
-    /// sh that fails as herdr-core does: its error on stderr, its exit code.
-    pub fn fail(code: i32, kind: &str, message: &str, hint: &str) -> String {
-        let error = json!({ "error": { "hint": hint, "kind": kind, "message": message } });
-        format!(
-            "printf '%s\\n' {} >&2; exit {code}",
-            quote(&error.to_string())
-        )
-    }
-
-    /// "no terminal" (`hc get zz9q` answered this, exit 3).
-    pub fn not_found(address: &str) -> String {
-        fail(
-            3,
-            "not_found",
+    /// "no terminal": what `get`, `send`, `keys` and the like answer for an
+    /// address herdr-core doesn't have (crates/herdr-core/src/rpc.rs).
+    pub fn not_found(address: &str) -> Answer {
+        Answer::error(
+            Kind::NotFound,
             &format!("no terminal \"{address}\""),
             "see `hc ls --all`",
         )
     }
 
-    /// What `exec --json` prints for a program that printed `stdout` and
-    /// exited with `code` (its ExecResult; `hc exec --json -- printf hi`
-    /// answered `{"code":0,"ms":50,"signal":null,"stderr":"","stdout":"aGk=",
-    /// "timed_out":false,"truncated":false}`).
-    pub fn exec(code: i32, stdout: &str) -> String {
-        exec_with_stderr(code, stdout, "")
-    }
-
-    pub fn exec_with_stderr(code: i32, stdout: &str, stderr: &str) -> String {
-        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
-        json!({
-            "code": code, "ms": 50, "signal": null, "stderr": b64(stderr),
-            "stdout": b64(stdout), "timed_out": false, "truncated": false
-        })
-        .to_string()
-    }
-
     /// A terminal as `get --json` (and `run --json`, `kill`, `keep`,
     /// `label`) answers it: the schema's Terminal, with its required fields.
-    pub fn terminal(address: &str, state: &str, cwd: &str, labels: Value, status: Value) -> String {
+    pub fn terminal(address: &str, state: &str, cwd: &str, labels: Value, status: Value) -> Value {
         json!({
             "address": address, "labels": labels, "argv": ["claude"], "cwd": cwd,
             "state": state, "created_ms": 1765000000000u64, "screen": "", "cols": 120,
@@ -2236,17 +2217,12 @@ pub(crate) mod answers {
                 Value::Null
             },
         })
-        .to_string()
     }
 
-    /// What the stand-in's `.calls()` lists for calls with these arguments.
-    pub fn calls(of: &[&[&str]]) -> Vec<String> {
+    /// The calls a stand-in's `calls()` lists, each one's arguments exactly.
+    pub fn calls(of: &[&[&str]]) -> Vec<Vec<String>> {
         of.iter()
-            .map(|args| args.join(" "))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .lines()
-            .map(String::from)
+            .map(|args| args.iter().map(|a| a.to_string()).collect())
             .collect()
     }
 }
@@ -2255,6 +2231,7 @@ pub(crate) mod answers {
 mod tests {
     use crate::answers::{self, calls};
     use crate::hc::fake::Herdr;
+    use crate::hc::fake::answer::{Answer, Exec, Kind};
     use serde_json::json;
 
     #[tokio::test]
@@ -2262,9 +2239,8 @@ mod tests {
         // herdr-core refuses on stderr, exit 9 (its guide); the words are
         // its own ("is blocked (", "typing would answer its dialog; read its
         // screen first (hc read ", "), or --force").
-        let herdr = Herdr::new(&answers::fail(
-            9,
-            "blocked",
+        let herdr = Herdr::answering(&Answer::error(
+            Kind::Blocked,
             "t14 is blocked (question)",
             "typing would answer its dialog; read its screen first (hc read t14), or --force",
         ));
@@ -2272,27 +2248,31 @@ mod tests {
             send("t14".into(), "yes please".into(), None).await,
             Err("blocked: t14 is blocked (question)".to_string())
         );
-        assert_eq!(herdr.calls(), ["send t14 yes please"]);
+        assert_eq!(herdr.calls(), calls(&[&["send", "t14", "yes please"]]));
     }
 
     #[tokio::test]
     async fn a_send_is_typed_into_the_terminal_and_forced_only_when_asked() {
         // A send's answer (its SendResult): the turn it started.
-        let herdr = Herdr::new(&answers::say(
-            r#"{"started":true,"status":"working","turn":3}"#,
+        let herdr = Herdr::answering(&Answer::ok(
+            &json!({"started":true,"status":"working","turn":3}),
         ));
         assert_eq!(send("vps/t2".into(), "hi".into(), None).await, Ok(()));
         assert_eq!(send("vps/t2".into(), "2".into(), Some(true)).await, Ok(()));
         assert_eq!(send("vps/t2".into(), "3".into(), Some(false)).await, Ok(()));
         assert_eq!(
             herdr.calls(),
-            ["send vps/t2 hi", "send vps/t2 2 --force", "send vps/t2 3"]
+            calls(&[
+                &["send", "vps/t2", "hi"],
+                &["send", "vps/t2", "2", "--force"],
+                &["send", "vps/t2", "3"]
+            ])
         );
     }
 
     #[tokio::test]
     async fn a_send_that_fails_otherwise_says_why_in_herdr_cores_words() {
-        let _herdr = Herdr::new(&answers::not_found("t9"));
+        let _herdr = Herdr::answering(&answers::not_found("t9"));
         assert_eq!(
             send("t9".into(), "hi".into(), None).await,
             Err("no terminal \"t9\"".to_string())
@@ -2323,19 +2303,19 @@ mod tests {
         );
         let herdr = Herdr::new(&format!(
             r#"case "$2" in vps/t3) {} ;; *) {} ;; esac"#,
-            answers::say(&facts),
-            answers::not_found("vps/t9")
+            Answer::ok(&facts).script(),
+            answers::not_found("vps/t9").script()
         ));
-        assert_eq!(
-            terminal("vps/t3".into()).await.unwrap(),
-            serde_json::from_str::<Value>(&facts).unwrap()
-        );
+        assert_eq!(terminal("vps/t3".into()).await.unwrap(), facts);
         assert_eq!(
             terminal("vps/t9".into()).await.unwrap_err(),
             r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"vps/t9\""}}"#,
             "the window puts herdr-core's error in words (plainError)"
         );
-        assert_eq!(herdr.calls(), ["get vps/t3 --json", "get vps/t9 --json"]);
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["get", "vps/t3", "--json"], &["get", "vps/t9", "--json"]])
+        );
     }
 
     #[tokio::test]
@@ -2343,8 +2323,8 @@ mod tests {
         // Their answers: KeysResult, InterruptResult, and read's text.
         let herdr = Herdr::new(&format!(
             r#"case "$1" in keys) {} ;; interrupt) {} ;; read) printf '  1. Yes\n❯ 2. No\n' ;; esac"#,
-            answers::say(r#"{"status":"blocked","turn":4}"#),
-            answers::say(r#"{"key":"esc","outcome":"stopped"}"#),
+            Answer::ok(&json!({"status":"blocked","turn":4})).script(),
+            Answer::ok(&json!({"key":"esc","outcome":"stopped"})).script(),
         ));
         assert_eq!(
             keys("t3".into(), vec!["down".into(), "enter".into()]).await,
@@ -2360,13 +2340,17 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            ["keys t3 down enter", "interrupt t3", "read t3 --lines 30"]
+            calls(&[
+                &["keys", "t3", "down", "enter"],
+                &["interrupt", "t3"],
+                &["read", "t3", "--lines", "30"]
+            ])
         );
     }
 
     #[tokio::test]
     async fn keys_interrupt_and_screen_of_a_terminal_thats_gone_say_so() {
-        let _herdr = Herdr::new(&answers::not_found("t9"));
+        let _herdr = Herdr::answering(&answers::not_found("t9"));
         let gone = r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9\""}}"#;
         assert_eq!(
             keys("t9".into(), vec!["enter".into()]).await.unwrap_err(),
@@ -2377,7 +2361,7 @@ mod tests {
     }
 
     /// `machine ls --json` (MachineListResult of MachineViews).
-    fn machine_list(names: &[&str]) -> String {
+    fn machine_list(names: &[&str]) -> Value {
         let machines: Vec<Value> = names
             .iter()
             .map(|n| {
@@ -2385,18 +2369,15 @@ mod tests {
                         "host": format!("{n}.example.com"), "version": "0.1.21", "state": "connected" })
             })
             .collect();
-        json!({ "machines": machines }).to_string()
+        json!({ "machines": machines })
     }
 
     #[tokio::test]
     async fn the_machines_are_herdr_cores_list() {
         let list = machine_list(&["devdesk", "vps"]);
-        let herdr = Herdr::new(&answers::say(&list));
-        assert_eq!(
-            machines().await.unwrap(),
-            serde_json::from_str::<Value>(&list).unwrap()
-        );
-        assert_eq!(herdr.calls(), ["machine ls --json"]);
+        let herdr = Herdr::answering(&Answer::ok(&list));
+        assert_eq!(machines().await.unwrap(), list);
+        assert_eq!(herdr.calls(), calls(&[&["machine", "ls", "--json"]]));
     }
 
     #[tokio::test]
@@ -2404,7 +2385,7 @@ mod tests {
         // machine add's answer: the Machine it keeps.
         let added = json!({ "name": "box", "target": "me@box.example.com:2222", "id": "id-box",
                             "host": "box.example.com", "version": "0.1.21" });
-        let herdr = Herdr::new(&answers::say(&added.to_string()));
+        let herdr = Herdr::answering(&Answer::ok(&added));
         assert_eq!(
             machine_add(" me@box.example.com:2222 ".into(), Some(" box ".into()))
                 .await
@@ -2419,10 +2400,18 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            [
-                "machine add me@box.example.com:2222 --json --install --name box",
-                "machine add devdesk --json --install"
-            ]
+            calls(&[
+                &[
+                    "machine",
+                    "add",
+                    "me@box.example.com:2222",
+                    "--json",
+                    "--install",
+                    "--name",
+                    "box"
+                ],
+                &["machine", "add", "devdesk", "--json", "--install"]
+            ])
         );
     }
 
@@ -2438,7 +2427,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     #[tokio::test]
@@ -2446,12 +2435,12 @@ mod tests {
         // The words are herdr-core's (" is unreachable: "), after ssh's.
         let _herdr = Herdr::new(&format!(
             "echo 'ssh: connect to host box port 22: Connection refused' >&2; {}",
-            answers::fail(
-                5,
-                "unreachable",
+            Answer::error(
+                Kind::Unreachable,
                 "box is unreachable: ssh exited with 255",
                 "check that ssh box works"
             )
+            .script()
         ));
         assert_eq!(
             machine_add("box".into(), None).await.unwrap_err(),
@@ -2461,7 +2450,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_group_is_a_label_of_one_short_line() {
-        let herdr = Herdr::new(&answers::say(&answers::terminal(
+        let herdr = Herdr::answering(&Answer::ok(&answers::terminal(
             "t3",
             "live",
             "/w",
@@ -2477,16 +2466,16 @@ mod tests {
         assert_eq!(
             herdr.calls(),
             [
-                "label t3 sheepy.group=Shop front".to_string(),
-                format!("label t3 sheepy.group={}", "x".repeat(60)),
-                "label t3 sheepy.group=".to_string()
+                argv(&["label", "t3", "sheepy.group=Shop front"]),
+                argv(&["label", "t3", &format!("sheepy.group={}", "x".repeat(60))]),
+                argv(&["label", "t3", "sheepy.group="]),
             ]
         );
     }
 
     #[tokio::test]
     async fn a_group_on_a_terminal_thats_gone_says_so() {
-        let _herdr = Herdr::new(&answers::not_found("t9"));
+        let _herdr = Herdr::answering(&answers::not_found("t9"));
         assert_eq!(
             set_group("t9".into(), "Shop".into()).await.unwrap_err(),
             r#"{"error":{"hint":"see `hc ls --all`","kind":"not_found","message":"no terminal \"t9\""}}"#
@@ -2497,8 +2486,12 @@ mod tests {
     async fn a_machines_health_is_the_stats_scripts_answer_there() {
         let herdr = Herdr::new(&format!(
             r#"case "$*" in *"--on devdesk "*) {} ;; *) {} ;; esac"#,
-            answers::say(&answers::exec(0, "uptime=360\nncpu=8\n")),
-            answers::say(&answers::exec_with_stderr(127, "", "sh: awk: not found\n")),
+            Exec::exited(0, "uptime=360\nncpu=8\n", "")
+                .answer()
+                .script(),
+            Exec::exited(127, "", "sh: awk: not found\n")
+                .answer()
+                .script(),
         ));
         assert_eq!(
             machine_stats(Some("devdesk".into())).await.unwrap(),
@@ -2545,12 +2538,10 @@ mod tests {
             r#"exec "$(command -v hc || echo "$HOME/.local/bin/hc")" server status --json"#;
         let herdr = Herdr::new(&format!(
             r#"case "$*" in *"--on vps "*) {} ;; *) {} ;; esac"#,
-            answers::say(&answers::exec(0, status)),
-            answers::say(&answers::exec_with_stderr(
-                127,
-                "",
-                "sh: 1: exec: /home/me/.local/bin/hc: not found\n"
-            )),
+            Exec::exited(0, status, "").answer().script(),
+            Exec::exited(127, "", "sh: 1: exec: /home/me/.local/bin/hc: not found\n")
+                .answer()
+                .script(),
         ));
         assert_eq!(
             herdr_holder(Some("vps".into())).await.unwrap().as_deref(),
@@ -2579,29 +2570,32 @@ mod tests {
     }
 
     /// The first line `events --json` sends: its snapshot (SubscribeResult).
-    fn snapshot() -> String {
+    fn snapshot() -> Value {
         json!({
             "seq": 12,
-            "terminals": [serde_json::from_str::<Value>(&answers::terminal(
+            "terminals": [answers::terminal(
                 "t3", "live", "/w", labels(&[("sheepy.group", "Shop")]), working()
-            )).unwrap()],
+            )],
             "machines": [{ "name": "vps", "state": "connected" }],
         })
-        .to_string()
+    }
+
+    /// sh that prints these lines as `events --json` does, one JSON value
+    /// a line, each as herdr-core prints its results.
+    fn events(lines: &[Value]) -> String {
+        let out: String = lines.iter().map(|v| Answer::ok(v).stdout).collect();
+        format!("printf '%s' {}", hc::fake::quote(&out))
     }
 
     #[tokio::test]
     async fn a_fresh_picture_is_the_first_thing_events_sends() {
         // It goes on with each change; only the snapshot is read.
-        let herdr = Herdr::new(&format!(
-            r#"{}; echo '{{"seq":13,"event":"status"}}'"#,
-            answers::say(&snapshot())
-        ));
-        assert_eq!(
-            fresh_picture().await.unwrap(),
-            serde_json::from_str::<Value>(&snapshot()).unwrap()
-        );
-        assert_eq!(herdr.calls(), ["events --json"]);
+        let herdr = Herdr::new(&events(&[
+            snapshot(),
+            json!({ "seq": 13, "event": "status" }),
+        ]));
+        assert_eq!(fresh_picture().await.unwrap(), snapshot());
+        assert_eq!(herdr.calls(), calls(&[&["events", "--json"]]));
     }
 
     #[tokio::test]
@@ -2622,24 +2616,25 @@ mod tests {
         }
         assert_eq!(
             fresh_picture().await.unwrap_err(),
-            "can't run herdr-core: No such file or directory (os error 2)",
+            "can't run herdr-core: Not a directory (os error 20)",
             "no herdr-core"
         );
     }
 
     #[tokio::test]
     async fn the_picture_is_the_latest_one_else_a_fresh_one() {
-        let herdr = Herdr::new(&answers::say(&snapshot()));
+        let herdr = Herdr::answering(&Answer::ok(&snapshot()));
         let latest = Latest::default();
-        assert_eq!(
-            picture(&latest).await.unwrap(),
-            serde_json::from_str::<Value>(&snapshot()).unwrap()
-        );
-        assert_eq!(herdr.calls(), ["events --json"]);
+        assert_eq!(picture(&latest).await.unwrap(), snapshot());
+        assert_eq!(herdr.calls(), calls(&[&["events", "--json"]]));
         let kept = json!({ "seq": 40, "terminals": [] });
         *latest.0.lock().unwrap() = Some(kept.clone());
         assert_eq!(picture(&latest).await.unwrap(), kept);
-        assert_eq!(herdr.calls(), ["events --json"], "nothing asked");
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["events", "--json"]]),
+            "nothing asked"
+        );
     }
 
     #[test]
@@ -2667,15 +2662,6 @@ mod tests {
         parts.iter().map(|p| p.to_string()).collect()
     }
 
-    fn calls_of(of: &[Vec<String>]) -> Vec<String> {
-        let refs: Vec<Vec<&str>> = of
-            .iter()
-            .map(|c| c.iter().map(String::as_str).collect())
-            .collect();
-        let slices: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
-        calls(&slices)
-    }
-
     /// A stand-in answering `case "$*"`: each (sh pattern, sh) in turn.
     fn core_answering(cases: &[(&str, String)]) -> Herdr {
         let mut script = String::from("case \"$*\" in\n");
@@ -2696,10 +2682,13 @@ mod tests {
 
     /// PROGRAM_LOOK's answer on a machine where `program` is in ~/.local/bin.
     fn program_found(program: &str) -> String {
-        answers::say(&answers::exec(
+        Exec::exited(
             0,
             &format!("SHEEPY-PATH:/home/me/.local/bin/{program}\n"),
-        ))
+            "",
+        )
+        .answer()
+        .script()
     }
 
     fn look_for(machine: &str, program: &str) -> Vec<String> {
@@ -2738,28 +2727,26 @@ mod tests {
 
     /// A helper's state as sheepy_agent.py writes it, read by STATE_OF.
     fn helper_said(state: &str, more: &str) -> String {
-        answers::say(&answers::exec(
-            0,
-            &format!(
+        Exec::exited(0, &format!(
                 r#"{{"agent": "claude", "state": "{state}", "session": null, "pid": 4242, "version": 7{more}}}"#
-            ),
-        ))
+            ), "").answer().script()
     }
 
     /// `run --bg --json`'s answer: the new terminal (RunResult).
     fn started_as(address: &str) -> String {
-        answers::say(&answers::terminal(
+        Answer::ok(&answers::terminal(
             address,
             "live",
             "/srv/shop",
             labels(&[]),
             Value::Null,
         ))
+        .script()
     }
 
     /// The key a helper was started with (its sheepy.helper label).
-    fn helper_key(calls: &[String]) -> String {
-        let all = calls.join("\n");
+    fn helper_key(calls: &[Vec<String>]) -> String {
+        let all = calls.concat().join("\n");
         let at = all.find("sheepy.helper=").expect("no helper started") + "sheepy.helper=".len();
         all[at..]
             .chars()
@@ -2801,22 +2788,25 @@ mod tests {
         let live = answers::terminal(address, "live", cwd, labels_.clone(), working());
         let finished = answers::terminal(address, "finished", cwd, labels_, Value::Null);
         vec![
-            (r#""keep "*"#, answers::say(&live)),
+            (r#""keep "*"#, Answer::ok(&live).script()),
             (
                 r#""kill "*"#,
-                format!(r#"touch "$0.killed"; {}"#, answers::say(&finished)),
+                format!(
+                    r#"touch "$HERDR_STAND_IN/killed"; {}"#,
+                    Answer::ok(&finished).script()
+                ),
             ),
             (
                 r#""get "*"#,
                 format!(
-                    r#"if [ -e "$0.killed" ]; then {}; else {}; fi"#,
-                    answers::say(&finished),
-                    answers::say(&live)
+                    r#"if [ -e "$HERDR_STAND_IN/killed" ]; then {}; else {}; fi"#,
+                    Answer::ok(&finished).script(),
+                    Answer::ok(&live).script()
                 ),
             ),
             (
                 r#""rm "*"#,
-                answers::say(&format!(r#"{{"removed":"{address}"}}"#)),
+                Answer::ok(&json!({ "removed": address })).script(),
             ),
         ]
     }
@@ -2825,7 +2815,7 @@ mod tests {
     async fn closing_a_session_ends_its_program_then_removes_its_terminal() {
         let herdr = core_answering(&closes("cs/t1", "/srv/shop", labels(&[])));
         assert_eq!(close_session("cs/t1".into()).await, Ok(()));
-        assert_eq!(herdr.calls(), calls_of(&closing("cs/t1")));
+        assert_eq!(herdr.calls(), closing("cs/t1"));
     }
 
     #[tokio::test]
@@ -2834,46 +2824,50 @@ mod tests {
         let live = answers::terminal("t1", "live", "/w", labels(&[]), working());
         let finished = answers::terminal("t1", "finished", "/w", labels(&[]), Value::Null);
         let herdr = core_answering(&[
-            (r#""keep "*"#, answers::say(&live)),
-            (r#""kill "*"#, answers::say(&live)),
+            (r#""keep "*"#, Answer::ok(&live).script()),
+            (r#""kill "*"#, Answer::ok(&live).script()),
             (
                 r#""get "*"#,
                 format!(
-                    r#"if [ -e "$0.looked" ]; then {}; else touch "$0.looked"; {}; fi"#,
-                    answers::say(&finished),
-                    answers::say(&live)
+                    r#"if [ -e "$HERDR_STAND_IN/looked" ]; then {}; else touch "$HERDR_STAND_IN/looked"; {}; fi"#,
+                    Answer::ok(&finished).script(),
+                    Answer::ok(&live).script()
                 ),
             ),
-            (r#""rm "*"#, answers::say(r#"{"removed":"t1"}"#)),
+            (r#""rm "*"#, Answer::ok(&json!({"removed":"t1"})).script()),
         ]);
         assert_eq!(close_session("t1".into()).await, Ok(()));
         assert_eq!(
             herdr.calls(),
-            [
-                "keep t1 --off",
-                "kill t1",
-                "get t1 --json",
-                "get t1 --json",
-                "rm t1"
-            ]
+            calls(&[
+                &["keep", "t1", "--off"],
+                &["kill", "t1"],
+                &["get", "t1", "--json"],
+                &["get", "t1", "--json"],
+                &["rm", "t1"]
+            ])
         );
     }
 
     #[tokio::test]
     async fn closing_a_session_thats_gone_already_is_done() {
-        let herdr = Herdr::new(&answers::not_found("t1"));
+        let herdr = Herdr::answering(&answers::not_found("t1"));
         assert_eq!(close_session("t1".into()).await, Ok(()));
         assert_eq!(
             herdr.calls(),
-            ["keep t1 --off", "kill t1", "get t1 --json", "rm t1"]
+            calls(&[
+                &["keep", "t1", "--off"],
+                &["kill", "t1"],
+                &["get", "t1", "--json"],
+                &["rm", "t1"]
+            ])
         );
     }
 
     #[tokio::test]
     async fn a_session_that_cant_be_removed_isnt_called_closed() {
-        let _herdr = Herdr::new(&answers::fail(
-            4,
-            "machine_unknown",
+        let _herdr = Herdr::answering(&Answer::error(
+            Kind::MachineUnknown,
             "unknown machine \"cs\"",
             "no machines yet: hc machine add <ssh-target>",
         ));
@@ -2940,7 +2934,7 @@ mod tests {
         expected.extend(closing("rs/t1"));
         expected.push(look_for("rs", "claude"));
         expected.push(run);
-        assert_eq!(herdr.calls(), calls_of(&expected));
+        assert_eq!(herdr.calls(), expected);
         assert_eq!(names(&clock), ["look", "close", "start"]);
     }
 
@@ -2977,12 +2971,12 @@ mod tests {
             "-c",
             "model_reasoning_effort=xhigh",
         ]);
-        assert_eq!(herdr.calls().last(), calls_of(&[run]).last());
+        assert_eq!(herdr.calls().last(), Some(&run));
     }
 
     #[tokio::test]
     async fn a_restart_that_cant_be_done_says_why_before_closing_anything() {
-        let herdr = Herdr::new(&answers::not_found("rz/t1"));
+        let herdr = Herdr::answering(&answers::not_found("rz/t1"));
         let mut clock = timing::Clock::new();
         assert_eq!(
             restart_timed(
@@ -3010,7 +3004,11 @@ mod tests {
             restart_timed(&mut clock, "rz/t1".into(), CLAUDE_LOG.into(), None, None).await,
             Err("no terminal \"rz/t1\"".to_string())
         );
-        assert_eq!(herdr.calls(), ["get rz/t1 --json"], "only looked");
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["get", "rz/t1", "--json"]]),
+            "only looked"
+        );
     }
 
     const FORK_AT: &str = "ce8d6c6f-2c24-47b2-81a4-87101703756b";
@@ -3020,13 +3018,14 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#""get "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "fk/t1",
                     "live",
                     "/srv/shop",
                     labels(&[("sheepy.group", "Shop")]),
                     working(),
-                )),
+                ))
+                .script(),
             ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("fk/t8")),
@@ -3078,12 +3077,12 @@ mod tests {
         run.extend(argv(&["--fork", "1", "--fork-at", FORK_AT]));
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 argv(&["get", "fk/t1", "--json"]),
                 look_for("fk", "claude"),
                 run,
                 read_state("fk", &key)
-            ])
+            ]
         );
         assert_eq!(names(&clock), ["look", "start", "ready", "agent"]);
         assert_eq!(
@@ -3098,13 +3097,14 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#""get "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "fz/t1",
                     "live",
                     "/srv/shop",
                     labels(&[]),
                     working(),
-                )),
+                ))
+                .script(),
             ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("fz/t8")),
@@ -3117,15 +3117,19 @@ mod tests {
             ),
             (
                 r#""kill "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "fz/t8",
                     "finished",
                     "/srv/shop",
                     labels(&[]),
                     Value::Null,
-                )),
+                ))
+                .script(),
             ),
-            (r#""rm "*"#, answers::say(r#"{"removed":"fz/t8"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"fz/t8"})).script(),
+            ),
         ]);
         let new = fork_timed(
             &mut timing::Clock::new(),
@@ -3171,14 +3175,14 @@ mod tests {
         run.extend(argv(&["--fork", "1"]));
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 argv(&["get", "fz/t1", "--json"]),
                 look_for("fz", "claude"),
                 run,
                 read_state("fz", &key),
                 argv(&["kill", "fz/t8"]),
                 argv(&["rm", "fz/t8"]),
-            ])
+            ]
         );
     }
 
@@ -3208,7 +3212,7 @@ mod tests {
             .await,
             Err("couldn't tell which conversation this is".to_string())
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     #[tokio::test]
@@ -3257,7 +3261,7 @@ mod tests {
         ));
         assert_eq!(
             got,
-            calls_of(&[look_for("ru", "claude"), run, read_state("ru", &key)])
+            vec![look_for("ru", "claude"), run, read_state("ru", &key)]
         );
         assert_eq!(names(&clock), ["start", "ready"]);
     }
@@ -3272,15 +3276,19 @@ mod tests {
             (READS_A_HELPERS_STATE, helper_said("exited", "")),
             (
                 r#""kill "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "rt/t4",
                     "finished",
                     "/srv/shop",
                     labels(&[]),
                     Value::Null,
-                )),
+                ))
+                .script(),
             ),
-            (r#""rm "*"#, answers::say(r#"{"removed":"rt/t4"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"rt/t4"})).script(),
+            ),
         ]);
         let mut clock = timing::Clock::new();
         let r = resume_timed(
@@ -3310,19 +3318,19 @@ mod tests {
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
         let got = herdr.calls();
-        let tail = calls_of(&[argv(&["kill", "rt/t4"]), argv(&["rm", "rt/t4"]), terminal]);
+        let tail = [argv(&["kill", "rt/t4"]), argv(&["rm", "rt/t4"]), terminal];
         assert_eq!(got[got.len() - tail.len()..], tail[..]);
         assert_eq!(names(&clock), ["start", "ready", "terminal"]);
     }
 
     #[tokio::test]
     async fn a_resume_whose_chat_cant_start_goes_on_in_a_terminal_named_by_its_id() {
-        let spawn_failed = answers::fail(
-            1,
-            "spawn_failed",
+        let spawn_failed = Answer::error(
+            Kind::SpawnFailed,
             "cannot start \"python3\": No such file or directory (os error 2)",
             "check the program name and cwd",
-        );
+        )
+        .script();
         let herdr = core_answering(&[
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (r#""run "*" python3 "*"#, spawn_failed),
@@ -3354,7 +3362,7 @@ mod tests {
             "resume",
             codex_id,
         ]);
-        assert_eq!(herdr.calls().last(), calls_of(&[terminal]).last());
+        assert_eq!(herdr.calls().last(), Some(&terminal));
     }
 
     #[tokio::test]
@@ -3382,12 +3390,12 @@ mod tests {
             .await,
             Err("Sheepy doesn't start kiro sessions".to_string())
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     /// STOP's answers (its exit codes and what it prints), through exec.
     fn stop_said(code: i32, said: &str, stderr: &str) -> String {
-        answers::say(&answers::exec_with_stderr(code, said, stderr))
+        Exec::exited(code, said, stderr).answer().script()
     }
 
     fn stopping(machine: &str, pid: &str, program: &str) -> Vec<String> {
@@ -3432,12 +3440,12 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            calls_of(&[
+            vec![
                 stopping("eo", "101", "claude"),
                 stopping("eo", "102", "claude"),
                 stopping("eo", "103", "claude"),
                 stopping("eo", "104", "claude"),
-            ])
+            ]
         );
         assert_eq!(
             end_outside(Some("eo".into()), 1, "claude".into()).await,
@@ -3449,12 +3457,12 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            calls_of(&[
+            vec![
                 stopping("eo", "101", "claude"),
                 stopping("eo", "102", "claude"),
                 stopping("eo", "103", "claude"),
                 stopping("eo", "104", "claude"),
-            ]),
+            ],
             "nothing more run"
         );
     }
@@ -3478,7 +3486,10 @@ mod tests {
     async fn back_to_the_chat_stops_the_terminals_agent_then_starts_a_helper() {
         let herdr = core_answering(&[
             (STOPS_A_PROCESS, stop_said(0, "stopped\n", "")),
-            (r#""rm "*"#, answers::say(r#"{"removed":"af/t3"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"af/t3"})).script(),
+            ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("af/t9")),
         ]);
@@ -3525,12 +3536,12 @@ mod tests {
         ));
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 stopping("af", "4242", "claude"),
                 argv(&["rm", "af/t3"]),
                 look_for("af", "claude"),
                 run
-            ])
+            ]
         );
     }
 
@@ -3553,7 +3564,7 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            calls_of(&[stopping("ag", "4242", "claude")]),
+            vec![stopping("ag", "4242", "claude")],
             "not removed"
         );
         for (pid, session) in [(1, CLAUDE_SESSION), (4242, ""), (4242, "a;b")] {
@@ -3578,10 +3589,12 @@ mod tests {
             r#"{machine_key}	{{"agent": "claude", "state": "exited", "pid": 4242, "version": 7}}"#
         );
         vec![
-            (r#""exec -i "*"#, r#"cat > "$0.input""#.to_string()),
+            (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
             (
                 READS_STATES,
-                answers::say(&answers::exec(0, &format!("{exited}\n"))),
+                Exec::exited(0, &format!("{exited}\n"), "")
+                    .answer()
+                    .script(),
             ),
         ]
     }
@@ -3590,7 +3603,10 @@ mod tests {
     async fn a_helper_restarted_on_this_sheepys_goes_on_with_the_same_conversation() {
         let mut cases = helper_stops("abc12345");
         cases.extend([
-            (r#""rm "*"#, answers::say(r#"{"removed":"ar/t3"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"ar/t3"})).script(),
+            ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("ar/t6")),
         ]);
@@ -3606,9 +3622,9 @@ mod tests {
         )
         .await;
         assert_eq!(new, Ok("ar/t6".to_string()));
-        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
-        assert_eq!(fed, r#"{"c":"stop"}"#);
         let got = herdr.calls();
+        assert_eq!(got[0][..2], ["exec", "-i"]);
+        assert_eq!(herdr.stdin(0).unwrap(), br#"{"c":"stop"}"#);
         let key = helper_key(&got);
         assert_ne!(key, "abc12345", "a new helper, with a key of its own");
         let mut run = argv(&[
@@ -3639,7 +3655,7 @@ mod tests {
             None,
             None,
         ));
-        let tail = calls_of(&[argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run]);
+        let tail = [argv(&["rm", "ar/t3"]), look_for("ar", "claude"), run];
         assert_eq!(got[got.len() - tail.len()..], tail[..]);
         assert_eq!(
             agent_restart(
@@ -3660,18 +3676,22 @@ mod tests {
     async fn open_in_terminal_stops_the_helper_then_resumes_there_in_its_group() {
         let mut cases = helper_stops("abc12345");
         cases.extend([
-            (r#""rm "*"#, answers::say(r#"{"removed":"ot/t3"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"ot/t3"})).script(),
+            ),
             (LOOKS_FOR_PROGRAM, program_found("claude")),
             (r#""run "*"#, started_as("ot/t7")),
             (
                 r#""label "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "ot/t7",
                     "live",
                     "/srv/shop",
                     labels(&[("sheepy.group", "Shop")]),
                     Value::Null,
-                )),
+                ))
+                .script(),
             ),
         ]);
         let herdr = core_answering(&cases);
@@ -3703,12 +3723,12 @@ mod tests {
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--resume", CLAUDE_SESSION]));
         let got = herdr.calls();
-        let tail = calls_of(&[
+        let tail = [
             argv(&["rm", "ot/t3"]),
             look_for("ot", "claude"),
             terminal,
             argv(&["label", "ot/t7", "sheepy.group=Shop"]),
-        ]);
+        ];
         assert_eq!(got[got.len() - tail.len()..], tail[..]);
     }
 
@@ -3743,8 +3763,8 @@ mod tests {
         );
         // Only the two stop commands were sent: nothing removed or started.
         let got = herdr.calls();
-        let send = |call: &str| {
-            let name = call.rsplit(' ').next().unwrap().to_string();
+        let send = |call: &[String]| {
+            let name = call.last().unwrap().clone();
             argv(&[
                 "exec",
                 "-i",
@@ -3761,7 +3781,7 @@ mod tests {
                 &name,
             ])
         };
-        assert_eq!(got, calls_of(&[send(&got[0]), send(&got[1])]));
+        assert_eq!(got, vec![send(&got[0]), send(&got[1])]);
     }
 
     #[tokio::test]
@@ -3771,18 +3791,18 @@ mod tests {
             // Codex isn't there: the lookup prints the mark alone.
             (
                 r#"*SHEEPY-PATH*" sh codex""#,
-                answers::say(&answers::exec(0, "SHEEPY-PATH:\n")),
+                Exec::exited(0, "SHEEPY-PATH:\n", "").answer().script(),
             ),
         ]);
         assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
         assert_eq!(prewarm(Some("pw".into())).await, ["claude"]);
         assert_eq!(
             herdr.calls(),
-            calls_of(&[
+            vec![
                 look_for("pw", "claude"),
                 look_for("pw", "codex"),
                 look_for("pw", "codex")
-            ]),
+            ],
             "claude's path is kept; codex is looked for again"
         );
         assert_eq!(
@@ -3806,7 +3826,9 @@ mod tests {
     }
 
     fn folder_is(state: &str, path: &str) -> String {
-        answers::say(&answers::exec(0, &format!("{state}\t{path}\n")))
+        Exec::exited(0, &format!("{state}\t{path}\n"), "")
+            .answer()
+            .script()
     }
 
     fn checking(machine: &str, folder: &str) -> Vec<String> {
@@ -3827,20 +3849,21 @@ mod tests {
     }
 
     /// The calls after the first `skip`.
-    fn after(herdr: &Herdr, skip: usize) -> Vec<String> {
+    fn after(herdr: &Herdr, skip: usize) -> Vec<Vec<String>> {
         herdr.calls()[skip..].to_vec()
     }
 
-    /// How many lines prewarm's two lookups are in `.calls()`.
-    fn warming(machine: &str) -> usize {
-        calls_of(&[look_for(machine, "claude"), look_for(machine, "codex")]).len()
-    }
+    /// How many calls prewarm's lookups are: Claude Code's and Codex's.
+    const WARMING: usize = 2;
 
     #[tokio::test]
     async fn a_new_session_starts_in_sheepys_chat_in_its_folder_group_and_name() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns1"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns1"])).script(),
+            ),
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
             (r#""run "*"#, started_as("ns1/t4")),
             (
@@ -3865,7 +3888,7 @@ mod tests {
         )
         .await;
         assert_eq!(r, Ok("ns1/t4".to_string()));
-        let got = after(&herdr, warming("ns1"));
+        let got = after(&herdr, WARMING);
         let key = helper_key(&got);
         let mut run = argv(&[
             "run",
@@ -3897,12 +3920,12 @@ mod tests {
         ));
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 argv(&["machine", "ls", "--json"]),
                 checking("ns1", "/srv/shop"),
                 run,
                 read_state("ns1", &key)
-            ])
+            ]
         );
         assert_eq!(
             names(&clock),
@@ -3914,7 +3937,10 @@ mod tests {
     async fn a_new_session_whose_chat_cant_start_runs_in_a_terminal() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns2"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns2"])).script(),
+            ),
             (CHECKS_A_FOLDER, folder_is("dir", "/srv/shop")),
             (r#""run "*" python3 "*"#, started_as("ns2/t4")),
             (r#""run "*"#, started_as("ns2/t5")),
@@ -3924,15 +3950,19 @@ mod tests {
             ),
             (
                 r#""kill "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "ns2/t4",
                     "finished",
                     "/srv/shop",
                     labels(&[]),
                     Value::Null,
-                )),
+                ))
+                .script(),
             ),
-            (r#""rm "*"#, answers::say(r#"{"removed":"ns2/t4"}"#)),
+            (
+                r#""rm "*"#,
+                Answer::ok(&json!({"removed":"ns2/t4"})).script(),
+            ),
         ]);
         let herdr = core_answering(&cases);
         warmed("ns2").await;
@@ -3970,7 +4000,7 @@ mod tests {
         terminal.extend(claude_in_a_terminal());
         terminal.extend(argv(&["--model", "opus", "--name", "Brie Otter"]));
         let got = herdr.calls();
-        let tail = calls_of(&[argv(&["kill", "ns2/t4"]), argv(&["rm", "ns2/t4"]), terminal]);
+        let tail = [argv(&["kill", "ns2/t4"]), argv(&["rm", "ns2/t4"]), terminal];
         assert_eq!(got[got.len() - tail.len()..], tail[..]);
         assert_eq!(
             names(&clock),
@@ -3982,7 +4012,10 @@ mod tests {
     async fn a_new_codex_session_asked_for_a_terminal_gets_one_at_once() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns3"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns3"])).script(),
+            ),
             (r#""run "*"#, started_as("ns3/t2")),
         ]);
         let herdr = core_answering(&cases);
@@ -4019,8 +4052,8 @@ mod tests {
             "model_reasoning_effort=high",
         ]);
         assert_eq!(
-            after(&herdr, warming("ns3")),
-            calls_of(&[argv(&["machine", "ls", "--json"]), terminal])
+            after(&herdr, WARMING),
+            vec![argv(&["machine", "ls", "--json"]), terminal]
         );
     }
 
@@ -4028,12 +4061,12 @@ mod tests {
     async fn a_new_session_on_a_host_herdr_core_doesnt_reach_adds_it_first() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["vps"]))),
+            (r#""machine ls "*"#, Answer::ok(&machine_list(&["vps"])).script()),
             (
                 r#""machine add ns4 "*"#,
-                answers::say(r#"{"name":"ns4","target":"ns4","id":"id-ns4","host":"ns4.example.com","version":"0.1.21"}"#),
+                Answer::ok(&json!({"name":"ns4","target":"ns4","id":"id-ns4","host":"ns4.example.com","version":"0.1.21"})).script(),
             ),
-            (r#""machine add "*"#, format!("echo 'ssh: Could not resolve hostname nowhere' >&2; {}", answers::fail(5, "unreachable", "nowhere is unreachable: ssh exited with 255", ""))),
+            (r#""machine add "*"#, format!("echo 'ssh: Could not resolve hostname nowhere' >&2; {}", Answer::error(Kind::Unreachable, "nowhere is unreachable: ssh exited with 255", "").script())),
             (r#""run "*"#, started_as("ns4/t1")),
         ]);
         let herdr = core_answering(&cases);
@@ -4064,8 +4097,8 @@ mod tests {
         ]);
         terminal.extend(claude_in_a_terminal());
         assert_eq!(
-            after(&herdr, warming("ns4")),
-            calls_of(&[
+            after(&herdr, WARMING),
+            vec![
                 argv(&["machine", "ls", "--json"]),
                 argv(&[
                     "machine",
@@ -4077,7 +4110,7 @@ mod tests {
                     "--json"
                 ]),
                 terminal
-            ])
+            ]
         );
         let r = start_session(
             &mut timing::Clock::new(),
@@ -4116,7 +4149,10 @@ mod tests {
     async fn a_new_session_in_a_folder_that_isnt_one_says_so() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns5"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns5"])).script(),
+            ),
             (
                 r#"*"s=missing"*" sh /etc/hosts""#,
                 folder_is("file", "/etc/hosts"),
@@ -4127,7 +4163,7 @@ mod tests {
             ),
             (
                 r#"*"s=missing"*" sh /root/x""#,
-                answers::say(&answers::exec_with_stderr(2, "", "sh: can't cd\n")),
+                Exec::exited(2, "", "sh: can't cd\n").answer().script(),
             ),
         ]);
         let herdr = core_answering(&cases);
@@ -4164,8 +4200,8 @@ mod tests {
         );
         assert_eq!(start("-rf", None).await, Err("not a folder".to_string()));
         assert_eq!(
-            after(&herdr, warming("ns5")),
-            calls_of(&[
+            after(&herdr, WARMING),
+            vec![
                 argv(&["machine", "ls", "--json"]),
                 checking("ns5", "/etc/hosts"),
                 argv(&["machine", "ls", "--json"]),
@@ -4173,7 +4209,7 @@ mod tests {
                 argv(&["machine", "ls", "--json"]),
                 checking("ns5", "/root/x"),
                 argv(&["machine", "ls", "--json"]),
-            ]),
+            ],
             "nothing started, and an option is never looked at"
         );
     }
@@ -4182,19 +4218,20 @@ mod tests {
     async fn a_new_session_creates_its_folder_when_asked() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns6"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns6"])).script(),
+            ),
             (CHECKS_A_FOLDER, folder_is("missing", "/home/me/new one")),
             (
                 r#"*"mkdir -p --"*" sh /home/me/new one""#,
-                answers::say(&answers::exec(0, "")),
+                Exec::exited(0, "", "").answer().script(),
             ),
             (
                 MAKES_A_FOLDER,
-                answers::say(&answers::exec_with_stderr(
-                    1,
-                    "",
-                    "mkdir: /home/me/ro: Permission denied\n",
-                )),
+                Exec::exited(1, "", "mkdir: /home/me/ro: Permission denied\n")
+                    .answer()
+                    .script(),
             ),
             (r#""run "*"#, started_as("ns6/t1")),
         ]);
@@ -4243,13 +4280,13 @@ mod tests {
         ]);
         terminal.extend(claude_in_a_terminal());
         assert_eq!(
-            after(&herdr, warming("ns6")),
-            calls_of(&[
+            after(&herdr, WARMING),
+            vec![
                 argv(&["machine", "ls", "--json"]),
                 checking("ns6", "~/new one"),
                 mkdir,
                 terminal
-            ])
+            ]
         );
         assert_eq!(names(&clock), ["machine", "look", "create", "terminal"]);
     }
@@ -4258,15 +4295,16 @@ mod tests {
     async fn a_new_sessions_folder_that_cant_be_created_says_why() {
         let mut cases = programs_found();
         cases.extend([
-            (r#""machine ls "*"#, answers::say(&machine_list(&["ns7"]))),
+            (
+                r#""machine ls "*"#,
+                Answer::ok(&machine_list(&["ns7"])).script(),
+            ),
             (CHECKS_A_FOLDER, folder_is("missing", "/home/me/ro")),
             (
                 MAKES_A_FOLDER,
-                answers::say(&answers::exec_with_stderr(
-                    1,
-                    "",
-                    "mkdir: /home/me/ro: Permission denied\n",
-                )),
+                Exec::exited(1, "", "mkdir: /home/me/ro: Permission denied\n")
+                    .answer()
+                    .script(),
             ),
         ]);
         let _herdr = core_answering(&cases);
@@ -4330,13 +4368,14 @@ mod tests {
             start(Some("codex"), None, Some("max+")).await,
             Err("not a Codex reasoning effort: max+".to_string())
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     #[tokio::test]
     async fn a_pasted_image_is_saved_on_its_sessions_machine() {
         use base64::Engine as _;
-        let herdr = Herdr::new(r#"cat > "$0.input"; echo "/home/me/.sheepy/images/$7""#);
+        // SAVE_IMAGE runs for real, in the stand-in machine's home.
+        let herdr = Herdr::machine("");
         let png = b"\x89PNG\r\n\x1a\n fake";
         let data = base64::engine::general_purpose::STANDARD.encode(png);
         let path = save_image(Some("si".into()), "PNG".into(), data)
@@ -4369,22 +4408,27 @@ mod tests {
                 name
             ]])
         );
-        assert_eq!(
-            std::fs::read(herdr.dir().join("herdr-core.input")).unwrap(),
-            png
-        );
+        assert_eq!(herdr.stdin(0).unwrap(), png);
+        let saved = herdr.home().join(".sheepy/images").join(name);
+        assert_eq!(std::fs::read(saved).unwrap(), png);
     }
 
     #[tokio::test]
     async fn an_image_that_cant_be_saved_or_isnt_one_says_so() {
-        let herdr =
-            Herdr::new(r#"cat > /dev/null; echo 'mkdir: Read-only file system' >&2; exit 1"#);
+        let herdr = Herdr::answering(
+            &Exec::exited(
+                1,
+                "",
+                "mkdir: cannot create directory: Read-only file system\n",
+            )
+            .raw(),
+        );
         assert_eq!(
             save_image(Some("si2".into()), "gif".into(), "R0lGODlh".into()).await,
             Err("couldn't save the image on si2".to_string())
         );
         let got = herdr.calls();
-        let name = got[0].rsplit(' ').next().unwrap();
+        let name = got[0].last().unwrap();
         assert!(
             name.starts_with("pasted-") && name.ends_with(".gif"),
             "{name}"
@@ -4427,31 +4471,32 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#""get "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "tf/t1",
                     "live",
                     "/srv/shop",
                     labels(&[]),
                     blocked("Do you trust the files in this folder?"),
-                )),
+                ))
+                .script(),
             ),
             (
                 r#""read "*"#,
-                format!("printf '%s' {}", answers::quote(TRUST_SCREEN)),
+                format!("printf '%s' {}", hc::fake::quote(TRUST_SCREEN)),
             ),
             (
                 r#""keys "*"#,
-                answers::say(r#"{"status":"working","turn":1}"#),
+                Answer::ok(&json!({"status":"working","turn":1})).script(),
             ),
         ]);
         trust_folder("tf/t1".into()).await;
         assert_eq!(
             herdr.calls(),
-            [
-                "get tf/t1 --json",
-                "read tf/t1 --lines 30",
-                "keys tf/t1 down enter"
-            ]
+            calls(&[
+                &["get", "tf/t1", "--json"],
+                &["read", "tf/t1", "--lines", "30"],
+                &["keys", "tf/t1", "down", "enter"]
+            ])
         );
     }
 
@@ -4468,19 +4513,19 @@ mod tests {
             );
             let busy = answers::terminal("tg/t1", "live", "/w", labels(&[]), working());
             let herdr = Herdr::new(&format!(
-                r#"if [ -e "$0.asked" ]; then {}; else touch "$0.asked"; {}; fi"#,
-                answers::say(&busy),
-                answers::say(&ask)
+                r#"if [ -e "$HERDR_STAND_IN/asked" ]; then {}; else touch "$HERDR_STAND_IN/asked"; {}; fi"#,
+                Answer::ok(&busy).script(),
+                Answer::ok(&ask).script()
             ));
             trust_folder("tg/t1".into()).await;
             assert_eq!(
                 herdr.calls(),
-                ["get tg/t1 --json", "get tg/t1 --json"],
+                calls(&[&["get", "tg/t1", "--json"], &["get", "tg/t1", "--json"]]),
                 "nothing pressed"
             );
         }
         {
-            let herdr = Herdr::new(&answers::say(&answers::terminal(
+            let herdr = Herdr::answering(&Answer::ok(&answers::terminal(
                 "th/t1",
                 "finished",
                 "/w",
@@ -4488,12 +4533,12 @@ mod tests {
                 Value::Null,
             )));
             trust_folder("th/t1".into()).await;
-            assert_eq!(herdr.calls(), ["get th/t1 --json"]);
+            assert_eq!(herdr.calls(), calls(&[&["get", "th/t1", "--json"]]));
         }
         {
-            let herdr = Herdr::new(&answers::not_found("ti/t1"));
+            let herdr = Herdr::answering(&answers::not_found("ti/t1"));
             trust_folder("ti/t1".into()).await;
-            assert_eq!(herdr.calls(), ["get ti/t1 --json"]);
+            assert_eq!(herdr.calls(), calls(&[&["get", "ti/t1", "--json"]]));
         }
     }
 
@@ -4502,13 +4547,14 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#""get "*"#,
-                answers::say(&answers::terminal(
+                Answer::ok(&answers::terminal(
                     "tj/t1",
                     "live",
                     "/w",
                     labels(&[]),
                     blocked("trust this MCP server?"),
-                )),
+                ))
+                .script(),
             ),
             (
                 r#""read "*"#,
@@ -4516,16 +4562,18 @@ mod tests {
             ),
         ]);
         trust_folder("tj/t1".into()).await;
-        assert_eq!(herdr.calls(), ["get tj/t1 --json", "read tj/t1 --lines 30"]);
+        assert_eq!(
+            herdr.calls(),
+            calls(&[
+                &["get", "tj/t1", "--json"],
+                &["read", "tj/t1", "--lines", "30"]
+            ])
+        );
     }
 
     #[test]
     fn ssh_config_hosts_are_named_ones_from_it_and_what_it_includes() {
-        let home = std::env::temp_dir().join(format!(
-            "sheepy-ssh-{}-ssh_config_hosts_are_named_ones",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".ssh/conf.d")).unwrap();
         std::fs::create_dir_all(home.join("dots")).unwrap();
         let absolute = home.join("dots/abs_config");
@@ -4545,7 +4593,7 @@ mod tests {
         std::fs::write(home.join("dots/tilde"), "Host tilde-box\n").unwrap();
         std::fs::write(&absolute, "  Host   abs-box  \n").unwrap();
         assert_eq!(
-            config_hosts_in(&home),
+            config_hosts(),
             [
                 "abs-box",
                 "build-box",
@@ -4556,33 +4604,28 @@ mod tests {
             ],
             "sorted, without wildcards or negations, each file read once"
         );
-        assert_eq!(
-            config_hosts_in(&home.join("nobody")),
-            Vec::<String>::new(),
-            "no config"
-        );
-        let _ = std::fs::remove_dir_all(&home);
+        let _nobody = hc::fake::Home::new();
+        assert_eq!(config_hosts(), Vec::<String>::new(), "no config");
     }
 
     #[tokio::test]
     async fn the_helper_commands_go_to_its_machine() {
         let state = r#"abc12345	{"agent": "codex", "state": "idle", "pid": 4242, "version": 7}"#;
         let herdr = core_answering(&[
-            (r#""exec -i "*"#, r#"cat > "$0.input""#.to_string()),
+            (r#""exec -i "*"#, Exec::exited(0, "", "").raw().script()),
             (
                 READS_STATES,
-                answers::say(&answers::exec(0, &format!("{state}\n"))),
+                Exec::exited(0, &format!("{state}\n"), "").answer().script(),
             ),
             (
                 r#"*"rm -rf --"*"#,
-                answers::say(&answers::exec(0, "aaaa0001\n")),
+                Exec::exited(0, "aaaa0001\n", "").answer().script(),
             ),
             (
                 r#"*"touch "*"#,
-                answers::say(&answers::exec(
-                    0,
-                    "/home/me/.sheepy/agents/abc12345/events.jsonl",
-                )),
+                Exec::exited(0, "/home/me/.sheepy/agents/abc12345/events.jsonl", "")
+                    .answer()
+                    .script(),
             ),
         ]);
         let on = || Some("hm".to_string());
@@ -4595,9 +4638,10 @@ mod tests {
             .await,
             Ok(())
         );
+        assert_eq!(herdr.calls()[0][..2], ["exec", "-i"]);
         assert_eq!(
-            std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap(),
-            r#"{"c":"effort","effort":"high"}"#
+            herdr.stdin(0).unwrap(),
+            br#"{"c":"effort","effort":"high"}"#
         );
         assert_eq!(
             agent_states(on()).await.unwrap(),
@@ -4614,7 +4658,7 @@ mod tests {
             "/home/me/.sheepy/agents/abc12345/events.jsonl"
         );
         let got = herdr.calls();
-        let name = got[0].rsplit(' ').next().unwrap();
+        let name = got[0].last().unwrap();
         let exec = |script: &str, timeout: &str, args: &[&str]| {
             let mut a = argv(&[
                 "exec",
@@ -4634,7 +4678,7 @@ mod tests {
         };
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 argv(&[
                     "exec",
                     "-i",
@@ -4653,7 +4697,7 @@ mod tests {
                 exec(agentd::STATES, "20", &[]),
                 exec(agentd::CLEAN, "30", &["abc12345"]),
                 exec(agentd::ENSURE, "20", &["abc12345"]),
-            ])
+            ]
         );
     }
 
@@ -4723,11 +4767,11 @@ mod tests {
     #[tokio::test]
     async fn the_event_feed_goes_to_the_window_and_its_full_pictures_are_kept() {
         // events --json: its snapshot, a change, a line that isn't JSON; then it ends.
-        let change = r#"{"seq":13,"event":"status","address":"t3","status":{"state":"idle"}}"#;
+        let change =
+            json!({ "seq": 13, "event": "status", "address": "t3", "status": { "state": "idle" } });
         let herdr = Herdr::new(&format!(
-            "{}; {}; echo 'not json'",
-            answers::say(&snapshot()),
-            answers::say(change)
+            "{}; echo 'not json'",
+            events(&[snapshot(), change.clone()])
         ));
         let (app, terminals) = mock_app_hearing("terminals");
         let (core_tx, core) = std::sync::mpsc::channel();
@@ -4735,12 +4779,9 @@ mod tests {
             let _ = core_tx.send(serde_json::from_str::<Value>(e.payload()).unwrap());
         });
         follow_events(app.handle(), EVENTS_QUIET).await;
-        let snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        let snapshot = snapshot();
         assert_eq!(heard(&terminals), snapshot);
-        assert_eq!(
-            heard(&terminals),
-            serde_json::from_str::<Value>(change).unwrap()
-        );
+        assert_eq!(heard(&terminals), change);
         assert_eq!(heard(&core), json!({ "state": "disconnected" }));
         assert_eq!(
             terminals.try_recv().ok(),
@@ -4752,22 +4793,22 @@ mod tests {
             Some(snapshot),
             "a change isn't a picture"
         );
-        assert_eq!(herdr.calls(), ["events --json"]);
+        assert_eq!(herdr.calls(), calls(&[&["events", "--json"]]));
         drop(herdr);
         follow_events(app.handle(), EVENTS_QUIET).await;
         assert_eq!(
             heard(&core),
-            json!({ "state": "missing", "error": "No such file or directory (os error 2)" }),
+            json!({ "state": "missing", "error": "Not a directory (os error 20)" }),
             "no herdr-core"
         );
     }
 
     #[tokio::test]
     async fn a_refresh_sends_and_keeps_the_full_picture_now() {
-        let herdr = Herdr::new(&answers::say(&snapshot()));
+        let herdr = Herdr::answering(&Answer::ok(&snapshot()));
         let (app, terminals) = mock_app_hearing("terminals");
         assert_eq!(refresh_now(app.handle().clone()).await, Ok(()));
-        let snapshot: Value = serde_json::from_str(&snapshot()).unwrap();
+        let snapshot = snapshot();
         assert_eq!(heard(&terminals), snapshot);
         assert_eq!(
             app.state::<Latest>().0.lock().unwrap().clone(),
@@ -4778,7 +4819,11 @@ mod tests {
             Ok(snapshot),
             "the terminals command gives the kept one"
         );
-        assert_eq!(herdr.calls(), ["events --json"], "without asking again");
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["events", "--json"]]),
+            "without asking again"
+        );
         drop(herdr);
         let _herdr = Herdr::new("exit 1");
         assert_eq!(
@@ -4896,7 +4941,7 @@ mod tests {
                 timing("new", Some("tm4"), false, &[]),
             ]
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     #[tokio::test]
@@ -4951,12 +4996,12 @@ mod tests {
         ));
         assert_eq!(
             got,
-            calls_of(&[
+            vec![
                 stopping("tv", "5150", "codex"),
                 look_for("tv", "codex"),
                 run,
                 read_state("tv", &key)
-            ])
+            ]
         );
         assert_eq!(
             timings_kept(&app),
@@ -4993,21 +5038,49 @@ mod tests {
             take(5150, "kiro").await,
             Err("Sheepy doesn't start kiro sessions".to_string())
         );
-        assert_eq!(herdr.calls(), calls_of(&[stopping("tw", "5150", "codex")]));
+        assert_eq!(herdr.calls(), vec![stopping("tw", "5150", "codex")]);
         assert_eq!(timings_kept(&app), [], "nothing was resumed");
     }
 
     // ---- Commands that hand a machine's question to another module ----
 
-    /// The first line of each exec call: where it ran, for how long at
-    /// most, and its script's first line (the rest is that module's).
-    fn exec_heads(herdr: &Herdr) -> Vec<String> {
+    /// Each `exec --json` call, its script cut to the script's first line
+    /// (the rest is that module's own): where it ran, for how long at most,
+    /// and every argument exactly.
+    fn exec_heads(herdr: &Herdr) -> Vec<Vec<String>> {
         herdr
             .calls()
             .into_iter()
-            .filter(|c| c.starts_with("exec --json "))
+            .filter(|c| c.starts_with(&["exec".to_string(), "--json".to_string()]))
+            .map(|mut c| {
+                c[9] = c[9].lines().next().unwrap_or("").to_string();
+                c
+            })
             .collect()
     }
+
+    /// `exec_heads`' form of a call of `script` (its first line) on
+    /// `machine`, with `args` after it.
+    fn exec_head(machine: &str, timeout: &str, script: &str, args: &[&str]) -> Vec<String> {
+        let mut call = argv(&[
+            "exec",
+            "--json",
+            "--on",
+            machine,
+            "--timeout",
+            timeout,
+            "--",
+            "sh",
+            "-c",
+            script,
+            "sh",
+        ]);
+        call.extend(argv(args));
+        call
+    }
+
+    /// agents.py, as logs.rs's PYTHON is given it.
+    const AGENTS_PY: &str = include_str!("agents.py");
 
     /// The first line of logs.rs's PYTHON, which runs agents.py there.
     const RUNS_AGENTS_PY: &str = "command -v python3 >/dev/null 2>&1 || exit 1";
@@ -5017,8 +5090,14 @@ mod tests {
         let found = r#"{"sessions":[{"agent":"codex","pid":5150,"cwd":"/srv/api","session":"01a23391-ddb5-7183-a25d-c6052d8c7d86"}]}"#;
         let tasks = r#"{"sessions":[{"id":"01a23391-ddb5-7183-a25d-c6052d8c7d86","name":"Fix the build"}]}"#;
         let herdr = core_answering(&[
-            (r#"*" discover""#, answers::say(&answers::exec(0, found))),
-            (r#"*" codex-tasks""#, answers::say(&answers::exec(0, tasks))),
+            (
+                r#"*" discover""#,
+                Exec::exited(0, found, "").answer().script(),
+            ),
+            (
+                r#"*" codex-tasks""#,
+                Exec::exited(0, tasks, "").answer().script(),
+            ),
         ]);
         assert_eq!(
             discover(Some("dv".into())).await,
@@ -5028,8 +5107,13 @@ mod tests {
             codex_tasks(Some("dv".into())).await,
             Ok(serde_json::from_str::<Value>(tasks).unwrap())
         );
-        let head = format!("exec --json --on dv --timeout 30 -- sh -c {RUNS_AGENTS_PY}");
-        assert_eq!(exec_heads(&herdr), [head.clone(), head]);
+        assert_eq!(
+            exec_heads(&herdr),
+            [
+                exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "discover"]),
+                exec_head("dv", "30", RUNS_AGENTS_PY, &[AGENTS_PY, "codex-tasks"]),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -5039,26 +5123,27 @@ mod tests {
             (LOOKS_FOR_PROGRAM, program_found("codex")),
             (
                 r#"*" codex-models /home/me/.local/bin/codex""#,
-                answers::say(&answers::exec(0, models_)),
+                Exec::exited(0, models_, "").answer().script(),
             ),
         ]);
         assert_eq!(
             codex_models(Some("cm".into())).await,
             Ok(serde_json::from_str::<Value>(models_).unwrap())
         );
-        let got = herdr.calls();
+        let mut look = look_for("cm", "codex");
+        look[9] = PROGRAM_LOOK.lines().next().unwrap().to_string();
         assert_eq!(
-            got[..calls_of(&[look_for("cm", "codex")]).len()],
-            calls_of(&[look_for("cm", "codex")])[..]
-        );
-        assert_eq!(
-            exec_heads(&herdr).last().map(String::as_str),
-            Some(format!("exec --json --on cm --timeout 60 -- sh -c {RUNS_AGENTS_PY}").as_str())
-        );
-        assert_eq!(
-            got.last().map(String::as_str),
-            Some(" codex-models /home/me/.local/bin/codex"),
-            "PYTHON ends on a line of its own, then the program found there"
+            exec_heads(&herdr),
+            [
+                look,
+                exec_head(
+                    "cm",
+                    "60",
+                    RUNS_AGENTS_PY,
+                    &[AGENTS_PY, "codex-models", "/home/me/.local/bin/codex"]
+                ),
+            ],
+            "the program found there"
         );
     }
 
@@ -5069,25 +5154,27 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#"*"requestedModel"*" sh 4242""#,
-                answers::say(&answers::exec(
-                    0,
-                    "4242\topus\thigh\t2026-12-17T22:00:00Z\n",
-                )),
+                Exec::exited(0, "4242\topus\thigh\t2026-12-17T22:00:00Z\n", "")
+                    .answer()
+                    .script(),
             ),
             (
                 r#"*subagents*"#,
-                answers::say(&answers::exec(
+                Exec::exited(
                     0,
                     &format!("a1b2\t{sub}\t2048\t1765000000\t{{\"agentType\":\"Explore\"}}\n"),
-                )),
+                    "",
+                )
+                .answer()
+                .script(),
             ),
             (
                 r#"*"grep -b -m1"*"#,
-                answers::say(&answers::exec(0, "51234\n")),
+                Exec::exited(0, "51234\n", "").answer().script(),
             ),
             (
                 r#"*"sessionId"*" sh 4242""#,
-                answers::say(&answers::exec(0, &format!("{log}\n"))),
+                Exec::exited(0, &format!("{log}\n"), "").answer().script(),
             ),
         ]);
         assert_eq!(
@@ -5116,18 +5203,14 @@ mod tests {
             locate("md/t3".into(), 4242).await,
             Ok(Some(log.to_string()))
         );
-        let heads: Vec<String> = herdr
-            .calls()
-            .into_iter()
-            .filter(|c| c.starts_with("exec "))
-            .collect();
+        let uuid = "ce8d6c6f-2c24-47b2-81a4-87101703756b";
         assert_eq!(
-            heads,
+            exec_heads(&herdr),
             [
-                "exec --json --on md --timeout 30 -- sh -c ",
-                "exec --json --on md --timeout 30 -- sh -c ",
-                "exec --json --on md --timeout 60 -- sh -c [ -f \"$1\" ] || exit 0",
-                "exec --json --on md --timeout 30 -- sh -c ",
+                exec_head("md", "30", "", &["4242"]),
+                exec_head("md", "30", "", &[log]),
+                exec_head("md", "60", "[ -f \"$1\" ] || exit 0", &[log, uuid]),
+                exec_head("md", "30", "", &["4242"]),
             ],
             "each on the session's machine (these scripts start on a line of their own)"
         );
@@ -5135,15 +5218,7 @@ mod tests {
             log_line_of(Some("md".into()), "notes.txt".into(), "ce8d6c6f".into()).await,
             Err("not a conversation's log and record".to_string())
         );
-        assert_eq!(
-            herdr
-                .calls()
-                .iter()
-                .filter(|c| c.starts_with("exec "))
-                .count(),
-            4,
-            "not asked"
-        );
+        assert_eq!(herdr.calls().len(), 4, "not asked");
     }
 
     #[tokio::test]
@@ -5152,16 +5227,14 @@ mod tests {
         let herdr = core_answering(&[
             (
                 r#"*" page --file "*"#,
-                answers::say(&answers::exec(0, page_)),
+                Exec::exited(0, page_, "").answer().script(),
             ),
             // encontra missing: the shell's "not found", exit 127.
             (
                 r#"*" query "*"#,
-                answers::say(&answers::exec_with_stderr(
-                    127,
-                    "",
-                    "sh: encontra: not found\n",
-                )),
+                Exec::exited(127, "", "sh: encontra: not found\n")
+                    .answer()
+                    .script(),
             ),
         ]);
         assert_eq!(
@@ -5205,7 +5278,7 @@ mod tests {
         };
         assert_eq!(
             herdr.calls(),
-            calls_of(&[
+            vec![
                 search_with(
                     "120",
                     &[
@@ -5219,16 +5292,14 @@ mod tests {
                     ]
                 ),
                 search_with("60", &["query", "build failed"]),
-            ])
+            ]
         );
     }
 
     #[tokio::test]
     async fn the_folders_in_a_folder_on_a_machine() {
-        let herdr = Herdr::new(&answers::say(&answers::exec(
-            0,
-            "dir\t/home/me/code\nshop\napi\n",
-        )));
+        let herdr =
+            Herdr::answering(&Exec::exited(0, "dir\t/home/me/code\nshop\napi\n", "").answer());
         assert_eq!(
             list_dirs(Some("ld".into()), "  ".into()).await,
             Ok(json!({ "state": "dir", "path": "/home/me/code", "dirs": ["shop", "api"] }))
@@ -5239,7 +5310,7 @@ mod tests {
         );
         assert_eq!(
             herdr.calls(),
-            calls_of(&[argv(&[
+            vec![argv(&[
                 "exec",
                 "--json",
                 "--on",
@@ -5252,7 +5323,7 @@ mod tests {
                 LIST_DIRS,
                 "sh",
                 "~",
-            ])]),
+            ])],
             "an empty folder is the home folder; an option isn't asked about"
         );
     }
@@ -5304,14 +5375,18 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_what_the_process_started_too() {
+        let _home = hc::fake::Home::new();
         // A launcher (sh) whose real program (sleep) runs below it.
-        let mut child = tokio::process::Command::new("sh")
-            .args(["-c", "sleep 30 & echo $! ; wait"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        // Started in a group of its own: ended, sleep and all, if the test
+        // fails before STOP ends it.
+        let mut child = hc::spawn_local(
+            hc::local_command("sh")
+                .args(["-c", "sleep 30 & echo $! ; wait"])
+                .stdout(std::process::Stdio::piped()),
+        )
+        .unwrap();
         let pid = child.id().unwrap().to_string();
-        let mut out = tokio::io::BufReader::new(child.stdout.take().unwrap());
+        let mut out = tokio::io::BufReader::new(child.stdout().unwrap());
         let mut kid = String::new();
         tokio::io::AsyncBufReadExt::read_line(&mut out, &mut kid)
             .await
@@ -5372,18 +5447,19 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let _home = hc::fake::Home::new();
+        let child = hc::spawn_local(hc::local_command("sleep").arg("30")).unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
         let out = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
-        assert_eq!(out.code, 0, "{}", out.stdout);
+        assert_eq!((out.code, out.stdout.as_str()), (0, "stopped\n"));
         let _ = child.wait().await;
-        let gone = hc::sh(None, STOP, &[&pid, "sleep"], 20).await.unwrap();
-        assert_eq!((gone.code, gone.stdout.trim()), (0, "gone"));
+        // Not the pid just reaped, which another process may have now: one
+        // no process can have (beyond Linux's and macOS's largest).
+        let none = i32::MAX.to_string();
+        let gone = hc::sh(None, STOP, &[&none, "sleep"], 20).await.unwrap();
+        assert_eq!((gone.code, gone.stdout.as_str()), (0, "gone\n"));
     }
 
     #[test]
@@ -5429,14 +5505,12 @@ mod tests {
 
     #[test]
     fn the_program_is_found_as_a_file_not_a_function() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = hc::fake::Folder::new();
         let exe = dir.join("codex");
         // Not executable yet: it must not be taken for the program.
         std::fs::write(&exe, "").unwrap();
         let run = |path: &str| {
-            let out = std::process::Command::new("/bin/sh")
+            let out = hc::fake::command("/bin/sh")
                 .arg("-c")
                 .arg(PROGRAM_LOOK)
                 .arg("sh")
@@ -5454,7 +5528,148 @@ mod tests {
             program_path(&run(dir.to_str().unwrap()), "codex").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A program found is remembered, for this test's thread only: another
+    /// test (thread) asks its own stand-in again.
+    #[tokio::test]
+    async fn programs_found_are_remembered_per_test() {
+        let codex_in = |herdr: &hc::fake::Herdr| {
+            let codex = herdr.home().join("bin/codex");
+            std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+            hc::fake::write_program(&codex, "#!/bin/sh\n");
+            codex.to_str().unwrap().to_string()
+        };
+        let here = hc::fake::Herdr::machine("");
+        let codex = codex_in(&here);
+        assert_eq!(
+            agent_argv(Some("vps"), Agent::Codex).await,
+            [codex.as_str()]
+        );
+        assert_eq!(
+            agent_argv(Some("vps"), Agent::Codex).await,
+            [codex.as_str()]
+        );
+        assert_eq!(here.calls().len(), 1, "asked once");
+        let (argv, codex, asked) = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let herdr = hc::fake::Herdr::machine("");
+                let codex = codex_in(&herdr);
+                let argv = agent_argv(Some("vps"), Agent::Codex).await;
+                (argv, codex, herdr.calls().len())
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!((argv, asked), (vec![codex], 1), "its own stand-in's");
+    }
+
+    /// The models palette asks the Codex a test put in its fake home, and
+    /// no other: without one there, nothing is run.
+    #[tokio::test]
+    async fn codex_models_asks_only_a_codex_in_the_fake_home() {
+        let home = hc::fake::Home::new();
+        let none = codex_models(None).await.unwrap();
+        assert_eq!(none["models"], serde_json::json!([]));
+        let codex = home.join("bin/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        hc::fake::write_program(
+            &codex,
+            r#"#!/bin/sh
+echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list"}]}'
+"#,
+        );
+        let found = codex_models(None).await.unwrap();
+        assert_eq!(found["models"][0]["slug"], "fake-1");
+    }
+
+    /// In tests a program is found only in a test's own folders: on its
+    /// PATH or its login shell's, never the computer's (where a real
+    /// `codex` or `claude` may be).
+    #[tokio::test]
+    async fn programs_are_found_only_in_the_fake_home() {
+        let home = hc::fake::Home::new();
+        assert_eq!(
+            find_program(None, "nice").await,
+            None,
+            "the system's: not on PATH"
+        );
+        // Found outside the test's folders anyway (its .profile adds the
+        // system's): taken for not found.
+        if ["/usr/bin/nice", "/bin/nice"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists())
+        {
+            home.write(".profile", "PATH=/usr/bin:/bin:$PATH");
+            assert_eq!(find_program(None, "nice").await, None, "found outside");
+        } else {
+            eprintln!("no nice in /usr/bin or /bin: the found-outside check skipped");
+        }
+        let on_path = home.join("bin/claude");
+        std::fs::create_dir_all(on_path.parent().unwrap()).unwrap();
+        hc::fake::write_program(&on_path, "#!/bin/sh\n");
+        assert_eq!(
+            find_program(None, "claude").await.as_deref(),
+            on_path.to_str()
+        );
+        let from_profile = home.join("tools/codex");
+        std::fs::create_dir_all(from_profile.parent().unwrap()).unwrap();
+        hc::fake::write_program(&from_profile, "#!/bin/sh\n");
+        home.write(
+            ".profile",
+            &format!("PATH={}:$PATH", from_profile.parent().unwrap().display()),
+        );
+        assert_eq!(
+            find_program(None, "codex").await.as_deref(),
+            from_profile.to_str(),
+            "through the login shell"
+        );
+    }
+
+    /// Another machine's programs are its own: a path there is taken as
+    /// production takes it, tests or not.
+    #[tokio::test]
+    async fn a_program_on_another_machine_is_found_where_it_is() {
+        use hc::fake::answer::Exec;
+        let herdr = hc::fake::Herdr::answering(
+            &Exec::exited(0, "SHEEPY-PATH:/home/me/.local/bin/claude\n", "").answer(),
+        );
+        assert_eq!(
+            find_program(Some("vps"), "claude").await.as_deref(),
+            Some("/home/me/.local/bin/claude")
+        );
+        assert_eq!(herdr.calls().len(), 1);
+    }
+
+    /// A stand-in machine runs its programs on this computer, so a program
+    /// it finds outside a test's folders counts as not found, as here,
+    /// whatever its `.profile` puts on PATH: no test runs a real `codex`.
+    #[tokio::test]
+    async fn a_stand_in_machine_finds_no_program_outside_the_tests_folders() {
+        let _home = hc::fake::Home::new();
+        let herdr = hc::fake::Herdr::machine("");
+        // A folder like /usr/bin: not a test's own.
+        let system = hc::PrivateDir::new_in(&std::env::temp_dir(), "sheepy-not-a-test").unwrap();
+        let ran = system.join("ran");
+        hc::fake::write_program(
+            &system.join("codex"),
+            &format!(
+                "#!/bin/sh\necho \"$0 $*\" >> {}\necho '{{\"models\": [{{\"slug\": \"the-real-codex\", \"visibility\": \"list\"}}]}}'\n",
+                hc::fake::quote(ran.to_str().unwrap())
+            ),
+        );
+        std::fs::write(
+            herdr.home().join(".profile"),
+            format!("PATH={}:$PATH\n", system.display()),
+        )
+        .unwrap();
+        assert_eq!(find_program(Some("vps"), "codex").await, None);
+        let models = codex_models(Some("vps".into())).await;
+        assert!(!ran.exists(), "it ran: {models:?}");
     }
 
     #[test]
@@ -5564,7 +5779,8 @@ mod tests {
 
     #[tokio::test]
     async fn list_dirs_on_this_computer() {
-        let base = std::env::temp_dir().join(format!("sheepy-dirs-{}", std::process::id()));
+        let home = hc::fake::Home::new();
+        let base = hc::fake::Folder::new();
         std::fs::create_dir_all(base.join("alpha")).unwrap();
         std::fs::create_dir_all(base.join("with space")).unwrap();
         std::fs::create_dir_all(base.join(".hidden")).unwrap();
@@ -5584,9 +5800,12 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(file["state"], "file");
-        let home = list_dirs(None, "~".into()).await.unwrap();
-        assert_eq!(home["path"], std::env::var("HOME").unwrap());
-        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir(home.join("code")).unwrap();
+        let listed = list_dirs(None, "~".into()).await.unwrap();
+        assert_eq!(
+            listed,
+            serde_json::json!({"path": home.to_str().unwrap(), "state": "dir", "dirs": [".harness", ".tmp", "code"]})
+        );
     }
 
     #[test]
@@ -5609,24 +5828,27 @@ mod tests {
 
     #[tokio::test]
     async fn folder_state_on_this_computer() {
-        let home = std::env::var("HOME").unwrap();
+        let fake = hc::fake::Home::new();
+        let home = fake.to_str().unwrap().to_string();
         assert_eq!(
             folder_state_on(None, "~").await.unwrap(),
             ("dir".into(), home.clone())
         );
-        let missing = format!("/tmp/sheepy-no-such-folder-{}", std::process::id());
-        assert_eq!(folder_state_on(None, &missing).await.unwrap().0, "missing");
-        let file = format!("/tmp/sheepy-a-file-{}", std::process::id());
-        std::fs::write(&file, "x").unwrap();
-        assert_eq!(folder_state_on(None, &file).await.unwrap().0, "file");
-        let _ = std::fs::remove_file(&file);
-        let spaced = format!("~/sheepy no such folder {}", std::process::id());
-        let (state, path) = folder_state_on(None, &spaced).await.unwrap();
-        assert_eq!(state, "missing");
+        let missing = fake.join("no such folder");
+        let missing = missing.to_str().unwrap();
         assert_eq!(
-            path,
-            format!("{home}/sheepy no such folder {}", std::process::id())
+            folder_state_on(None, missing).await.unwrap(),
+            ("missing".into(), missing.into())
         );
+        let file = fake.write("a-file", "x");
+        let file = file.to_str().unwrap();
+        assert_eq!(
+            folder_state_on(None, file).await.unwrap(),
+            ("file".into(), file.into())
+        );
+        let (state, path) = folder_state_on(None, "~/no such folder").await.unwrap();
+        assert_eq!(state, "missing");
+        assert_eq!(path, format!("{home}/no such folder"));
     }
 
     #[test]
@@ -5713,32 +5935,26 @@ mod tests {
 
     #[test]
     fn a_login_shell_whose_startup_files_reset_its_arguments_still_finds_the_program() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-set-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _home = hc::fake::Home::new();
+        let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("claude");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
         let shell = dir.join("resets");
         // A login shell whose startup files run `set --`, and whose PATH has claude.
-        std::fs::write(
+        hc::fake::write_program(
             &shell,
-            format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+            &format!(
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"set --; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
-        )
-        .unwrap();
-        for f in [&exe, &shell] {
-            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-        }
-        let out = std::process::Command::new("/bin/sh")
+        );
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("claude")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();
@@ -5747,37 +5963,30 @@ mod tests {
             program_path(&found, "claude").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_login_shell_without_whence_or_type_p_still_finds_the_program() {
-        let dir = std::env::temp_dir().join(format!("sheepy-look-dash-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let _home = hc::fake::Home::new();
+        let dir = hc::fake::Folder::new();
         let bin = dir.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let exe = bin.join("codex");
-        std::fs::write(&exe, "#!/bin/sh\n").unwrap();
+        hc::fake::write_program(&exe, "#!/bin/sh\n");
         let shell = dir.join("dashlike");
         // A login shell like dash: no whence, no type -P; its PATH has codex.
-        std::fs::write(
+        hc::fake::write_program(
             &shell,
-            format!(
-                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:/usr/bin:/bin; $cmd\" \"$@\"\n",
+            &format!(
+                "#!/bin/sh\ncmd=$2; shift 2\nexec /bin/sh -c \"whence() {{ return 127; }}; type() {{ return 2; }}; PATH={}:$PATH; $cmd\" \"$@\"\n",
                 bin.display()
             ),
-        )
-        .unwrap();
-        for f in [&exe, &shell] {
-            std::fs::set_permissions(f, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-                .unwrap();
-        }
-        let out = std::process::Command::new("/bin/sh")
+        );
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")
             .arg("codex")
-            .env("PATH", "/usr/bin:/bin")
             .env("SHELL", &shell)
             .output()
             .unwrap();
@@ -5786,7 +5995,6 @@ mod tests {
             program_path(&found, "codex").as_deref(),
             Some(exe.to_str().unwrap())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -144,10 +144,11 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
 
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
-/// agent's machine; nothing without it.
+/// agent's machine (isolated, `-I`: nothing imported from the folder it's
+/// run in); nothing without it.
 const AGENTS_PY: &str = include_str!("agents.py");
 const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
-py=$1; shift; exec python3 -c "$py" "$@""#;
+py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
 /// the model and effort of its session's latest reply, and when it was.
@@ -559,8 +560,7 @@ mod tests {
 
     #[tokio::test]
     async fn line_of_finds_where_a_record_starts() {
-        let dir = std::env::temp_dir().join(format!("sheepy-line-of-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::hc::fake::Home::new();
         let log = dir.join("parent.jsonl");
         let a = r#"{"type":"user","uuid":"aaaa1111-0000","parentUuid":null}"#;
         // Names the record as its parent first: not the record.
@@ -584,10 +584,33 @@ mod tests {
             None
         );
         assert!(line_of(None, file, "--help").await.is_err());
-        std::fs::remove_dir_all(&dir).ok();
     }
 
     use super::*;
+
+    /// agents.py may be run in any folder: none of that folder's modules
+    /// is imported in its place.
+    #[test]
+    fn agents_py_never_imports_the_folders_modules() {
+        let _home = crate::hc::fake::Home::new();
+        let dir = crate::hc::fake::Folder::new();
+        dir.write(
+            "json.py",
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        );
+        let out = crate::hc::fake::command("sh")
+            .args([
+                "-c",
+                super::PYTHON,
+                "sh",
+                "import json, sys; sys.stdout.write(json.dumps('ok'))",
+            ])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "\"ok\"");
+    }
 
     #[test]
     fn retries_back_off_to_a_cap_and_start_over_after_a_good_read() {
@@ -600,6 +623,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_codex_helper_runs_and_finds_nothing_without_codex() {
+        let _home = crate::hc::fake::Home::new();
         // No such process: no model lines, and locating finds nothing.
         let out = hc::sh(None, PYTHON, &[AGENTS_PY, "models", "999999"], 30)
             .await
@@ -617,9 +641,8 @@ mod tests {
     /// Codex's own helpers, a name from the title when it has none.
     #[test]
     fn codex_tasks_come_from_codex_own_list() {
-        use std::process::Command;
-        let home = std::env::temp_dir().join(format!("sheepy-codex-tasks-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        use crate::hc::fake::command;
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         let make = r#"
 import sqlite3, sys
@@ -634,7 +657,7 @@ rows = [
 con.executemany("insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 con.commit()
 "#;
-        let made = Command::new("python3")
+        let made = command("python3")
             .args([
                 "-c",
                 make,
@@ -643,9 +666,8 @@ con.commit()
             .status()
             .unwrap();
         assert!(made.success());
-        let out = Command::new("python3")
+        let out = command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -676,7 +698,6 @@ con.commit()
         assert_eq!(tasks[0]["project"], "/srv/b");
         assert_eq!(tasks[0]["file"], "/r/new.jsonl");
         assert!(tasks[0]["live"].is_null());
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Where Codex's database can't be read (an old SQLite, here a file that
@@ -684,8 +705,7 @@ con.commit()
     /// named ones by their latest name, unnamed ones too, never its helpers.
     #[test]
     fn codex_tasks_without_its_database() {
-        let home = std::env::temp_dir().join(format!("sheepy-codex-files-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::hc::fake::Home::new();
         let day = home.join(".codex/sessions/2026/12/03");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(home.join(".codex/state_5.sqlite"), "not a database").unwrap();
@@ -723,9 +743,8 @@ con.commit()
             ),
         )
         .unwrap();
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -743,15 +762,13 @@ con.commit()
         assert_eq!(tasks[1]["session"], ids[2]);
         assert!(tasks[1]["name"].is_null());
         assert_eq!(tasks[1]["first"], "Untitled task");
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Running Codex sessions get Codex's names: from its database, or from
     /// its session index where an older Codex has no database.
     #[test]
     fn codex_names_fall_back_to_its_session_index() {
-        let home = std::env::temp_dir().join(format!("sheepy-codex-names-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex/session_index.jsonl"),
@@ -759,9 +776,8 @@ con.commit()
         )
         .unwrap();
         let call = "import json,sys\ng={'__name__':'agents'}\nexec(sys.argv[1],g)\nprint(json.dumps(g['codex_names']()))";
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", call, AGENTS_PY])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert!(
@@ -773,23 +789,19 @@ con.commit()
             String::from_utf8_lossy(&out.stdout).trim(),
             r#"{"t-1": "Review the test plan"}"#
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
     fn a_home_without_codex_has_no_tasks() {
-        let home = std::env::temp_dir().join(format!("sheepy-no-codex-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let out = std::process::Command::new("python3")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             r#"{"sessions": []}"#
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
@@ -858,7 +870,9 @@ con.commit()
 
     #[tokio::test]
     async fn locating_finds_nothing_for_a_process_without_a_session() {
-        // This test's own process has no Claude Code session file.
+        // This test's own process has no Claude Code session file (nor has
+        // any other: the home is empty).
+        let _home = crate::hc::fake::Home::new();
         let found = locate("local", std::process::id() as u64).await.unwrap();
         assert_eq!(found, None);
     }

@@ -10,7 +10,7 @@ use crate::hc;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The helper, run with `python3 -c`: always the one this Sheepy came with.
+/// The helper, run with `python3 -I -c`: always the one this Sheepy came with.
 pub const HELPER: &str = include_str!("sheepy_agent.py");
 
 /// The label naming a terminal's helper (its folder's key), and its agent's.
@@ -45,6 +45,9 @@ pub fn helper_argv(
 ) -> Vec<String> {
     let mut argv: Vec<String> = vec![
         "python3".into(),
+        // Isolated: `-c` alone imports from the session's folder first, so a
+        // `json.py` in a cloned repository would run as the helper started.
+        "-I".into(),
         "-c".into(),
         HELPER.into(),
         format!("~/.sheepy/agents/{key}"),
@@ -87,38 +90,6 @@ fn command_name() -> String {
     )
 }
 
-/// Runs SEND on this computer, with `home` as its $HOME when given (else
-/// this process's own); its exit code.
-async fn send_here(
-    key: &str,
-    name: &str,
-    input: &str,
-    home: Option<&std::ffi::OsStr>,
-) -> Result<i32, String> {
-    use tokio::io::AsyncWriteExt;
-    let mut sh = tokio::process::Command::new("sh");
-    sh.args(["-c", SEND, "sh", key, name])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    if let Some(home) = home {
-        sh.env("HOME", home);
-    }
-    let mut child = sh.spawn().map_err(|e| e.to_string())?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    stdin
-        .write_all(input.as_bytes())
-        .await
-        .map_err(|e| e.to_string())?;
-    drop(stdin);
-    Ok(child
-        .wait()
-        .await
-        .map_err(|e| e.to_string())?
-        .code()
-        .unwrap_or(-1))
-}
-
 /// Gives the helper of `key` on `machine` a command (send, answer,
 /// interrupt, model, effort, mode, stop).
 pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<(), String> {
@@ -140,7 +111,29 @@ pub async fn command(machine: Option<&str>, key: &str, cmd: &Value) -> Result<()
             )
             .await?
         }
-        None => send_here(key, &name, &input, std::env::var_os("HOME").as_deref()).await?,
+        None => {
+            use tokio::io::AsyncWriteExt;
+            let mut child = hc::spawn_local(
+                hc::local_command("sh")
+                    .args(["-c", SEND, "sh", key, &name])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut stdin = child.stdin().ok_or("no stdin")?;
+            stdin
+                .write_all(input.as_bytes())
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(stdin);
+            child
+                .wait()
+                .await
+                .map_err(|e| e.to_string())?
+                .code()
+                .unwrap_or(-1)
+        }
     };
     if code == 0 {
         Ok(())
@@ -299,9 +292,10 @@ pub fn start_of(out: &str) -> Option<Result<Option<u64>, String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hc::fake::command as local;
     use serde_json::json;
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     /// Ended helpers' folders go (stopped, or silent an hour); a running
     /// one's stays, whatever its state says.
@@ -367,15 +361,12 @@ mod tests {
     /// STATE_OF itself: the state, then "gone" only when its pid isn't running.
     #[tokio::test]
     async fn the_state_script_says_when_a_helper_is_gone() {
-        let home = std::env::temp_dir().join(format!("sheepy-state-of-{}", std::process::id()));
-        let dir = home.join(".sheepy/agents/aaaa1111bbbb");
-        std::fs::create_dir_all(&dir).unwrap();
-        let run = |state: String| {
-            std::fs::write(dir.join("state"), state).unwrap();
-            let home = home.clone();
-            async move {
-                let script = format!("HOME={}; {STATE_OF}", hc_quote(home.to_str().unwrap()));
-                hc::sh(None, &script, &["aaaa1111bbbb"], 5)
+        let home = hc::fake::Home::new();
+        let state = home.join(".sheepy/agents/aaaa1111bbbb/state");
+        let run = |text: String| {
+            home.write(".sheepy/agents/aaaa1111bbbb/state", &text);
+            async {
+                hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5)
                     .await
                     .unwrap()
                     .stdout
@@ -387,7 +378,7 @@ mod tests {
         ))
         .await;
         assert_eq!(start_of(&live), None, "{live}");
-        let mut child = Command::new("true").spawn().unwrap();
+        let mut child = local("true").spawn().unwrap();
         let dead = child.id();
         child.wait().unwrap();
         let gone = run(format!("{{\"state\": \"starting\", \"pid\": {dead}}}")).await;
@@ -395,17 +386,18 @@ mod tests {
         assert!(matches!(start_of(&gone), Some(Err(_))));
         let none = run("{\"state\": \"starting\"}".into()).await;
         assert_eq!(start_of(&none), None, "no pid: wait as before");
-        std::fs::remove_dir_all(&home).ok();
-    }
-
-    fn hc_quote(s: &str) -> String {
-        format!("'{}'", s.replace('\'', "'\\''"))
+        std::fs::remove_file(state).unwrap();
+        let nothing = hc::sh(None, STATE_OF, &["aaaa1111bbbb"], 5).await.unwrap();
+        assert_eq!(
+            (nothing.code, nothing.stdout.as_str()),
+            (0, ""),
+            "no state yet"
+        );
     }
 
     #[test]
     fn ended_helpers_folders_are_cleared() {
-        let home = std::env::temp_dir().join(format!("sheepy-clean-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
+        let home = hc::fake::Home::new();
         for (k, state) in [
             ("aaaa0001", "exited"),
             ("aaaa0002", "idle"),
@@ -415,9 +407,8 @@ mod tests {
             std::fs::create_dir_all(&d).unwrap();
             std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
         }
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", CLEAN, "sh", "aaaa0003"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "aaaa0001");
@@ -430,17 +421,50 @@ mod tests {
             home.join(".sheepy/agents/aaaa0003").exists(),
             "running: kept"
         );
-        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Clearing on this computer touches the fake home only: an ended
+    /// helper's folder anywhere else (the real home, say) stays.
+    #[tokio::test]
+    async fn clearing_here_clears_only_the_homes_folders() {
+        let home = hc::fake::Home::new();
+        let elsewhere = hc::fake::Folder::new();
+        for root in [home.path(), elsewhere.path()] {
+            for (k, state) in [("aaaa0001", "exited"), ("aaaa0002", "idle")] {
+                let d = root.join(".sheepy/agents").join(k);
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("state"), format!("{{\"state\": \"{state}\"}}")).unwrap();
+            }
+        }
+        assert_eq!(clean(None, &[]).await.unwrap(), ["aaaa0001"]);
+        assert!(!home.join(".sheepy/agents/aaaa0001").exists());
+        assert!(home.join(".sheepy/agents/aaaa0002").exists());
+        assert!(elsewhere.join(".sheepy/agents/aaaa0001").exists());
+        // A command for a helper here lands in the fake home's inbox.
+        command(None, "aaaa0002", &serde_json::json!({"c": "stop"}))
+            .await
+            .unwrap();
+        let inbox: Vec<_> = std::fs::read_dir(home.join(".sheepy/agents/aaaa0002/inbox"))
+            .unwrap()
+            .map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(inbox, ["{\"c\":\"stop\"}"]);
+        assert_eq!(
+            events_file(None, "aaaa0003").await.unwrap(),
+            home.join(".sheepy/agents/aaaa0003/events.jsonl")
+                .to_str()
+                .unwrap()
+        );
     }
 
     /// The helper writes any event, whatever its fields are called (Codex's
     /// asks have a "kind"), and its state with its version.
     #[test]
     fn the_helper_writes_events_whatever_their_fields() {
-        let dir = std::env::temp_dir().join(format!("sheepy-helper-emit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = crate::hc::fake::Folder::new();
         let call = "import sys\ng={'__name__':'h'}\nexec(sys.argv[1],g)\nh=g['Helper'](sys.argv[2],'codex')\nh.emit('ask',id=7,kind='item/commandExecution/requestApproval',t2=1)\nh.set(state='idle')";
-        let out = Command::new("python3")
+        let _home = hc::fake::Home::new();
+        let out = local("python3")
             .args(["-c", call, HELPER, dir.to_str().unwrap()])
             .output()
             .unwrap();
@@ -457,16 +481,16 @@ mod tests {
         assert!(events.contains("\"t\": \"ask\""), "{events}");
         let state = std::fs::read_to_string(dir.join("state")).unwrap();
         assert!(state.contains("\"version\": "), "{state}");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    use crate::answers::{self, calls};
+    use crate::answers::calls;
     use crate::hc::fake::Herdr;
+    use crate::hc::fake::answer::{Answer, Exec, Kind};
 
     /// The command file a call to SEND named (its last argument), checked
     /// to be one command_name makes.
-    fn command_file(call: &str) -> String {
-        let name = call.rsplit(' ').next().unwrap().to_string();
+    fn command_file(call: &[String]) -> String {
+        let name = call.last().unwrap().clone();
         let (millis, seq) = name.split_once('-').unwrap();
         assert!(
             millis.len() == 15 && seq.len() == 6,
@@ -483,7 +507,7 @@ mod tests {
     async fn a_command_goes_whole_into_the_helpers_inbox_on_its_machine() {
         // exec -i prints what the program wrote and exits with its code:
         // SEND writes nothing and exits 0.
-        let herdr = Herdr::new(r#"cat > "$0.input""#);
+        let herdr = Herdr::answering(&Exec::exited(0, "", "").raw());
         command(
             Some("vps"),
             "abc12345",
@@ -511,25 +535,26 @@ mod tests {
                 &name
             ]])
         );
-        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
-        assert_eq!(fed, r#"{"c":"send","text":"hi"}"#);
+        assert_eq!(herdr.stdin(0).unwrap(), br#"{"c":"send","text":"hi"}"#);
     }
 
+    /// herdr-core's own failure (the machine unknown) comes back in its
+    /// words (hc::exec_with_input); a SEND that fails there is "couldn't
+    /// reach the session" (a_helper_that_cant_be_told_to_stop_isnt_waited_for).
     #[tokio::test]
     async fn a_command_that_cant_be_delivered_says_so() {
-        // exec -i reads what's piped in before it answers (an early exit
-        // would break the pipe the command is written into).
-        let _herdr = Herdr::new(&format!(
-            "cat > /dev/null; {}",
-            answers::fail(
-                4,
-                "machine_unknown",
-                "unknown machine \"vps\"",
-                "no machines yet: hc machine add <ssh-target>",
-            )
+        let _herdr = Herdr::answering(&Answer::error(
+            Kind::MachineUnknown,
+            "unknown machine \"vps\"",
+            "no machines yet: hc machine add <ssh-target>",
         ));
         let err = command(Some("vps"), "abc12345", &json!({ "c": "stop" })).await;
-        assert_eq!(err, Err("couldn't reach the session".to_string()));
+        assert_eq!(
+            err,
+            Err(
+                "unknown machine \"vps\"; no machines yet: hc machine add <ssh-target>".to_string()
+            )
+        );
     }
 
     #[tokio::test]
@@ -547,7 +572,7 @@ mod tests {
             command(Some("vps"), "abc12345", &json!({ "c": 3 })).await,
             Err("not a command".to_string())
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new(), "nothing sent");
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new(), "nothing sent");
     }
 
     /// A helper's state as it writes it (json.dump in sheepy_agent.py's Helper.set).
@@ -564,7 +589,7 @@ mod tests {
             helper_state("idle", ""),
             helper_state("working", r#", "turns": 2"#)
         );
-        let herdr = Herdr::new(&answers::say(&answers::exec(0, &listed)));
+        let herdr = Herdr::answering(&Exec::exited(0, &listed, "").answer());
         let got = states(Some("vps")).await.unwrap();
         assert_eq!(
             got,
@@ -596,7 +621,7 @@ mod tests {
     #[tokio::test]
     async fn a_helpers_events_file_is_its_path_on_the_machine() {
         let path = "/home/me/.sheepy/agents/abc12345/events.jsonl";
-        let herdr = Herdr::new(&answers::say(&answers::exec(0, path)));
+        let herdr = Herdr::answering(&Exec::exited(0, path, "").answer());
         assert_eq!(events_file(Some("vps"), "abc12345").await.unwrap(), path);
         assert_eq!(
             herdr.calls(),
@@ -642,11 +667,9 @@ mod tests {
     #[tokio::test]
     async fn a_helpers_events_file_that_cant_be_made_is_an_error() {
         // mkdir failed: nothing printed, exit 1.
-        let _herdr = Herdr::new(&answers::say(&answers::exec_with_stderr(
-            1,
-            "",
-            "mkdir: cannot create directory: Permission denied\n",
-        )));
+        let _herdr = Herdr::answering(
+            &Exec::exited(1, "", "mkdir: cannot create directory: Permission denied\n").answer(),
+        );
         assert_eq!(
             events_file(Some("vps"), "abc12345").await,
             Err("couldn't reach the session's folder there".to_string())
@@ -657,11 +680,15 @@ mod tests {
     async fn stopping_a_helper_sends_stop_and_waits_until_it_has_exited() {
         // The inbox takes the command; then the state says it exited.
         let script = format!(
-            r#"case "$2" in -i) cat > "$0.input" ;; --json) {} ;; esac"#,
-            answers::say(&answers::exec(
+            r#"case "$2" in -i) {} ;; --json) {} ;; esac"#,
+            Exec::exited(0, "", "").raw().script(),
+            Exec::exited(
                 0,
-                &format!("abc12345\t{}\n", helper_state("exited", ""))
-            ))
+                &format!("abc12345\t{}\n", helper_state("exited", "")),
+                ""
+            )
+            .answer()
+            .script()
         );
         let herdr = Herdr::new(&script);
         stop(Some("vps"), "abc12345").await.unwrap();
@@ -700,18 +727,17 @@ mod tests {
                 ],
             ])
         );
-        let fed = std::fs::read_to_string(herdr.dir().join("herdr-core.input")).unwrap();
-        assert_eq!(fed, r#"{"c":"stop"}"#);
+        assert_eq!(herdr.stdin(0).unwrap(), br#"{"c":"stop"}"#);
     }
 
     #[tokio::test]
     async fn a_helper_no_longer_listed_has_stopped() {
         let script = format!(
-            r#"case "$2" in -i) cat > /dev/null ;; --json) {} ;; esac"#,
-            answers::say(&answers::exec(
-                0,
-                &format!("fedc9876\t{}\n", helper_state("idle", ""))
-            ))
+            r#"case "$2" in -i) {} ;; --json) {} ;; esac"#,
+            Exec::exited(0, "", "").raw().script(),
+            Exec::exited(0, &format!("fedc9876\t{}\n", helper_state("idle", "")), "")
+                .answer()
+                .script()
         );
         let herdr = Herdr::new(&script);
         assert_eq!(stop(Some("vps"), "abc12345").await, Ok(()));
@@ -755,7 +781,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_helper_that_cant_be_told_to_stop_isnt_waited_for() {
-        let herdr = Herdr::new("cat > /dev/null; exit 1");
+        let herdr = Herdr::answering(&Exec::exited(1, "", "").raw());
         assert_eq!(
             stop(Some("vps"), "abc12345").await,
             Err("couldn't reach the session".to_string())
@@ -784,10 +810,8 @@ mod tests {
 
     #[tokio::test]
     async fn clearing_keeps_the_running_and_lists_only_keys() {
-        let herdr = Herdr::new(&answers::say(&answers::exec(
-            0,
-            "aaaa0001\nnot a key\naaaa0002\n",
-        )));
+        let herdr =
+            Herdr::answering(&Exec::exited(0, "aaaa0001\nnot a key\naaaa0002\n", "").answer());
         let running = ["abc12345".to_string(), "../x".to_string()];
         assert_eq!(
             clean(Some("vps"), &running).await.unwrap(),
@@ -816,7 +840,7 @@ mod tests {
     /// that prints an answer), the last one again once they've all been given.
     fn answering_in_turn(answers: &[String]) -> Herdr {
         let mut script = String::from(
-            "n=$(cat \"$0.n\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$0.n\"\ncase $n in\n",
+            "n=$(cat \"$HERDR_STAND_IN/n\" 2>/dev/null || echo 0); echo $((n + 1)) > \"$HERDR_STAND_IN/n\"\ncase $n in\n",
         );
         for (i, a) in answers.iter().enumerate() {
             let pattern = if i + 1 == answers.len() {
@@ -832,14 +856,16 @@ mod tests {
 
     #[tokio::test]
     async fn a_helper_is_ready_when_its_state_says_so_with_how_long_its_agent_took() {
-        let starting = answers::say(&answers::exec(
-            0,
-            &format!("{}\n", helper_state("starting", "")),
-        ));
-        let idle = answers::say(&answers::exec(
+        let starting = Exec::exited(0, &format!("{}\n", helper_state("starting", "")), "")
+            .answer()
+            .script();
+        let idle = Exec::exited(
             0,
             &format!("{}\n", helper_state("idle", r#", "ready_ms": 2140"#)),
-        ));
+            "",
+        )
+        .answer()
+        .script();
         let herdr = answering_in_turn(&[starting, idle]);
         assert_eq!(
             wait_ready(Some("vps"), "abc12345", 20).await,
@@ -868,11 +894,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_machine_that_doesnt_answer_once_is_asked_again() {
-        let unreachable = answers::fail(4, "machine_unknown", "unknown machine \"vps\"", "");
-        let waiting = answers::say(&answers::exec(
-            0,
-            &format!("{}\n", helper_state("waiting", "")),
-        ));
+        let unreachable =
+            Answer::error(Kind::MachineUnknown, "unknown machine \"vps\"", "").script();
+        let waiting = Exec::exited(0, &format!("{}\n", helper_state("waiting", "")), "")
+            .answer()
+            .script();
         let herdr = answering_in_turn(&[unreachable, waiting]);
         assert_eq!(wait_ready(Some("vps"), "abc12345", 20).await, Ok(None));
         let look: &[&str] = &[
@@ -896,7 +922,7 @@ mod tests {
     async fn a_helper_that_stops_as_it_starts_ends_the_wait_with_why() {
         {
             let exited = helper_state("exited", r#", "error": "codex: no such thread""#);
-            let _herdr = Herdr::new(&answers::say(&answers::exec(0, &format!("{exited}\n"))));
+            let _herdr = Herdr::answering(&Exec::exited(0, &format!("{exited}\n"), "").answer());
             assert_eq!(
                 wait_ready(Some("vps"), "abc12345", 20).await,
                 Err("the chat stopped as it started: codex: no such thread".to_string())
@@ -905,7 +931,7 @@ mod tests {
         {
             // STATE_OF's "gone": its process ended without saying so.
             let gone = format!("{}\ngone\n", helper_state("starting", ""));
-            let _herdr = Herdr::new(&answers::say(&answers::exec(0, &gone)));
+            let _herdr = Herdr::answering(&Exec::exited(0, &gone, "").answer());
             assert_eq!(
                 wait_ready(Some("vps"), "abc12345", 20).await,
                 Err("the chat's helper stopped as it started".to_string())
@@ -924,7 +950,7 @@ mod tests {
             wait_ready(Some("vps"), "nope", 20).await,
             Err("not a helper's key".to_string())
         );
-        assert_eq!(herdr.calls(), Vec::<String>::new());
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new());
     }
 
     #[test]
@@ -948,10 +974,10 @@ mod tests {
             Some(" "),
             Some("Brie Otter"),
         );
-        assert_eq!(&argv[..2], &["python3", "-c"]);
-        assert_eq!(argv[2], HELPER);
+        assert_eq!(&argv[..3], &["python3", "-I", "-c"]);
+        assert_eq!(argv[3], HELPER);
         assert_eq!(
-            &argv[3..],
+            &argv[4..],
             &[
                 "~/.sheepy/agents/abc12345",
                 "claude",
@@ -974,7 +1000,32 @@ mod tests {
             None,
             None,
         );
-        assert_eq!(none.len(), 7);
+        assert_eq!(none.len(), 8);
+    }
+
+    /// The helper starts in the session's folder, which may be a cloned
+    /// repository: Python run as it is mustn't import that folder's modules.
+    #[test]
+    fn the_helper_never_imports_the_session_folders_modules() {
+        let _home = hc::fake::Home::new();
+        let dir = hc::fake::Folder::new();
+        dir.write(
+            "json.py",
+            "raise SystemExit(\"the folder's json.py ran\")\n",
+        );
+        let argv = helper_argv("abc12345", "claude", "claude", None, None, None, None);
+        // Python and its options up to `-c`, with other code to run.
+        let code = argv.iter().position(|a| a == "-c").unwrap();
+        let out = local(&argv[0])
+            .args(&argv[1..=code])
+            .arg("import json, sys; sys.stdout.write(json.dumps(sys.path[0]))")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        assert!(out.status.success());
+        let first: String = serde_json::from_slice(&out.stdout).unwrap();
+        assert_ne!(first, "", "the folder isn't on the import path");
     }
 
     #[test]
@@ -999,11 +1050,9 @@ mod tests {
     /// the inbox, and every state is listed with its key.
     #[test]
     fn the_inbox_and_states_scripts() {
-        let home = std::env::temp_dir().join(format!("sheepy-agentd-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let mut child = Command::new("sh")
+        let home = hc::fake::Home::new();
+        let mut child = local("sh")
             .args(["-c", SEND, "sh", "abc12345", "000000000000001-000000"])
-            .env("HOME", &home)
             .stdin(Stdio::piped())
             .spawn()
             .unwrap();
@@ -1025,17 +1074,12 @@ mod tests {
             "{\"state\":\n\"idle\"}",
         )
         .unwrap();
-        let out = Command::new("sh")
-            .args(["-c", STATES])
-            .env("HOME", &home)
-            .output()
-            .unwrap();
+        let out = local("sh").args(["-c", STATES]).output().unwrap();
         let got = parse_states(&String::from_utf8_lossy(&out.stdout));
         assert_eq!(got.len(), 1);
         assert_eq!(got[0]["state"], "idle");
-        let out = Command::new("sh")
+        let out = local("sh")
             .args(["-c", ENSURE, "sh", "abc99999"])
-            .env("HOME", &home)
             .output()
             .unwrap();
         let path = String::from_utf8_lossy(&out.stdout).to_string();
@@ -1047,6 +1091,5 @@ mod tests {
             std::path::Path::new(&path).exists(),
             "made before the helper starts"
         );
-        let _ = std::fs::remove_dir_all(&home);
     }
 }

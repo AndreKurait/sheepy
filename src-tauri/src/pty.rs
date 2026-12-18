@@ -22,6 +22,23 @@ pub struct Pty {
     child: Box<dyn Child + Send + Sync>,
 }
 
+/// A program to run in a pseudo-terminal here, with the environment Sheepy
+/// has. In tests, with only the fake home's (`hc::fake::machine_env`), as
+/// `hc::local_command` does.
+#[allow(clippy::disallowed_methods)] // The one place a terminal's program is made.
+fn terminal_command(program: impl AsRef<std::ffi::OsStr>) -> CommandBuilder {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut cmd = CommandBuilder::new(program);
+    #[cfg(test)]
+    {
+        cmd.env_clear();
+        for (k, v) in hc::fake::machine_env(&hc::fake::home()) {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 /// The open terminal views, by the window's id for each.
 #[derive(Default)]
 pub struct Ptys(pub Mutex<HashMap<String, Pty>>);
@@ -64,7 +81,7 @@ fn attach_command(address: &str) -> Result<CommandBuilder, String> {
     if !valid_address(address) {
         return Err(format!("not a terminal: {address}"));
     }
-    let mut cmd = CommandBuilder::new(hc::bin());
+    let mut cmd = terminal_command(hc::bin());
     cmd.args(["attach", address]);
     cmd.env("TERM", "xterm-256color");
     Ok(cmd)
@@ -98,17 +115,13 @@ async fn shell_command(
 ) -> Result<CommandBuilder, String> {
     let cwd = cwd.filter(|c| valid_cwd(c));
     let mut cmd = match machine {
-        None => login_shell(
-            std::env::var("SHELL").ok(),
-            std::env::var_os("HOME").map(std::path::PathBuf::from),
-            cwd.as_deref(),
-        ),
+        None => login_shell(std::env::var("SHELL").ok(), hc::home(), cwd.as_deref()),
         Some(name) => {
             let out = hc::run(&["machine", "ls", "--json"]).await?;
             let list: serde_json::Value = serde_json::from_str(out.stdout.trim())
                 .map_err(|_| format!("can't list the machines: {}", out.stderr.trim()))?;
             let target = target_of(&list, name).ok_or(format!("no ssh target for {name}"))?;
-            let mut cmd = CommandBuilder::new("ssh");
+            let mut cmd = terminal_command("ssh");
             cmd.args(ssh_args(&target, cwd.as_deref()));
             cmd
         }
@@ -128,7 +141,7 @@ fn login_shell(
     let shell = shell
         .filter(|s| s.starts_with('/'))
         .unwrap_or_else(|| "/bin/zsh".into());
-    let mut cmd = CommandBuilder::new(shell);
+    let mut cmd = terminal_command(shell);
     cmd.arg("-l");
     if let Some(dir) = cwd
         .map(std::path::PathBuf::from)
@@ -305,6 +318,8 @@ fn close(ptys: &Ptys, id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::answers::calls;
+    use crate::hc::fake::answer::{Answer, Kind};
 
     #[test]
     fn only_terminal_addresses() {
@@ -357,7 +372,8 @@ mod tests {
 
     #[test]
     fn a_shell_quoted_word_stays_one_word() {
-        let out = std::process::Command::new("sh")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("sh")
             .args([
                 "-c",
                 &format!("printf %s {}", shell_quote("a 'b' $HOME; `x`")),
@@ -439,6 +455,8 @@ mod tests {
 
     #[test]
     fn a_view_shows_its_terminal_takes_what_is_typed_and_resizes_until_closed() {
+        // A view starts in the home folder: a fake one.
+        let _home = hc::fake::Home::new();
         // hc attach as the stand-in: it says what it attached to, then
         // prints back the line it's typed.
         let herdr = hc::fake::Herdr::new(
@@ -452,7 +470,7 @@ mod tests {
             events.shown_until("v1", "attached to devdesk/t7\r\n"),
             "attached to devdesk/t7\r\n"
         );
-        assert_eq!(herdr.calls(), ["attach devdesk/t7"]);
+        assert_eq!(herdr.calls(), calls(&[&["attach", "devdesk/t7"]]));
         input(&ptys, "v1", "hello\r").unwrap();
         // The terminal echoes what's typed, then the program answers.
         assert_eq!(
@@ -474,6 +492,8 @@ mod tests {
 
     #[test]
     fn a_view_opened_again_under_its_id_replaces_the_one_there() {
+        // A view starts in the home folder: a fake one.
+        let _home = hc::fake::Home::new();
         // hc attach as the stand-in: it says which terminal it shows, then
         // waits for a line (t2 prints it back).
         let _herdr = hc::fake::Herdr::new(
@@ -526,6 +546,8 @@ mod tests {
 
     #[test]
     fn the_window_opens_a_view_types_into_it_resizes_and_closes_it() {
+        // A view starts in the home folder: a fake one.
+        let _home = hc::fake::Home::new();
         use tauri::Manager;
         let herdr = hc::fake::Herdr::new(
             r#"echo "attached to $2"; read line; echo "typed $line"; read wait"#,
@@ -559,7 +581,7 @@ mod tests {
             terminal_input(ptys(), "v1".into(), "x".into()),
             Err(CLOSED.to_string())
         );
-        assert_eq!(herdr.calls(), ["attach vps/t2"]);
+        assert_eq!(herdr.calls(), calls(&[&["attach", "vps/t2"]]));
         assert_eq!(
             terminal_open(
                 app.handle().clone(),
@@ -577,7 +599,7 @@ mod tests {
     async fn the_window_gets_no_shell_on_a_machine_without_an_ssh_target() {
         use tauri::Manager;
         // (Opening one would run ssh here: not in a test.)
-        let herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+        let herdr = hc::fake::Herdr::answering(&Answer::ok(&machines_answer()));
         let (app, _events) = app_with_views();
         assert_eq!(
             shell_open(
@@ -596,7 +618,7 @@ mod tests {
             app.state::<Ptys>().0.lock().unwrap().is_empty(),
             "no view kept"
         );
-        assert_eq!(herdr.calls(), ["machine ls --json"]);
+        assert_eq!(herdr.calls(), calls(&[&["machine", "ls", "--json"]]));
     }
 
     #[test]
@@ -618,21 +640,20 @@ mod tests {
                 Some(format!("not a terminal: {bad}"))
             );
         }
-        assert_eq!(herdr.calls(), Vec::<String>::new(), "nothing run");
+        assert_eq!(herdr.calls(), Vec::<Vec<String>>::new(), "nothing run");
     }
 
     /// `machine ls --json` as herdr-core answers it (its schema's MachineView).
-    fn machines_answer() -> String {
+    fn machines_answer() -> serde_json::Value {
         json!({ "machines": [
             { "name": "devdesk", "target": "me@devdesk.example.com:2222", "id": "m1",
               "host": "devdesk.example.com", "version": "0.1.21", "state": "connected" },
         ]})
-        .to_string()
     }
 
     #[tokio::test]
     async fn a_shell_on_a_machine_is_ssh_to_the_target_herdr_core_keeps() {
-        let herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+        let herdr = hc::fake::Herdr::answering(&Answer::ok(&machines_answer()));
         let cmd = shell_command(Some("devdesk"), Some("/srv/my api".into()))
             .await
             .unwrap();
@@ -660,21 +681,26 @@ mod tests {
             &["ssh", "-t", "-p", "2222", "--", "me@devdesk.example.com"]
                 .map(std::ffi::OsString::from)
         );
-        assert_eq!(herdr.calls(), ["machine ls --json", "machine ls --json"]);
+        assert_eq!(
+            herdr.calls(),
+            calls(&[&["machine", "ls", "--json"], &["machine", "ls", "--json"]])
+        );
     }
 
     #[tokio::test]
     async fn a_shell_on_a_machine_herdr_core_doesnt_know_says_so() {
         {
-            let _herdr = hc::fake::Herdr::new(&format!("echo '{}'", machines_answer()));
+            let _herdr = hc::fake::Herdr::answering(&Answer::ok(&machines_answer()));
             let err = shell_command(Some("elsewhere"), None).await.err();
             assert_eq!(err.as_deref(), Some("no ssh target for elsewhere"));
         }
         {
             // herdr-core's errors are JSON on stderr (its guide, `hc --help`).
-            let _herdr = hc::fake::Herdr::new(
-                r#"echo '{"error":{"hint":"see `hc --help`","kind":"usage","message":"no core"}}' >&2; exit 2"#,
-            );
+            let _herdr = hc::fake::Herdr::answering(&Answer::error(
+                Kind::Usage,
+                "no core",
+                "see `hc --help`",
+            ));
             let err = shell_command(Some("devdesk"), None).await.err();
             assert_eq!(
                 err.as_deref(),
@@ -687,18 +713,14 @@ mod tests {
 
     #[test]
     fn a_shell_here_is_the_login_shell_in_the_folder_else_home() {
-        let dir = std::env::temp_dir().join(format!(
-            "sheepy-pty-{}-a_shell_here_is_the_login_shell",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = hc::fake::Folder::new();
         let home = std::path::PathBuf::from("/home/me");
         let cmd = login_shell(Some("/bin/bash".into()), Some(home.clone()), dir.to_str());
         assert_eq!(
             cmd.get_argv(),
             &["/bin/bash", "-l"].map(std::ffi::OsString::from)
         );
-        assert_eq!(cmd.get_cwd(), Some(&dir.clone().into_os_string()));
+        assert_eq!(cmd.get_cwd(), Some(&dir.as_os_str().to_owned()));
         let missing = dir.join("gone");
         let cmd = login_shell(
             Some("/bin/bash".into()),
@@ -721,16 +743,16 @@ mod tests {
             login_shell(None, Some(home), None).get_argv()[0],
             std::ffi::OsString::from("/bin/zsh")
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A program run in a pseudo-terminal the way a view runs hc attach:
     /// its output comes back, what's written reaches it.
     #[test]
     fn a_pty_carries_both_ways() {
+        let home = crate::hc::fake::Home::new();
         let pair = native_pty_system().openpty(size(80, 24)).unwrap();
-        let mut cmd = CommandBuilder::new("sh");
-        cmd.args(["-c", "read line; echo got:$line"]);
+        let mut cmd = terminal_command("sh");
+        cmd.args(["-c", "read line; echo got:$line; echo home:$HOME"]);
         let mut child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -739,13 +761,16 @@ mod tests {
         let mut out = String::new();
         let mut buf = [0u8; 1024];
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !out.contains("got:hello") && std::time::Instant::now() < until {
+        // Its environment is the fake home's.
+        let in_home = format!("home:{}", home.display());
+        while !out.contains(&in_home) && std::time::Instant::now() < until {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => out.push_str(&String::from_utf8_lossy(&buf[..n])),
             }
         }
         assert!(out.contains("got:hello"), "{out:?}");
+        assert!(out.contains(&in_home), "{out:?}");
         let _ = child.wait();
     }
 }
