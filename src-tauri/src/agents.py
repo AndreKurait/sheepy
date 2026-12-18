@@ -9,6 +9,8 @@
 # Discovery: every Claude Code and Codex session running here, wherever it
 # was started (a terminal app, an editor, tmux), so Sheepy can show the ones
 # it didn't start. Claude Code writes ~/.claude/sessions/<pid>.json for each.
+# A Claude that leaves none is found by the id it was resumed with, when its
+# transcript can be told to be its own (resumed_claude).
 #
 #   python3 agents.py locate <pid>      -> an agent log's path (exit 1: none yet)
 #   python3 agents.py models <pid>...   -> pid<TAB>model<TAB>effort<TAB>time per line
@@ -19,6 +21,14 @@ import glob, json, os, re, subprocess, sys, time
 from datetime import datetime, timezone
 
 HOME = os.path.expanduser("~/.codex/sessions")
+# ps gives a process's age in whole seconds, and some filesystems keep a file's
+# time in whole seconds: a write as a process started can look up to 2 s older.
+CLOCK_SLACK = 2
+# Claude Code options after which the id it resumes isn't the transcript a
+# person watches it write: a fork writes a new session of its own (Claude Code
+# gives it a new id: sheepy_agent.py's run_claude), and -p (--print) answers
+# one prompt and isn't a terminal session (Sheepy's own helper runs it so).
+NOT_WATCHED_RESUME = ("--fork-session", "-p", "--print")
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -91,24 +101,70 @@ def claude_log(session):
     return max(logs, key=os.path.getmtime, default=None)
 
 
-def resumed_claude(pid):
-    # Some Claude versions leave no PID JSON record. An explicit resume ID
-    # still identifies the transcript, even when it predates the process.
-    args = run("ps", "-o", "args=", "-p", str(pid)).strip().split()
-    if not args or os.path.basename(args[0]) != "claude":
+def command_line(pid):
+    """Process `pid`'s command line as words (ps drops quotes), or []."""
+    return run("ps", "-o", "args=", "-p", str(pid)).split()
+
+
+def is_claude(words):
+    """Whether a command line runs Claude Code: its program is named claude."""
+    return bool(words) and os.path.basename(words[0]) == "claude"
+
+
+def is_codex(words):
+    """Whether a command line runs Codex: its program is codex-named."""
+    return bool(words) and os.path.basename(words[0]).startswith("codex")
+
+
+def is_agent(words):
+    """Whether a command line runs Claude Code or Codex (not a wrapper that
+    runs one: npm's node, or a shell script named for it)."""
+    return is_claude(words) or is_codex(words)
+
+
+def started_at(pid):
+    """When process `pid` started (a time.time(), to the second), or None."""
+    elapsed = run("ps", "-o", "etime=", "-p", str(pid))
+    return time.time() - seconds(elapsed) if elapsed.strip() else None
+
+
+def resumed_claude(pid, words):
+    """The (session, transcript) of Claude process `pid`, whose command line
+    is `words`, from the id after its --resume (or -r); None unless that
+    transcript can be told to be the one it writes. Some Claude versions leave
+    no record of a process's session (~/.claude/sessions/<pid>.json), and a
+    command line never changes, so its id can be another session's:
+      - a fork or -p (NOT_WATCHED_RESUME);
+      - a prompt's words, which ps shows without their quotes;
+      - after /clear or /resume inside it, which move it to another transcript.
+    So it counts only when its transcript has been written since the process
+    started, and no other transcript in the same project folder has been
+    since: one /clear began, one /resume took up, or a new session's own."""
+    if not is_claude(words) or any(word in NOT_WATCHED_RESUME for word in words):
         return None
-    for flag, session in zip(args, args[1:]):
-        if flag in ("--resume", "-r"):
-            log = claude_log(session)
-            return (session, log) if log else None
-    return None
+    session = next((after for word, after in zip(words, words[1:]) if word in ("--resume", "-r")), None)
+    log = claude_log(session) if session else None
+    start = started_at(pid)
+    if not log or start is None or os.path.getmtime(log) < start - CLOCK_SLACK:
+        return None
+    others = [path for path in glob.glob(os.path.join(os.path.dirname(log), "*.jsonl")) if path != log]
+    if any(os.path.getmtime(path) >= start - CLOCK_SLACK for path in others):
+        return None
+    return session, log
 
 
 def locate_transcript(root):
+    """The log of the outermost agent under process `root`, or None: a resumed
+    Claude's transcript (resumed_claude), else a Codex's (locate). Only the
+    outermost counts: what it starts, even another agent, isn't the pane's
+    session."""
     for pid in tree(root):
-        resumed = resumed_claude(pid)
-        if resumed:
-            return resumed[1]
+        words = command_line(pid)
+        if is_claude(words):
+            resumed = resumed_claude(pid, words)
+            return resumed[1] if resumed else None
+        if is_codex(words):
+            break
     return locate(root)
 
 
@@ -173,7 +229,8 @@ def latest_turn(path):
 
 
 # What a session runs in, from the names of the processes above it.
-APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code-insiders", "VS Code"), ("code", "VS Code"),
+APPS = [("iterm", "iTerm"), ("terminal", "Terminal"), ("code helper", "VS Code"), ("code-insiders", "VS Code"),
+        ("code-oss", "VS Code"), ("code-server", "VS Code"), ("code", "VS Code"),
         ("cursor", "Cursor"), ("ghostty", "Ghostty"), ("wezterm", "WezTerm"), ("kitty", "kitty"),
         ("alacritty", "Alacritty"), ("warp", "Warp"), ("tmux", "tmux"), ("screen", "screen"),
         ("herdr", "herdr"), ("sshd", "ssh")]
@@ -329,31 +386,33 @@ def discover():
             pid = int(d.get("pid") or 0)
         except Exception:
             continue
-        if pid not in procs or d.get("kind", "interactive") != "interactive":
+        if pid not in procs:
+            continue
+        # Every record claims its process, whatever its kind, so the search
+        # below doesn't list one that isn't a terminal session.
+        claude_pids.add(pid)
+        if d.get("kind", "interactive") != "interactive":
             continue
         sid = d.get("sessionId") or ""
-        claude_pids.add(pid)
         chain = above(pid, procs)
-        app = app_of(chain, procs)
-        if app is None and str(d.get("entrypoint", "")).endswith("vscode"):
-            app = "VS Code"
+        app = "VS Code" if str(d.get("entrypoint", "")).endswith("vscode") else app_of(chain, procs)
         found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": d.get("cwd"),
                       "session": sid, "log": claude_log(sid) if sid else None,
                       "title": d.get("name"), "status": d.get("status"), "app": app})
-    # Claude with no record of its own, started with --resume: deepest first,
-    # so wrappers on the same terminal are listed once.
-    claimed = claude_pids.copy()
-    for pid in claude_pids:
-        claimed.update(above(pid, procs))
-    candidates = [(pid, above(pid, procs)) for pid, (_, tty, name) in procs.items()
-                  if name == "claude" and tty not in ("?", "??", "-", "")]
-    for pid, chain in sorted(candidates, key=lambda item: len(item[1]), reverse=True):
-        if pid in claimed or claude_pids.intersection(chain):
+    # Claude with no record of its own, started with --resume (resumed_claude),
+    # on a terminal. Only the outermost agent there (is_agent) counts: not one
+    # a Claude or Codex started, and not one above a recorded Claude, whose
+    # session that is.
+    above_recorded = {p for pid in claude_pids for p in above(pid, procs)}
+    for pid, (_, tty, name) in procs.items():
+        if name != "claude" or tty in ("?", "??", "-", "") or pid in claude_pids or pid in above_recorded:
             continue
-        resumed = resumed_claude(pid)
+        chain = above(pid, procs)
+        if any(p in claude_pids or is_agent(command_line(p)) for p in chain):
+            continue
+        resumed = resumed_claude(pid, command_line(pid))
         if resumed:
             session, log = resumed
-            claimed.update(chain)
             found.append({"agent": "claude", "pid": pid, "ancestors": chain, "cwd": cwd_of(pid),
                           "session": session, "log": log, "title": None, "status": None,
                           "app": app_of(chain, procs)})
