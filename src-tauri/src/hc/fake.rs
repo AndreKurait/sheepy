@@ -116,16 +116,92 @@ pub(super) fn bin() -> PathBuf {
 
 /// The whole environment of a program run on a test machine whose home is
 /// `home`.
-pub fn machine_env(home: &Path) -> [(&'static str, OsString); 4] {
-    let mut path = home.join("bin").into_os_string();
+pub fn machine_env(home: &Path) -> [(&'static str, OsString); 5] {
+    let mut path = home.join(HARNESS_BIN).into_os_string();
+    path.push(":");
+    path.push(home.join("bin"));
     path.push(":");
     path.push(SYSTEM_PATH);
     [
         ("HOME", home.into()),
-        ("SHELL", "/bin/sh".into()),
+        ("SHELL", home.join(LOGIN_SHELL).into()),
         ("TMPDIR", home.join(".tmp").into()),
         ("PATH", path),
+        (TEST_PROCESS, std::process::id().to_string().into()),
     ]
+}
+
+/// Where in a test machine's home the harness keeps its own programs,
+/// first on its PATH: `ps` and `ssh` that see only the test's own.
+const HARNESS_BIN: &str = ".harness/bin";
+
+/// A test machine's login shell (its `SHELL`): reads the home's `.profile`
+/// and never the computer's own `/etc/profile`, which on macOS puts
+/// `/usr/local/bin` (where a real `codex` or `claude` may be) on PATH.
+const LOGIN_SHELL: &str = ".harness/login-sh";
+
+/// The variable naming the test process, whose descendants are the only
+/// processes a test machine's `ps` lists.
+const TEST_PROCESS: &str = "SHEEPY_TEST_PROCESS";
+
+const LOGIN_SH: &str = r#"#!/bin/sh
+# The harness's login shell: $HOME/.profile only, never /etc/profile.
+c=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --) shift; break ;;
+    -*c*) shift; c=${1-}; shift; break ;;
+    -*) shift ;;
+    *) break ;;
+  esac
+done
+p=
+[ -r "$HOME/.profile" ] && p='. "$HOME/.profile"
+'
+[ -n "$c" ] || c='exec /bin/sh'
+exec /bin/sh -c "$p$c" "$@"
+"#;
+
+/// `ps` on a test machine: the system's, for the test process's
+/// descendants only; any other process is as if it weren't there, so no
+/// script a test runs can list or signal (`kill $(ps …)`) the developer's.
+const PS: &str = r#"#!/bin/sh
+for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
+ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
+  { up[$1] = $2; pid[NR] = $1 }
+  END {
+    for (i = 1; i <= NR; i++) {
+      q = up[pid[i]]; n = 0
+      while (q != "" && q != root && q + 0 > 1 && n < 1000) { q = up[q]; n++ }
+      if (q == root) printf " %s ", pid[i]
+    }
+  }')
+prev=
+for a in "$@"; do
+  if [ "$prev" = -p ]; then
+    case $ours in *" $a "*) exec "$real" "$@" ;; *) exit 1 ;; esac
+  fi
+  prev=$a
+done
+"$real" -o pid= "$@" | awk -v ours="$ours" 'index(ours, " " $1 " ") { sub(/^ *[0-9]+ /, ""); print }'
+"#;
+
+/// `ssh` on a test machine: the home's `~/.ssh/config` only (ssh finds the
+/// account's own through the password database, not `HOME`).
+const SSH: &str = r#"#!/bin/sh
+exec /usr/bin/ssh -F "$HOME/.ssh/config" "$@"
+"#;
+
+/// Whether `path` is inside a test's own folder (a fake home, a stand-in's,
+/// a `Folder`). In tests, a program found anywhere else counts as not
+/// found, so no test runs a real `claude` or `codex`.
+pub fn is_test_path(path: &str) -> bool {
+    Path::new(path)
+        .strip_prefix(std::env::temp_dir())
+        .ok()
+        .and_then(|rest| rest.components().next())
+        .and_then(|first| first.as_os_str().to_str())
+        .is_some_and(|name| name.starts_with("sheepy-test-"))
 }
 
 /// Where a download named `name` comes from in tests: the fake home's
@@ -290,6 +366,10 @@ fn make_home(home: &Path) {
         dir.create(home).unwrap();
     }
     dir.create(home.join(".tmp")).unwrap();
+    dir.recursive(true).create(home.join(HARNESS_BIN)).unwrap();
+    write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
+    write_program(&home.join(HARNESS_BIN).join("ps"), PS);
+    write_program(&home.join(HARNESS_BIN).join("ssh"), SSH);
 }
 
 /// A fake home for this test's thread, until dropped (see the module's
@@ -751,6 +831,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// `env`'s lines, sorted, without what the shell keeps itself (bash, as
+    /// macOS's sh, adds SHLVL and _; every shell sets PWD).
+    fn set_by_sheepy(env: &str) -> String {
+        let mut lines: Vec<&str> = env
+            .lines()
+            .filter(|l| {
+                !["SHLVL=", "_=", "PWD=", "OLDPWD="]
+                    .iter()
+                    .any(|v| l.starts_with(v))
+            })
+            .collect();
+        lines.sort();
+        lines.iter().map(|l| format!("{l}\n")).collect()
+    }
+
     fn mode(path: &Path) -> u32 {
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -819,25 +914,118 @@ mod tests {
         let home = Home::new();
         assert_eq!(mode(&home), 0o700);
         assert_eq!(mode(&home.join(".tmp")), 0o700);
-        let out = crate::hc::sh(None, "env | sort", &[], 5).await.unwrap();
+        let out = crate::hc::sh(None, "env", &[], 5).await.unwrap();
         let h = home.display();
         assert_eq!(
-            out.stdout,
+            set_by_sheepy(&out.stdout),
             format!(
-                "HOME={h}\nPATH={h}/bin:/usr/bin:/bin:/usr/sbin:/sbin\nPWD={}\nSHELL=/bin/sh\nTMPDIR={h}/.tmp\n",
-                std::env::current_dir().unwrap().display()
+                "HOME={h}\nPATH={h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={h}/.harness/login-sh\nTMPDIR={h}/.tmp\n",
+                std::process::id()
             )
         );
-        // A login shell reads the fake home's startup file, not the real one.
+        // A login shell reads the fake home's startup file only: not the
+        // computer's /etc/profile, which could put more on PATH.
         home.write(".profile", "echo profile read");
-        let out = crate::hc::sh(None, r#""$SHELL" -lc 'echo "$HOME"'"#, &[], 5)
-            .await
-            .unwrap();
-        assert_eq!(out.stdout, format!("profile read\n{h}\n"));
+        let out = crate::hc::sh(
+            None,
+            r#""$SHELL" -lic 'echo "$HOME|$PATH|$1"' sh x"#,
+            &[],
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (out.stdout.as_str(), out.stderr.as_str()),
+            (
+                format!(
+                    "profile read\n{h}|{h}/.harness/bin:{h}/bin:/usr/bin:/bin:/usr/sbin:/sbin|x\n"
+                )
+                .as_str(),
+                ""
+            )
+        );
         assert_eq!(
             download("encontra"),
             format!("file://{h}/downloads/encontra")
         );
+    }
+
+    /// A process this test run didn't start is invisible to what a test
+    /// runs: not listed, and so not signalled (`end_outside`'s STOP takes
+    /// it for gone); one it started is.
+    #[tokio::test]
+    async fn processes_outside_the_test_run_are_out_of_reach() {
+        let _home = Home::new();
+        // Its parent exits at once: the sleep is no longer this run's.
+        let out = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 > /dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        let outside = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut ours = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mine = ours.id().unwrap().to_string();
+        let listed = crate::hc::sh(None, "ps -e -o pid= -o args=", &[], 5)
+            .await
+            .unwrap();
+        let pids: Vec<&str> = listed
+            .stdout
+            .lines()
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert!(pids.contains(&mine.as_str()), "{}", listed.stdout);
+        assert!(!pids.contains(&outside.as_str()), "{}", listed.stdout);
+        let one = |pid: &str| {
+            let pid = pid.to_string();
+            async move {
+                let o = crate::hc::sh(None, r#"ps -o args= -p "$1""#, &[&pid], 5)
+                    .await
+                    .unwrap();
+                (o.code, o.stdout)
+            }
+        };
+        assert_eq!(one(&mine).await, (0, "sleep 30\n".into()));
+        assert_eq!(one(&outside).await, (1, String::new()));
+        // The real ps still sees it: it's alive, and only the test ends it.
+        let real = |pid: &str| {
+            std::process::Command::new("ps")
+                .args(["-o", "pid=", "-p", pid])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(real(&outside), "it runs");
+        std::process::Command::new("kill")
+            .arg(&outside)
+            .status()
+            .unwrap();
+        ours.kill().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ssh_reads_the_fake_homes_config_only() {
+        let home = Home::new();
+        let which = crate::hc::sh(None, "command -v ssh", &[], 5).await.unwrap();
+        assert_eq!(
+            which.stdout,
+            format!("{}/.harness/bin/ssh\n", home.display())
+        );
+        if !Path::new("/usr/bin/ssh").exists() {
+            eprintln!("no ssh here; the rest skipped");
+            return;
+        }
+        home.write(
+            ".ssh/config",
+            "Host gh\n  User git\nHost box\n  HostName box.example.com\n",
+        );
+        let out = crate::hc::sh(None, "ssh -G gh | grep '^user '", &[], 5)
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "user git\n");
     }
 
     #[test]
@@ -895,15 +1083,15 @@ mod tests {
     #[test]
     fn the_stand_in_is_a_machine_of_its_own() {
         let _home = Home::new();
-        let herdr = Herdr::new(r#"env | sort; echo "$0""#);
+        let herdr = Herdr::new(r#"env; echo "0=$0""#);
         let (code, out, err) = herdr_core(&["ls"], b"");
         let d = herdr.dir().display();
         assert_eq!((code, err.as_str()), (0, ""));
         assert_eq!(
-            out,
+            set_by_sheepy(&out),
             format!(
-                "HERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/bin:/usr/bin:/bin:/usr/sbin:/sbin\nPWD={}\nSHELL=/bin/sh\nTMPDIR={d}/home/.tmp\n{d}/herdr-core\n",
-                std::env::current_dir().unwrap().display()
+                "0={d}/herdr-core\nHERDR_STAND_IN={d}\nHOME={d}/home\nPATH={d}/home/.harness/bin:{d}/home/bin:/usr/bin:/bin:/usr/sbin:/sbin\nSHEEPY_TEST_PROCESS={}\nSHELL={d}/home/.harness/login-sh\nTMPDIR={d}/home/.tmp\n",
+                std::process::id()
             )
         );
         assert_eq!(mode(herdr.dir()), 0o700);

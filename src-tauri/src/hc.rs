@@ -34,6 +34,18 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+/// Whether Sheepy may use a program it found at `path`: always. In tests,
+/// only one inside a test's own folder, so no test runs a real agent.
+pub fn program_allowed(path: &str) -> bool {
+    #[cfg(test)]
+    return fake::is_test_path(path);
+    #[cfg(not(test))]
+    {
+        let _ = path;
+        true
+    }
+}
+
 /// A program to run on this computer, with the environment Sheepy has. In
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
 /// runs reaches the real home, shell or PATH.
