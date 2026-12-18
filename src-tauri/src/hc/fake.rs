@@ -643,8 +643,11 @@ impl Herdr {
     /// `rm`, `keep` and `label` keep terminals as herdr-core does (answers in
     /// its shapes: the terminal's record; `run`'s and `ls`'s summary of
     /// each, without argv, labels or pid; its errors `spawn_failed`,
-    /// `not_found`, `live`, `invalid_params` and `unavailable`, for a
-    /// machine that dropped or a lost reply). As in
+    /// `not_found`, `live`, `invalid_params`, `usage` and `unavailable`, for
+    /// a machine that dropped or a lost reply), and `events --json` gives
+    /// its snapshot, then each label change as it comes. What's in front of
+    /// a terminal shows only once herdr-core would have looked
+    /// (`front_unseen`). As in
     /// herdr-core: a kept terminal (`--keep`) whose program dies by a
     /// signal (not `kill`) gets a shell in its place, its argv the shell's
     /// (`["sh"]`), and stays live; a program that exits with a code, or is
@@ -670,11 +673,12 @@ impl Herdr {
     /// file; what's in front is the program it started, else `in_front`'s),
     /// a real shell for `--keep` (its stand-in reads nothing) and the
     /// pause before it starts, OSC 7577 resumes, a slow machine (but for its
-    /// list, `slow_list`), templates, waits. Any other call runs `others`, as `machine`'s do.
+    /// list, `slow_list`), templates, waits, events but label changes, a
+    /// shell's jobs. Any other call runs `others`, as `machine`'s do.
     pub fn with_terminals(others: &str) -> Herdr {
         let mut herdr = Herdr::machine_script(
             others,
-            r#"case $1 in run|ls|get|kill|rm|keep|label) HERDR_CALL=$n exec python3 -I "$d/terminals.py" "$@" ;; esac
+            r#"case $1 in run|ls|get|kill|rm|keep|label|events) HERDR_CALL=$n exec python3 -I "$d/terminals.py" "$@" ;; esac
 "#,
         );
         let dir = herdr.folder.path().to_path_buf();
@@ -818,14 +822,39 @@ fi
     /// program the person started in its shell, which the stand-in, with no
     /// pty, can't start itself.
     pub fn in_front(&self, address: &str, pid: u32, argv: &[&str]) {
+        self.put_in_front(address, pid, None, argv);
+    }
+
+    /// As `in_front`, with the name the system gives it (`comm` on Linux,
+    /// `proc_name` on macOS, foreground.rs:22-35, 111-119), which needn't be
+    /// its program's file: `node` for a program in JavaScript, say.
+    pub fn in_front_as(&self, address: &str, pid: u32, name: &str, argv: &[&str]) {
+        self.put_in_front(address, pid, Some(name), argv);
+    }
+
+    fn put_in_front(&self, address: &str, pid: u32, name: Option<&str>, argv: &[&str]) {
         let terminals = std::fs::read_dir(self.dir().join("terminals")).unwrap();
         let t = terminals
             .flatten()
             .map(|e| e.path())
             .find(|t| std::fs::read_to_string(t.join("address")).is_ok_and(|a| a == address))
             .expect("a terminal the stand-in started");
-        let front = serde_json::json!([argv, pid]).to_string();
+        let front = serde_json::json!([argv, pid, name]).to_string();
         std::fs::write(t.join("front"), front).unwrap();
+    }
+
+    /// From now on, herdr-core doesn't look at what's in front of a program
+    /// that starts (`look_later` in TERMINALS), until `front_seen`: their
+    /// records have nothing in front, as a terminal has in its first moments
+    /// (terminals.rs:321, foreground.rs:225-231) and just after a loss
+    /// (terminals.rs:375). Programs it has looked at keep what it saw.
+    pub fn front_unseen(&self) {
+        std::fs::write(self.dir().join("front-unseen"), "").unwrap();
+    }
+
+    /// herdr-core looks at what's in front again (`front_unseen`).
+    pub fn front_seen(&self) {
+        let _ = std::fs::remove_file(self.dir().join("front-unseen"));
     }
 
     /// The machine is back, for good: no drop is set any more.
@@ -978,6 +1007,9 @@ cmd = args.pop(0)
 # so it needs no PATH; its argv shows as SHELL_ARGV.
 KEEP_SHELL = [sys.executable, "-I", "-c", "import os, time\np = os.getppid()\nwhile os.getppid() == p: time.sleep(0.2)"]
 SHELL_ARGV = ["sh"]
+# How long after a program starts the stand-in first looks at what's in
+# front (`look_later`): shorter than herdr-core's 500 ms, so tests are quick.
+LOOK_SECS = 0.1
 
 def compact(v):
     return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -1036,17 +1068,33 @@ def record(t):
             "created_ms": int(read(os.path.join(t, "created_ms"))), "cwd": cwd,
             "exit_code": code, "signal": signal_, "state": "live" if live else "finished", "reason": reason,
             "finished_ms": None if live else int(os.path.getmtime(os.path.join(t, "exit")) * 1000),
-            "foreground": front(t, argv, cwd, pid) if live and pid else None,
+            "foreground": front(t, argv, cwd, pid) if live and pid and read(os.path.join(t, "looked")) == pid else None,
             "keep": os.path.exists(os.path.join(t, "keep")), "labels": json.loads(read(os.path.join(t, "labels"))),
             "name": None, "parent": None, "pid": int(pid) if pid else None, "screen": "exact", "turn": 0}
 
 def front(t, argv, cwd, pid):
-    # What's in front (foreground.rs:11-20): its own program, or what the
-    # test says the person started in its shell (`in_front`).
+    # What's in front once herdr-core has looked (foreground.rs:11-20): its
+    # own program, named by its program's file, or what the test says the
+    # person started in its shell (`in_front`), named as the test says.
     said = read(os.path.join(t, "front"))
+    name = None
     if said is not None:
-        argv, pid = json.loads(said)
-    return {"argv": argv, "cwd": cwd, "name": os.path.basename(argv[0]), "pid": int(pid)}
+        argv, pid, name = json.loads(said)
+    return {"argv": argv, "cwd": cwd, "name": name if name is not None else os.path.basename(argv[0]),
+            "pid": int(pid)}
+
+def look_later(t, pid):
+    # herdr-core reads what's in front only after a pause (500 ms by
+    # default, foreground.rs:225-231): a terminal starts with nothing in
+    # front (terminals.rs:321), and a loss clears it (terminals.rs:375), so
+    # the shell that takes a program's place has none at first either. The
+    # stand-in looks LOOK_SECS after each program starts, and not at all
+    # while the test holds it off (`front_unseen`).
+    time.sleep(LOOK_SECS)
+    while os.path.exists(os.path.join(d, "front-unseen")) and read(os.path.join(t, "pid")) == pid:
+        time.sleep(0.01)
+    if read(os.path.join(t, "pid")) == pid:
+        write(os.path.join(t, "looked"), pid)
 
 def short(r):
     # A terminal as `ls --json` prints it: the facts an agent acts on, no
@@ -1216,18 +1264,66 @@ def keep():
     print(compact(record(t)))
 
 def label():
+    # Sets `key=value` labels, `key=` removing one (cli.rs:59, terminals.rs:
+    # 381-395), on a terminal live or finished; at least one, each with its
+    # key and "=" (api/types.rs:105-113, 426-434; a usage error, cli.rs:208,
+    # its words inferred from clap's). Answers the terminal's record and
+    # tells subscribers: a "labels" event with them all (api.rs:444-457).
+    pairs = [a for a in args[1:] if not a.startswith("--")]
+    if not args or not pairs:
+        fail("usage", "the following required arguments were not provided: <K=V>...", "see `hc --help`", 2)
+    for pair in pairs:
+        k, eq, _ = pair.partition("=")
+        if not k or not eq:
+            fail("usage", "invalid value %s for '<K=V>...': expected key=value, got %s"
+                 % (json.dumps(pair), json.dumps(pair)), "see `hc --help`", 2)
     t = find(args[0])
     labels = json.loads(read(os.path.join(t, "labels")))
-    for pair in args[1:]:
-        if pair.startswith("--"):
-            continue
+    for pair in pairs:
         k, _, v = pair.partition("=")
         if v:
             labels[k] = v
         else:
             labels.pop(k, None)
     write(os.path.join(t, "labels"), json.dumps(labels))
+    tell("labels", read(os.path.join(t, "address")), {"labels": labels})
     print(compact(record(t)))
+
+def tell(kind, address, data):
+    # One fact change, as herdr-core delivers it to `events` (events.rs:
+    # 169-185): numbered in order, from 1.
+    line = compact({"terminal": address, "type": kind, "data": data}) + "\n"
+    fd = os.open(os.path.join(d, "events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
+
+def events():
+    # `events --json`, plain: the snapshot first (every terminal, with the
+    # sequence it's current at; SubscribeResult, cli.rs:737-746, events.rs:
+    # 134-137), then each change as a JSON-RPC notification as it comes
+    # (events.rs:110-112, 196-197), until it's ended. Only label changes
+    # are told (`tell`); herdr-core tells others too.
+    path = os.path.join(d, "events.jsonl")
+    def told():
+        text = read(path, "")
+        return text[:text.rfind("\n") + 1].splitlines()
+    seen = told()
+    listed = []
+    for name in sorted(os.listdir(os.path.join(d, "terminals")), key=int):
+        t = os.path.join(d, "terminals", name)
+        if read(os.path.join(t, "address")) is not None and not os.path.exists(os.path.join(t, "removed")):
+            listed.append(record(t))
+    print(compact({"channel": None, "seq": len(seen), "terminals": listed}), flush=True)
+    while os.path.isdir(os.path.join(d, "terminals")):
+        now = told()
+        for n in range(len(seen), len(now)):
+            params = json.loads(now[n])
+            params["seq"] = n + 1
+            print(compact({"jsonrpc": "2.0", "method": "event", "params": params}), flush=True)
+        seen = now
+        time.sleep(0.02)
 
 def keep_running(t):
     # One terminal's program, in its own process group, until it ends. A
@@ -1245,6 +1341,7 @@ def keep_running(t):
                 # Its argv once its pid is: a record with the new argv has the new pid.
                 if recorded is not None:
                     write(os.path.join(t, "argv"), json.dumps(recorded))
+                threading.Thread(target=look_later, args=(t, str(p.pid)), daemon=True).start()
                 return p.wait()
             code = start(json.loads(read(os.path.join(t, "argv"))))
             if code < 0 and os.path.exists(os.path.join(t, "keep")) and not os.path.exists(os.path.join(t, "killed")):
@@ -1265,7 +1362,7 @@ def hold():
         time.sleep(0.005)
 
 {"run": run, "ls": ls, "get": lambda: print(compact(record(find(args[0])))), "kill": kill, "rm": rm, "keep": keep,
- "label": label, "hold": hold}[cmd]()
+ "label": label, "events": events, "hold": hold}[cmd]()
 "#;
 
 /// What every call of a stand-in in `dir` does before its script: start
@@ -1326,7 +1423,7 @@ pub mod answer {
 
     /// herdr-core's error kinds, with the exit code each gives
     /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; unreachable,
-    /// spawn_failed, internal and live are among "anything else": 1).
+    /// spawn_failed, internal, live and denied are among "anything else": 1).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Kind {
         Usage,
@@ -1345,6 +1442,10 @@ pub mod answer {
         Internal,
         /// `rm` of a terminal still running (crates/herdr-core/src/api.rs, terminal_rm).
         Live,
+        /// Refused to this caller: a terminal's `kill`, `rm`, `keep` or
+        /// `label` can answer it (api.rs:130-140), as a lost stream does
+        /// (exec.rs:314).
+        Denied,
     }
 
     impl Kind {
@@ -1365,6 +1466,7 @@ pub mod answer {
                 Kind::SpawnFailed => "spawn_failed",
                 Kind::Internal => "internal",
                 Kind::Live => "live",
+                Kind::Denied => "denied",
             }
         }
 
@@ -2080,12 +2182,18 @@ mod tests {
             format!("{h}|{h}|{h}/.harness/login-sh|{h}/.harness/bin:{h}/bin|x y\n")
         );
         assert!(!gone(pid), "listed by the harness's ps");
-        let got = json(&run(&["get", "t1", "--json"]).await.unwrap());
+        // What's in front, once herdr-core has looked.
+        let mut got = json(&run(&["get", "t1", "--json"]).await.unwrap());
+        while got["foreground"].is_null() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            got = json(&run(&["get", "t1", "--json"]).await.unwrap());
+        }
         assert_eq!(
             (got["state"].as_str(), got["exit_code"].as_i64()),
             (Some("live"), None)
         );
         assert_eq!(got["foreground"]["pid"].as_u64(), Some(pid));
+        assert_eq!(got["foreground"]["name"], "sh");
         // A live one can't be removed; killed, it can.
         let rm = run(&["rm", "t1"]).await.unwrap();
         let live = answer::Answer::error(
@@ -2257,7 +2365,10 @@ mod tests {
         let program = t1["pid"].as_u64().unwrap();
         std::fs::write(home().join("go"), "").unwrap();
         let mut ended = (get("t1").await, get("t2").await);
-        while ended.0["argv"] != json!(["sh"]) || ended.1["state"] == "live" {
+        while ended.0["argv"] != json!(["sh"])
+            || ended.0["foreground"].is_null()
+            || ended.1["state"] == "live"
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             ended = (get("t1").await, get("t2").await);
         }
@@ -2378,6 +2489,117 @@ mod tests {
         );
     }
 
+    /// What's in front shows only once herdr-core has looked: nothing in a
+    /// terminal's first moments (terminals.rs:321, foreground.rs:225-231),
+    /// for as long as the test holds it off. `label` sets and removes labels
+    /// and answers the record (terminals.rs:381-395, api.rs:444-457), each
+    /// change is a "labels" event on `events --json` after its snapshot
+    /// (events.rs:110-112, 134-137, 169-197), and its errors are
+    /// herdr-core's.
+    #[tokio::test]
+    async fn the_front_labels_and_events_are_herdr_cores() {
+        use crate::hc::run;
+        use serde_json::json;
+        use tokio::io::AsyncBufReadExt;
+        fn ok(out: crate::hc::Out) -> serde_json::Value {
+            assert_eq!((out.code, out.stderr.as_str()), (0, ""), "{}", out.stdout);
+            serde_json::from_str(out.stdout.trim()).unwrap()
+        }
+        async fn get() -> serde_json::Value {
+            ok(run(&["get", "t1", "--json"]).await.unwrap())
+        }
+        type Lines = tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>;
+        async fn next(lines: &mut Lines) -> serde_json::Value {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .expect("a line from events")
+                .unwrap()
+                .expect("events goes on");
+            serde_json::from_str(&line).unwrap()
+        }
+        let _home = Home::new();
+        let herdr = Herdr::with_terminals("");
+        herdr.front_unseen();
+        let started = [
+            "run", "--bg", "--json", "--label", "a=b", "--label", "c=d", "--", "sleep", "30",
+        ];
+        ok(run(&started).await.unwrap());
+        let t = get().await;
+        let pid = t["pid"].as_u64().expect("its program runs");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(get().await["foreground"], json!(null), "not looked at yet");
+        herdr.front_seen();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut t = get().await;
+        while t["foreground"].is_null() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            t = get().await;
+        }
+        assert_eq!(
+            t["foreground"],
+            json!({"argv": ["sleep", "30"], "cwd": home().to_str().unwrap(), "name": "sleep", "pid": pid})
+        );
+        herdr.in_front_as("t1", 4242, "node", &["/opt/claude/cli.js", "--resume", "x"]);
+        assert_eq!(
+            (
+                &get().await["foreground"]["name"],
+                &get().await["foreground"]["pid"]
+            ),
+            (&json!("node"), &json!(4242))
+        );
+
+        let mut events = crate::hc::core_command()
+            .args(["events", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(events.stdout.take().unwrap()).lines();
+        let snapshot = next(&mut lines).await;
+        assert_eq!(
+            (
+                &snapshot["channel"],
+                &snapshot["seq"],
+                &snapshot["terminals"][0]["labels"]
+            ),
+            (&json!(null), &json!(0), &json!({"a": "b", "c": "d"}))
+        );
+        let labelled = ok(run(&["label", "t1", "a=", "c=e"]).await.unwrap());
+        assert_eq!(labelled["labels"], json!({"c": "e"}), "a= removes a");
+        assert_eq!(labelled, get().await, "its record");
+        assert_eq!(
+            next(&mut lines).await,
+            json!({"jsonrpc": "2.0", "method": "event",
+                   "params": {"type": "labels", "terminal": "t1", "data": {"labels": {"c": "e"}}, "seq": 1}})
+        );
+        let _ = events.kill().await;
+
+        let none = run(&["label", "t9", "a="]).await.unwrap();
+        let not_found = Answer::error(Kind::NotFound, "no terminal \"t9\"", "see `hc ls --all`");
+        assert_eq!((none.code, none.stderr), (3, not_found.stderr));
+        let bare = run(&["label", "t1", "nokey"]).await.unwrap();
+        let usage = Answer::error(
+            Kind::Usage,
+            "invalid value \"nokey\" for '<K=V>...': expected key=value, got \"nokey\"",
+            "see `hc --help`",
+        );
+        assert_eq!((bare.code, bare.stderr), (2, usage.stderr));
+        let nothing = run(&["label", "t1"]).await.unwrap();
+        assert_eq!(nothing.code, 2, "{}", nothing.stderr);
+        ok(
+            run(&["run", "--bg", "--json", "--on", "vps", "--", "sleep", "30"])
+                .await
+                .unwrap(),
+        );
+        herdr.drop_at(herdr.calls().len());
+        let away = run(&["label", "vps/t2", "a="]).await.unwrap();
+        assert_eq!(
+            (away.code, away.stderr),
+            (5, unreachable_answer().stderr.replace("MACHINE", "vps"))
+        );
+    }
+
     /// A call cut short (Sheepy gave up on it) is noted whole or not at
     /// all: `calls()` never finds half of one.
     #[tokio::test]
@@ -2472,6 +2694,7 @@ mod tests {
             Kind::SpawnFailed,
             Kind::Internal,
             Kind::Live,
+            Kind::Denied,
         ]
         .iter()
         .map(|k| (k.name(), k.exit_code()))
@@ -2493,7 +2716,8 @@ mod tests {
                 ("unreachable", 1),
                 ("spawn_failed", 1),
                 ("internal", 1),
-                ("live", 1)
+                ("live", 1),
+                ("denied", 1)
             ]
         );
         assert_eq!(

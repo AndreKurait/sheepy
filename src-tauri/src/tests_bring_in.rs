@@ -386,9 +386,11 @@ async fn agents_on(home: &Path, session: &str) -> (Vec<String>, Vec<String>) {
         let address = t["address"].as_str().unwrap();
         let got = hc::run(&["get", address, "--json"]).await.unwrap();
         let t: Value = serde_json::from_str(got.stdout.trim()).unwrap();
-        let has_it = t["foreground"]["argv"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|x| x == session));
+        // What herdr-core started there, or what it saw in front since.
+        let has_it = [&t["argv"], &t["foreground"]["argv"]].iter().any(|argv| {
+            argv.as_array()
+                .is_some_and(|a| a.iter().any(|x| x == session))
+        });
         if t["state"] == "live" && t["labels"].get(agentd::KEY_LABEL).is_none() && has_it {
             terminals.push(address.to_string());
         }
@@ -839,10 +841,9 @@ async fn a_machine_that_cant_be_reached_ends_nothing() {
     let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
     herdr.drop_at(0);
     let r = take_over_of(Some("vps"), &outside, "claude", SID, &m.join("w")).await;
-    let err = r.unwrap_err();
-    assert!(
-        err.starts_with("vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls"),
-        "{err}"
+    assert_eq!(
+        r,
+        Err("Sheepy can't tell whether it's open on vps already (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back), so it was left running there: take it over again once vps answers.".into())
     );
     assert!(outside.running());
     assert!(herdr.calls().iter().all(|c| c[0] == "exec" || *c == LS_VPS));
@@ -1040,8 +1041,18 @@ async fn claude_in_a_terminal(home: &Path) -> (String, u64) {
         .as_str()
         .unwrap()
         .to_string();
-    let pid = record_of(&address).await["pid"].as_u64().unwrap();
-    (address, pid)
+    (address.clone(), seen_in_front(&address).await)
+}
+
+/// The pid of terminal `address`'s program, once herdr-core has looked at
+/// what's in front there and seen it (the window acts on what it saw).
+async fn seen_in_front(address: &str) -> u64 {
+    let t = record_until(address, |t| !t["foreground"].is_null()).await;
+    assert_eq!(
+        t["foreground"]["pid"], t["pid"],
+        "its own program, in front"
+    );
+    t["pid"].as_u64().unwrap()
 }
 
 /// "Back to Sheepy's chat" from a terminal: the agent there ends, its
@@ -1101,6 +1112,7 @@ async fn an_agent_in_a_terminal_that_changed_is_left_as_it_is() {
     let mut ended = fake::command("true").spawn().unwrap();
     ended.wait().unwrap();
     let stale = u64::from(ended.id());
+    let before = herdr.calls().len();
     let new = agent_from_terminal(
         t.clone(),
         stale,
@@ -1117,8 +1129,8 @@ async fn an_agent_in_a_terminal_that_changed_is_left_as_it_is() {
             "t1 doesn't run process {stale} any more, so nothing was moved: try again"
         ))
     );
-    // Its start and the record read for its pid, then the check.
-    assert_eq!(herdr.calls()[2..], [["get", "t1", "--json"]]);
+    // Only the check of what runs there.
+    assert_eq!(herdr.calls()[before..], [["get", "t1", "--json"]]);
     assert!(alive(pid), "its agent goes on");
     assert_eq!(agents_on(&home, SID).await, (vec![], vec!["t1".into()]));
 }
@@ -1153,7 +1165,7 @@ async fn a_terminal_that_cant_be_closed_starts_nothing_else() {
     .unwrap();
     let address = serde_json::from_str::<Value>(&out.stdout).unwrap()["address"].clone();
     assert_eq!(address, "vps/t1");
-    let pid = record_of("vps/t1").await["pid"].as_u64().unwrap();
+    let pid = seen_in_front("vps/t1").await;
     herdr.drop_on("rm", 0);
     herdr.drop_for(1);
     let new = agent_from_terminal(
@@ -1545,7 +1557,7 @@ async fn resume_in_terminal_of(herdr: &Herdr, machine: Option<&str>, w: &Path) -
             .await
             .contains(&format!("resumed {SID}"))
     );
-    let pid = record_of(&address).await["pid"].as_u64().unwrap();
+    let pid = seen_in_front(&address).await;
     (address, pid)
 }
 
@@ -1585,39 +1597,108 @@ async fn a_machine_slow_to_list_still_has_the_conversation_open() {
     herdr.drop_at(herdr.calls().len());
     assert_eq!(
         resume().await,
-        Err("vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back".into())
+        Err("Sheepy can't tell whether it's open on vps already (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused; hc machine ls shows when it comes back), so nothing was started: resume it again once vps answers.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
 }
 
-/// Kills (SIGKILL) the agent of Sheepy's terminal `t` on SID (a crash, or
-/// as a restart of its machine or herdr-core leaves it): herdr-core keeps
-/// the terminal, live, with a shell in the agent's place, its argv the
-/// shell's and its labels as they were (terminals.rs:349-377,
-/// kept.rs:116-123). That record, once it's so.
+/// Kills (SIGKILL) the agent of Sheepy's terminal `t` (a crash, or as a
+/// restart of its machine or herdr-core leaves it): herdr-core keeps the
+/// terminal, live, with a shell in the agent's place, its argv the shell's
+/// and its labels as they were (terminals.rs:349-377, kept.rs:116-123).
+/// That record, once herdr-core has seen the shell in front.
 async fn lose_the_agent_of(t: &str, pid: u64) -> Value {
+    let labels = record_of(t).await["labels"].clone();
+    assert!(
+        labels[SESSION_LABEL].is_string(),
+        "a terminal of Sheepy's on a conversation: {labels}"
+    );
     let killed = fake::command("kill")
         .args(["-KILL", &pid.to_string()])
         .status()
         .unwrap();
     assert!(killed.success());
-    let shell = record_until(t, |r| r["argv"] == serde_json::json!(["sh"])).await;
+    let shell = record_until(t, |r| {
+        r["argv"] == serde_json::json!(["sh"]) && !r["foreground"].is_null()
+    })
+    .await;
     assert_eq!(
         (
             &shell["state"],
             &shell["foreground"]["argv"],
-            &shell["labels"]["sheepy.session"],
+            &shell["foreground"]["name"],
+            &shell["labels"],
             shell["foreground"]["pid"] == shell["pid"]
         ),
         (
             &Value::from("live"),
             &serde_json::json!(["sh"]),
-            &Value::from(SID),
+            &Value::from("sh"),
+            &labels,
             true
         ),
         "only its shell is left, in front"
     );
     shell
+}
+
+/// SID resumed in a terminal of Sheepy's on `machine`, in `w`, then its
+/// agent lost (`lose_the_agent_of`): the terminal's address and record.
+async fn a_shell_left(herdr: &Herdr, machine: Option<&str>, w: &Path) -> (String, Value) {
+    let (t, pid) = resume_in_terminal_of(herdr, machine, w).await;
+    let shell = lose_the_agent_of(&t, pid).await;
+    (t, shell)
+}
+
+/// The `label` calls herdr-core was asked.
+fn labels_asked(herdr: &Herdr) -> Vec<Vec<String>> {
+    herdr
+        .calls()
+        .into_iter()
+        .filter(|c| c[0] == "label")
+        .collect()
+}
+
+/// That nothing ended or let go of what runs in a terminal: no `keep`,
+/// `kill` or `rm` was asked.
+fn nothing_ended(herdr: &Herdr) {
+    let ended: Vec<_> = herdr
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c[0].as_str(), "keep" | "kill" | "rm"))
+        .collect();
+    assert_eq!(ended, Vec::<Vec<String>>::new());
+}
+
+/// That terminal `t`, as `before` was, still runs as it did (the same
+/// process, kept, live) with the labels `labels`.
+async fn left_running(t: &str, before: &Value, labels: Value) {
+    let now = record_of(t).await;
+    assert_eq!(
+        (
+            &now["state"],
+            &now["pid"],
+            &now["keep"],
+            &now["argv"],
+            &now["labels"]
+        ),
+        (
+            &Value::from("live"),
+            &before["pid"],
+            &Value::from(true),
+            &before["argv"],
+            &labels
+        ),
+        "{t}"
+    );
+    assert!(alive(before["pid"].as_u64().unwrap()), "{t}'s shell runs");
+}
+
+/// `labels` without this conversation's tie (`untie`).
+fn untied(labels: &Value) -> Value {
+    let mut labels = labels.clone();
+    labels.as_object_mut().unwrap().remove(SESSION_LABEL);
+    labels
 }
 
 /// Resumes SID on `machine` from `w`, as Archived and the reopen after a
@@ -1634,49 +1715,328 @@ async fn resume_sid(machine: Option<&str>, w: &Path) -> Result<String, String> {
     .await
 }
 
-/// A terminal of Sheepy's whose agent is gone, with only its shell left:
-/// the window doesn't show it, and nothing runs the conversation there. So
-/// it doesn't hold the conversation: it's Sheepy's own leftover, closed,
-/// and the conversation goes on.
+/// A terminal of Sheepy's whose agent is gone, with only its shell left at
+/// its prompt: the window doesn't show it, and nothing runs the conversation
+/// there. But the shell may run the person's work (jobs stopped or in the
+/// background), which ending it would end (runtime.rs:484-522). So it's
+/// only untied from the conversation, its `sheepy.session` label removed
+/// (`label t1 sheepy.session=`, cli.rs:59), and left running as it is,
+/// named and placed as it was; then the conversation goes on.
 #[tokio::test]
-async fn a_terminal_left_with_only_a_shell_is_closed_and_the_conversation_resumed() {
+async fn a_terminal_left_with_only_a_shell_is_untied_and_the_conversation_resumed() {
     let home = Home::new();
     agents_in(&home);
     let herdr = Herdr::with_terminals("");
     let w = home.join("w");
-    let (t, pid) = resume_in_terminal_of(&herdr, None, &w).await;
-    lose_the_agent_of(&t, pid).await;
+    let (t, shell) = a_shell_left(&herdr, None, &w).await;
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
-    let old = hc::run(&["get", &t, "--json"]).await.unwrap();
-    assert_eq!(
-        (old.code, old.stdout.as_str()),
-        (3, ""),
-        "the shell's terminal is gone"
+    left_running(
+        &t,
+        &shell,
+        serde_json::json!({"where": "Resumed / 0412402d"}),
+    )
+    .await;
+    nothing_ended(&herdr);
+    let calls = herdr.calls();
+    let label = ["label", "t1", "sheepy.session="]
+        .map(String::from)
+        .to_vec();
+    let untie = calls.iter().position(|c| *c == label);
+    let chat = calls.iter().rposition(|c| c[0] == "run");
+    assert!(
+        untie.is_some() && untie < chat,
+        "untied before the chat started: {calls:?}"
     );
+    assert_eq!(labels_asked(&herdr), [label], "only that one");
     let runs = starts(&herdr);
     assert_eq!(runs.len(), 2, "its terminal, then the chat: {runs:?}");
     assert_eq!(
         agents_on(&home, SID).await,
         (vec![key_of(&runs[1])], vec![])
     );
+    // It's no terminal of the conversation now: resuming it again finds
+    // the chat's open, and asks nothing of the shell.
+    assert_eq!(
+        resume_sid(None, &w).await,
+        Err("It's open in Sheepy already (in t2).".into())
+    );
+    assert_eq!(labels_asked(&herdr).len(), 1);
 }
 
 /// The same leftover beside a copy of the conversation running outside
-/// Sheepy: the take-over goes on.
+/// Sheepy, on a machine: the take-over goes on, the shell untied before
+/// the copy is ended (STOP, run there), and left running.
 #[tokio::test]
 async fn a_take_over_beside_a_terminal_left_with_only_a_shell_goes_on() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let w = m.join("w");
+    let (t, shell) = a_shell_left(&herdr, Some("vps"), &w).await;
+    let mut outside = Outside::start(&m, &m.join("bin/claude"), &["--resume", SID]);
+    // First the machine drops as Sheepy unties it: nothing is ended or
+    // started, and what it says works once the machine is back.
+    herdr.drop_on("label", 0);
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert_eq!(
+        r,
+        Err("vps/t1 is a terminal of Sheepy's on this conversation that only a shell runs now, and Sheepy couldn't untie it from the conversation (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so it was left running there: take it over again once vps answers.".into())
+    );
+    assert!(outside.running(), "left running");
+    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+    herdr.reconnect();
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    let r = take_over_of(Some("vps"), &outside, "claude", SID, &w).await;
+    assert_eq!(r.as_deref(), Ok("vps/t2"));
+    assert!(!outside.running(), "the outside copy ended");
+    left_running(&t, &shell, untied(&shell["labels"])).await;
+    nothing_ended(&herdr);
+    let calls = herdr.calls();
+    let label = ["label", "vps/t1", "sheepy.session="]
+        .map(String::from)
+        .to_vec();
+    let untie = calls.iter().rposition(|c| *c == label);
+    let stop = calls
+        .iter()
+        .position(|c| c.iter().any(|a| a.contains(STOP)));
+    assert!(
+        untie.is_some() && stop.is_some() && untie < stop,
+        "untied before the copy outside was ended, which was once: {:?}",
+        calls.iter().map(|c| &c[0]).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| c.iter().any(|a| a.contains(STOP)))
+            .count(),
+        1
+    );
+    assert_eq!(labels_asked(&herdr), [label.clone(), label], "each try's");
+    let runs = starts(&herdr);
+    assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[1])], vec![]));
+}
+
+/// What's in front of a terminal of Sheepy's left with a shell isn't the
+/// shell at its prompt: a job the person started there (herdr-core's test,
+/// foreground.rs:246-247, needs the shell's own pid in front), or the
+/// shell's own pid running a program it `exec`'d or a command line
+/// (foreground.rs:168-183). herdr-core doesn't call that terminal at its
+/// shell, and nor does Sheepy: the terminal is left tied as it is, nothing
+/// asked of it, the job running; the conversation, which nothing there
+/// resumes, goes on.
+#[tokio::test]
+async fn a_terminal_running_anything_but_its_shell_is_left_as_it_is() {
+    let job_in_front: &[&[&str]] = &[&["make", "-j8"], &["bash"]];
+    let shell_runs: &[&[&str]] = &[
+        &["node", "/w/node_modules/.bin/vite", "--port", "5173"],
+        &["sh", "-c", "npm run dev"],
+        &["bash", "--command=make"],
+        &["zsh", "./serve.zsh"],
+    ];
+    let cases = job_in_front
+        .iter()
+        .map(|argv| (true, *argv))
+        .chain(shell_runs.iter().map(|argv| (false, *argv)));
+    for (a_job, argv) in cases {
+        let home = Home::new();
+        agents_in(&home);
+        // Its Claude Code is the new home's.
+        forget_program(None, Agent::Claude);
+        let herdr = Herdr::with_terminals("");
+        let w = home.join("w");
+        let (t, shell) = a_shell_left(&herdr, None, &w).await;
+        let mut job = fake::command("sleep").arg("30").spawn().unwrap();
+        let pid = match a_job {
+            true => job.id(),
+            false => u32::try_from(shell["pid"].as_u64().unwrap()).unwrap(),
+        };
+        herdr.in_front(&t, pid, argv);
+        assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"), "{argv:?}");
+        left_running(&t, &shell, shell["labels"].clone()).await;
+        assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new(), "{argv:?}");
+        nothing_ended(&herdr);
+        assert!(alive(job.id().into()), "{argv:?}: the job runs");
+        let _ = job.kill();
+        let _ = job.wait();
+    }
+}
+
+/// A shell Sheepy left on another conversation is nothing of this one's:
+/// resuming this one asks nothing of it, and it stays tied to its own.
+#[tokio::test]
+async fn a_shell_left_on_another_conversation_is_left_tied_to_it() {
     let home = Home::new();
     agents_in(&home);
     let herdr = Herdr::with_terminals("");
     let w = home.join("w");
-    let (t, pid) = resume_in_terminal_of(&herdr, None, &w).await;
-    lose_the_agent_of(&t, pid).await;
-    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
-    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    let t = resume_in_terminal(
+        None,
+        w.to_str().unwrap().into(),
+        TID.into(),
+        None,
+        Some("codex".into()),
+    )
+    .await
+    .unwrap();
+    assert!(screen_says(&herdr, &t, "resumed").await.contains(TID));
+    let pid = seen_in_front(&t).await;
+    let shell = lose_the_agent_of(&t, pid).await;
+    assert_eq!(shell["labels"][SESSION_LABEL], TID);
+    assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+    nothing_ended(&herdr);
+}
+
+/// An agent in front of a terminal Sheepy didn't start on the conversation
+/// (no label of it), resuming nothing it can tell: a Claude Code of
+/// anything. It doesn't hold this conversation. Nor is a shell at its
+/// prompt there Sheepy's to untie.
+#[tokio::test]
+async fn an_agent_in_a_terminal_of_no_conversation_doesnt_hold_this_one() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    // And the person's own shell at its prompt: nothing of Sheepy's to untie.
+    for (t, name, argv) in [("t1", "claude", ["claude"]), ("t2", "bash", ["-bash"])] {
+        let out = hc::run(&["run", "--bg", "--json", "--keep", "--", "sleep", "30"])
+            .await
+            .unwrap();
+        assert!(out.ok(), "{}", out.stderr);
+        let pid = seen_in_front(t).await;
+        herdr.in_front_as(t, u32::try_from(pid).unwrap(), name, &argv);
+    }
+    assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t3"));
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+}
+
+/// The person resumed the conversation by hand in a terminal of their own
+/// (not Sheepy's, its program a shell): the agent in front, resuming it,
+/// has it open there, so nothing else starts.
+#[tokio::test]
+async fn a_conversation_resumed_by_hand_in_a_terminal_is_open_there() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let out = hc::run(&["run", "--bg", "--json", "--keep", "--", "sleep", "30"])
+        .await
+        .unwrap();
+    assert!(out.ok(), "{}", out.stderr);
+    seen_in_front("t1").await;
+    let mut by_hand = fake::command("sleep").arg("30").spawn().unwrap();
+    herdr.in_front("t1", by_hand.id(), &["claude", "--resume", SID]);
+    assert_eq!(
+        resume_sid(None, &home.join("w")).await,
+        Err("It's open in Sheepy already (in t1).".into())
+    );
+    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+    let _ = by_hand.kill();
+    let _ = by_hand.wait();
+}
+
+/// A terminal whose program herdr-core started resuming the conversation
+/// (its record's `argv`) holds it for as long as it's live, whatever's in
+/// front: what's in front may be a child of it, named otherwise (a
+/// wrapper's), or the agent's own front, which needn't carry its
+/// arguments. So nothing else starts beside it.
+#[tokio::test]
+async fn a_terminal_started_resuming_it_holds_it_whatever_is_in_front() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let claude = home.join("bin/claude");
+    let out = hc::run(&[
+        "run",
+        "--bg",
+        "--json",
+        "--keep",
+        "--",
+        claude.to_str().unwrap(),
+        "--resume",
+        SID,
+    ])
+    .await
+    .unwrap();
+    assert!(out.ok(), "{}", out.stderr);
+    let pid = seen_in_front("t1").await;
+    let mut child = fake::command("sleep").arg("30").spawn().unwrap();
+    for (pid, argv) in [
+        (pid, &["claude"][..]),
+        (child.id().into(), &["node", "/opt/cli.js"][..]),
+    ] {
+        herdr.in_front("t1", u32::try_from(pid).unwrap(), argv);
+        assert_eq!(
+            resume_sid(None, &home.join("w")).await,
+            Err("It's open in Sheepy already (in t1).".into()),
+            "{argv:?}"
+        );
+    }
+    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The person started the agent again in that shell: it's in front, so the
+/// conversation is open there, and nothing else starts. Known by its
+/// program's file, or by its name where that's another's: Claude Code as
+/// `node` runs it, or named `claude-code` (as the window tells them,
+/// src/lib/sessions.js `agentOf`).
+#[tokio::test]
+async fn an_agent_started_again_in_a_terminals_shell_has_it_open() {
+    let fronts: [(Option<&str>, &[&str]); 3] = [
+        (None, &["claude", "--continue"]),
+        (Some("node"), &["/home/me/.local/bin/claude"]),
+        (Some("claude-code"), &["node", "/opt/claude/cli.js"]),
+    ];
+    for (name, argv) in fronts {
+        let home = Home::new();
+        agents_in(&home);
+        // Its Claude Code is the new home's.
+        forget_program(None, Agent::Claude);
+        let herdr = Herdr::with_terminals("");
+        let w = home.join("w");
+        let (t, shell) = a_shell_left(&herdr, None, &w).await;
+        let mut again = fake::command("sleep").arg("30").spawn().unwrap();
+        match name {
+            Some(name) => herdr.in_front_as(&t, again.id(), name, argv),
+            None => herdr.in_front(&t, again.id(), argv),
+        }
+        assert_eq!(
+            resume_sid(None, &w).await,
+            Err(format!("It's open in Sheepy already (in {t}).")),
+            "{name:?} {argv:?}"
+        );
+        assert_eq!(starts(&herdr).len(), 1, "nothing else started");
+        left_running(&t, &shell, shell["labels"].clone()).await;
+        assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+        let _ = again.kill();
+        let _ = again.wait();
+    }
+}
+
+/// A take-over of an agent running in a terminal of herdr-core's (not on a
+/// conversation of Sheepy's): its own terminal, which resumes the
+/// conversation, doesn't count as open, so it goes on in the chat.
+#[tokio::test]
+async fn an_agent_in_a_terminal_of_its_own_is_taken_over() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let (t, pid) = claude_in_a_terminal(&home).await;
+    let r = take_over_timed(
+        &mut timing::Clock::new(),
+        None,
+        pid,
+        "claude".into(),
+        SID.into(),
+        home.join("w").to_str().unwrap().into(),
+        Some("API work".into()),
+    )
+    .await;
     assert_eq!(r.as_deref(), Ok("t2"));
-    assert!(!outside.running(), "the outside copy ended");
-    let old = hc::run(&["get", &t, "--json"]).await.unwrap();
-    assert_eq!((old.code, old.stdout.as_str()), (3, ""));
+    assert!(!alive(pid), "the agent in {t} ended");
     let runs = starts(&herdr);
     assert_eq!(
         agents_on(&home, SID).await,
@@ -1684,53 +2044,76 @@ async fn a_take_over_beside_a_terminal_left_with_only_a_shell_goes_on() {
     );
 }
 
-/// The person started the agent again in that shell: it's in front, so the
-/// conversation is open there, and nothing else starts.
-#[tokio::test]
-async fn an_agent_started_again_in_a_terminals_shell_has_it_open() {
-    let home = Home::new();
-    agents_in(&home);
-    let herdr = Herdr::with_terminals("");
-    let w = home.join("w");
-    let (t, pid) = resume_in_terminal_of(&herdr, None, &w).await;
-    lose_the_agent_of(&t, pid).await;
-    let mut again = fake::command("sleep").arg("30").spawn().unwrap();
-    herdr.in_front(&t, again.id(), &["claude", "--continue"]);
-    assert_eq!(
-        resume_sid(None, &w).await,
-        Err(format!("It's open in Sheepy already (in {t})."))
-    );
-    assert_eq!(starts(&herdr).len(), 1, "nothing else started");
-    assert_eq!(record_of(&t).await["state"], "live", "left as it is");
-    let _ = again.kill();
-    let _ = again.wait();
-}
-
-/// The leftover can't be closed (its machine dropped as Sheepy tried):
+/// The leftover can't be untied (its machine dropped as Sheepy tried):
 /// nothing starts, and the person reads what to do. Doing it works.
 #[tokio::test]
-async fn a_terminal_left_with_a_shell_that_cant_be_closed_says_what_to_do() {
+async fn a_terminal_left_with_a_shell_that_cant_be_untied_says_what_to_do() {
     let _home = Home::new();
     let herdr = Herdr::with_terminals("");
     let m = herdr.home();
     agents_in(&m);
     let w = m.join("w");
-    let (t, pid) = resume_in_terminal_of(&herdr, Some("vps"), &w).await;
-    lose_the_agent_of(&t, pid).await;
-    herdr.drop_on("keep", 0);
+    let (t, shell) = a_shell_left(&herdr, Some("vps"), &w).await;
+    herdr.drop_on("label", 0);
     assert_eq!(
         resume_sid(Some("vps"), &w).await,
-        Err("Sheepy couldn't close vps/t1, a terminal it left on vps with only a shell in it now (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so nothing was started: try again once vps answers.".into())
+        Err("vps/t1 is a terminal of Sheepy's on this conversation that only a shell runs now, and Sheepy couldn't untie it from the conversation (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so nothing was started: resume it again once vps answers.".into())
     );
     assert_eq!(starts(&herdr).len(), 1, "nothing else started");
     herdr.reconnect();
+    left_running(&t, &shell, shell["labels"].clone()).await;
     assert_eq!(resume_sid(Some("vps"), &w).await.as_deref(), Ok("vps/t2"));
+    left_running(&t, &shell, untied(&shell["labels"])).await;
+    nothing_ended(&herdr);
     let runs = starts(&herdr);
     assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[1])], vec![]));
 }
 
-/// A record or list from herdr-core that can't be read says nothing of
-/// what runs: that's "can't tell", never "not open", so nothing starts.
+/// A leftover beside where the conversation is open: the resume, and a
+/// take-over of a copy outside, are refused, and the leftover is left tied
+/// and asked nothing (only a move that goes ahead unties). The same for a
+/// take-over refused for its folder.
+#[tokio::test]
+async fn a_leftover_is_untouched_by_a_move_that_doesnt_go_ahead() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    let (t, shell) = a_shell_left(&herdr, None, &w).await;
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("gone")).await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "There's no folder {} on this computer, so it was left running there.",
+            home.join("gone").display()
+        ))
+    );
+    assert!(outside.running(), "left running");
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+    // Open in a terminal of its own, beside the leftover.
+    let (open, _) = resume_in_terminal_of(&herdr, None, &w).await;
+    assert_eq!(
+        resume_sid(None, &w).await,
+        Err(format!("It's open in Sheepy already (in {open})."))
+    );
+    let r = take_over_of(None, &outside, "claude", SID, &w).await;
+    assert_eq!(
+        r,
+        Err(format!(
+            "It's open in Sheepy already (in {open}), so it was left running there."
+        ))
+    );
+    assert!(outside.running(), "left running");
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+    nothing_ended(&herdr);
+}
+
+/// A record or list from herdr-core that can't be read (not JSON, or JSON
+/// of another shape) says nothing of what runs: that's "can't tell", never
+/// "not open", so nothing starts, and the person reads what to do.
 #[tokio::test]
 async fn a_record_that_cant_be_read_is_cant_tell() {
     use crate::hc::fake::answer::Answer;
@@ -1740,27 +2123,200 @@ async fn a_record_that_cant_be_read_is_cant_tell() {
         "hidden_finished": 0,
         "terminals": [{"address": "t1", "agent": "claude", "state": "live", "turn": 0}]
     }));
-    for (list, record, why) in [
-        (
-            live.script(),
-            "echo 'not a record'",
-            "herdr-core's record of t1 couldn't be read",
-        ),
+    let record = "herdr-core's record of t1 couldn't be read";
+    let list = "herdr-core's list of terminals couldn't be read";
+    for (ls, get, why) in [
+        (live.script(), "echo 'not a record'", record),
+        (live.script(), "echo '[]'", record),
+        (live.script(), "echo '\"t1\"'", record),
         (
             Answer::ok(&serde_json::json!({"hidden_finished": 0})).script(),
             "exit 1",
-            "herdr-core's list of terminals couldn't be read",
+            list,
         ),
     ] {
         let herdr = Herdr::new(&format!(
-            "case $1 in ls) {list} ;; get) {record}; exit 0 ;; esac\nexit 1"
+            "case $1 in ls) {ls} ;; get) {get}; exit 0 ;; esac\nexit 1"
         ));
-        assert_eq!(resume_sid(None, &home.join("w")).await, Err(why.into()));
+        assert_eq!(
+            resume_sid(None, &home.join("w")).await,
+            Err(format!(
+                "Sheepy can't tell whether it's open on this computer already ({why}), so nothing \
+                 was started: check that herdr-core on this computer is up to date for this \
+                 Sheepy, then resume it again."
+            )),
+            "{get}"
+        );
         assert!(
             herdr.calls().iter().all(|c| c[0] != "run"),
             "nothing started"
         );
     }
+}
+
+/// herdr-core looks at what's in front of a terminal only after a pause
+/// (foreground.rs:225-231), so a terminal starts with nothing in front
+/// (terminals.rs:321). A terminal of Sheepy's resuming the conversation, in
+/// those first moments: what herdr-core started there (its argv) says it's
+/// open, so it's never untied, and no second agent starts.
+#[tokio::test]
+async fn a_terminal_just_started_with_nothing_in_front_yet_has_it_open() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    herdr.front_unseen();
+    let t = resume_in_terminal(
+        None,
+        w.to_str().unwrap().into(),
+        SID.into(),
+        None,
+        Some("claude".into()),
+    )
+    .await
+    .unwrap();
+    assert!(screen_says(&herdr, &t, "resumed").await.contains(SID));
+    let before = record_of(&t).await;
+    assert_eq!(
+        (&before["foreground"], &before["labels"][SESSION_LABEL]),
+        (&Value::Null, &Value::from(SID)),
+        "nothing in front yet"
+    );
+    assert_eq!(
+        resume_sid(None, &w).await,
+        Err(format!("It's open in Sheepy already (in {t})."))
+    );
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    assert_eq!(
+        take_over_of(None, &outside, "claude", SID, &w).await,
+        Err(format!(
+            "It's open in Sheepy already (in {t}), so it was left running there."
+        ))
+    );
+    assert!(outside.running());
+    assert_eq!(record_of(&t).await["foreground"], Value::Null, "still");
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+    nothing_ended(&herdr);
+    assert_eq!(starts(&herdr).len(), 1, "no second agent");
+    herdr.front_seen();
+    seen_in_front(&t).await;
+    assert_eq!(agents_on(&home, SID).await, (vec![], vec![t]));
+}
+
+/// A shell Sheepy left, in the moments after its agent was lost, before
+/// herdr-core has looked at it (terminals.rs:375): nothing says it's at its
+/// prompt yet, so it's neither open nor untied; the conversation goes on,
+/// and a later move unties it once it's seen.
+#[tokio::test]
+async fn a_shell_not_seen_yet_is_left_tied_until_it_is() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let w = home.join("w");
+    let (t, pid) = resume_in_terminal_of(&herdr, None, &w).await;
+    herdr.front_unseen();
+    let killed = fake::command("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    let shell = record_until(&t, |r| r["argv"] == serde_json::json!(["sh"])).await;
+    assert_eq!(shell["foreground"], Value::Null, "not seen yet");
+    assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t2"));
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    assert_eq!(labels_asked(&herdr), Vec::<Vec<String>>::new());
+    herdr.front_seen();
+    seen_in_front(&t).await;
+    // The chat closed, the conversation resumed again: the shell is seen
+    // at its prompt now, so it's untied, and still left running.
+    assert_eq!(close_session("t2".into()).await, Ok(()));
+    assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t3"));
+    left_running(&t, &shell, untied(&shell["labels"])).await;
+    let ended: Vec<_> = herdr
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c[0].as_str(), "keep" | "kill" | "rm") && c[1] != "t2")
+        .collect();
+    assert_eq!(ended, Vec::<Vec<String>>::new(), "only the chat closed");
+}
+
+/// An unlabelled terminal herdr-core started resuming the conversation,
+/// with an agent in front that doesn't say which conversation it has (its
+/// argv in front is `claude` alone): what herdr-core started there says
+/// it's this one's, so nothing else starts beside it.
+#[tokio::test]
+async fn an_agent_started_resuming_it_has_it_open_whatever_it_shows_in_front() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let (t, pid) = claude_in_a_terminal(&home).await;
+    herdr.in_front(&t, u32::try_from(pid).unwrap(), &["claude"]);
+    assert_eq!(
+        record_of(&t).await["foreground"]["argv"],
+        serde_json::json!(["claude"])
+    );
+    assert_eq!(
+        resume_sid(None, &home.join("w")).await,
+        Err(format!("It's open in Sheepy already (in {t})."))
+    );
+    assert_eq!(starts(&herdr).len(), 1, "no second agent");
+}
+
+/// A chat restarted whose agent won't start in the chat, beside a shell
+/// Sheepy left on the conversation that can't be untied (its machine
+/// dropped): the chat ended there, and nothing else was started, with one
+/// way on that works.
+#[tokio::test]
+async fn a_restart_whose_fallback_cant_untie_a_leftover_says_what_to_do() {
+    let _home = Home::new();
+    let herdr = Herdr::with_terminals("");
+    let m = herdr.home();
+    agents_in(&m);
+    let w = m.join("w");
+    let (t, shell) = a_shell_left(&herdr, Some("vps"), &w).await;
+    let (old, key) = start_helper(
+        Some("vps"),
+        w.to_str().unwrap(),
+        None,
+        Agent::Claude,
+        SID,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    ready(&mut timing::Clock::new(), Some("vps"), &key, &old)
+        .await
+        .unwrap();
+    std::fs::write(m.join("agent-does"), "quit").unwrap();
+    herdr.drop_on("label", 0);
+    let new = agent_restart(
+        old.clone(),
+        key,
+        "claude".into(),
+        SID.into(),
+        w.to_str().unwrap().into(),
+        Some("API work".into()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        gave_up(),
+        ["the chat stopped as it started: Invalid API key · Please run /login"]
+    );
+    assert_eq!(
+        new,
+        Err("It ended there. vps/t1 is a terminal of Sheepy's on this conversation that only a shell runs now, and Sheepy couldn't untie it from the conversation (vps is unreachable: cannot reach vps: ssh: connect to host vps port 22: Connection refused), so nothing else was started: resume it from Archived (⌘⇧F) once vps answers.".into())
+    );
+    let runs = starts(&herdr);
+    assert_eq!(runs.len(), 3, "t1's, the chat's, its restart's: {runs:?}");
+    herdr.reconnect();
+    left_running(&t, &shell, shell["labels"].clone()).await;
+    std::fs::remove_file(m.join("agent-does")).unwrap();
+    assert_eq!(resume_sid(Some("vps"), &w).await.as_deref(), Ok("vps/t4"));
+    left_running(&t, &shell, untied(&shell["labels"])).await;
+    let runs = starts(&herdr);
+    assert_eq!(agents_on(&m, SID).await, (vec![key_of(&runs[3])], vec![]));
 }
 
 /// Restart (of a terminal session) and "Back to Sheepy's chat" of the same
