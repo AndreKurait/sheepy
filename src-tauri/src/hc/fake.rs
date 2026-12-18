@@ -183,7 +183,6 @@ const SYSTEM_TOOLS: &[&str] = &[
     "sleep",
     "date",
     "id",
-    "uname",
     "whoami",
     "hostname",
     "kill",
@@ -300,13 +299,12 @@ exec /bin/sh -c "$p$c" "$@"
 /// script a test runs can list or signal (`kill $(ps …)`) the developer's.
 /// The root is the whole test binary, not the one test: a test can still
 /// see the programs other tests running beside it started. But the listing
-/// Sheepy's look for another copy of a conversation reads (`PROCESS_LIST`,
-/// lib.rs `RESUMERS`) is the test's own: the machine's `processes` file,
-/// none without it, so no test's answer depends on what else runs.
+/// Sheepy's look for another copy of a conversation reads on macOS
+/// (`PROCESS_LIST`, lib.rs `RESUMERS`) is the test's own (`processes`), so
+/// no test's answer depends on what else runs.
 const PS: &str = r#"#!/bin/sh
-if [ "$*" = "-ww -A -o uid= -o pid= -o ppid= -o args=" ]; then
-  cat "$HOME/.harness/processes" 2>/dev/null
-  exit 0
+if [ "$*" = "-ww -A -o pid= -o ppid= -o uid= -o args=" ]; then
+  exec cat "$HOME/.harness/processes"
 fi
 for real in /bin/ps /usr/bin/ps; do [ -x "$real" ] && break; done
 ours=$("$real" -e -o pid= -o ppid= | awk -v root="$SHEEPY_TEST_PROCESS" '
@@ -330,7 +328,21 @@ done
 
 /// The `ps` arguments of the listing `PS` answers from a test's own list
 /// (`processes`).
-pub const PROCESS_LIST: &str = "-ww -A -o uid= -o pid= -o ppid= -o args=";
+pub const PROCESS_LIST: &str = "-ww -A -o pid= -o ppid= -o uid= -o args=";
+
+/// `uname` on a test machine: the computer's, but for the system's name
+/// (`-s`) when the test chose one (`runs_on`).
+const UNAME: &str = r#"#!/bin/sh
+if [ "$*" = -s ] && [ -f "$HOME/.harness/os" ]; then exec cat "$HOME/.harness/os"; fi
+for real in /bin/uname /usr/bin/uname; do [ -x "$real" ] && exec "$real" "$@"; done
+exit 127
+"#;
+
+/// From now on, `home`'s machine says its system is `os` (`uname -s`:
+/// "Linux", "Darwin").
+pub fn runs_on(home: &Path, os: &str) {
+    std::fs::write(home.join(".harness/os"), format!("{os}\n")).unwrap();
+}
 
 /// A process in a test machine's own list (`processes`).
 pub struct Process<'a> {
@@ -338,8 +350,28 @@ pub struct Process<'a> {
     pub uid: u32,
     pub pid: u64,
     pub ppid: u64,
-    /// Its command line, as ps shows it.
+    /// Its command line, its arguments split at spaces.
     pub args: &'a str,
+    /// When it started, in ticks since boot (Linux's /proc/<pid>/stat
+    /// field 22).
+    pub start: u64,
+    /// It ended, and isn't reaped yet: a zombie, with no command line.
+    pub zombie: bool,
+}
+
+impl<'a> Process<'a> {
+    /// Process `pid` of account `uid`, a child of `ppid`, running `args`,
+    /// started at tick 1000 + pid.
+    pub fn new(uid: u32, pid: u64, ppid: u64, args: &'a str) -> Process<'a> {
+        Process {
+            uid,
+            pid,
+            ppid,
+            args,
+            start: 1000 + pid,
+            zombie: false,
+        }
+    }
 }
 
 /// The uid tests run as, which `id -u` on a test machine prints.
@@ -348,18 +380,64 @@ pub fn my_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// From now on, `home`'s machine runs exactly `list`, as the listing for
-/// another copy of a conversation sees it (`PROCESS_LIST`).
+/// From now on, `home`'s machine runs exactly `list` and its init (pid 1,
+/// root's), as the look for another copy of a conversation reads them: in
+/// its /proc on Linux (`PROC`: each one's `stat`, `cmdline` and `status`),
+/// from `ps` elsewhere (`PROCESS_LIST`).
 pub fn processes(home: &Path, list: &[Process]) {
-    let lines: String = list
-        .iter()
-        .map(|p| format!("{} {} {} {}\n", p.uid, p.pid, p.ppid, p.args))
-        .collect();
+    let init = Process::new(0, 1, 0, "/sbin/init");
+    let all: Vec<&Process> = std::iter::once(&init).chain(list).collect();
+    let proc = home.join(PROC);
+    if proc.exists() {
+        std::fs::remove_dir_all(&proc).unwrap();
+    }
+    let mut lines = String::new();
+    for p in all {
+        let program = p.args.split(' ').next().unwrap_or("");
+        let comm: String = program
+            .rsplit('/')
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(15)
+            .collect();
+        // A zombie's command line is gone: ps shows its name alone.
+        let (state, args, shown) = if p.zombie {
+            ('Z', "", "<defunct>")
+        } else {
+            ('S', p.args, p.args)
+        };
+        lines.push_str(&format!("{} {} {} {shown}\n", p.pid, p.ppid, p.uid));
+        let dir = proc.join(p.pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        let stat = format!(
+            "{} ({comm}) {state} {} {} {} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {} 0 0\n",
+            p.pid, p.ppid, p.pid, p.pid, p.start
+        );
+        std::fs::write(dir.join("stat"), stat).unwrap();
+        let cmdline: String = args
+            .split(' ')
+            .filter(|a| !a.is_empty())
+            .map(|a| format!("{a}\0"))
+            .collect();
+        std::fs::write(dir.join("cmdline"), cmdline).unwrap();
+        let u = p.uid;
+        let status = format!(
+            "Name:\t{comm}\nState:\t{state}\nPPid:\t{}\nUid:\t{u}\t{u}\t{u}\t{u}\n",
+            p.ppid
+        );
+        std::fs::write(dir.join("status"), status).unwrap();
+    }
     std::fs::write(home.join(PROCESSES), lines).unwrap();
 }
 
-/// Where in a test machine's home its own process list is (`processes`).
+/// Where in a test machine's home its own process list is, as `ps` shows
+/// it (`processes`).
 const PROCESSES: &str = ".harness/processes";
+
+/// Where in a test machine's home its own /proc is (`processes`), which
+/// lib.rs `RESUMERS` reads in tests (its `proc_root`).
+const PROC: &str = ".harness/proc";
 
 /// `ssh` on a test machine: the home's `~/.ssh/config` only, or none when
 /// it has none (ssh finds the account's own through the password database,
@@ -407,11 +485,15 @@ pub fn quote(text: &str) -> String {
 /// Writes an executable file at `path` (mode 0700). Copied into place by
 /// another process, so this one never has the program open for writing: a
 /// child another test forked meanwhile would keep it open, and running it
-/// would fail ("Text file busy").
+/// would fail ("Text file busy"). A link there (a system tool the home
+/// links to) is replaced, never written through.
 pub fn write_program(path: &Path, text: &str) {
     let mut source = path.as_os_str().to_owned();
     source.push(".text");
     std::fs::write(&source, text).unwrap();
+    if path.is_symlink() {
+        std::fs::remove_file(path).unwrap();
+    }
     // By its path: a home's PATH may not be there yet (this makes it).
     let copied = command("/bin/cp").arg(&source).arg(path).status();
     assert!(
@@ -577,6 +659,8 @@ fn make_home(home: &Path) {
     write_program(&home.join(LOGIN_SHELL), LOGIN_SH);
     write_program(&bin.join("ps"), PS);
     write_program(&bin.join("ssh"), SSH);
+    write_program(&bin.join("uname"), UNAME);
+    processes(home, &[]);
     for name in SYSTEM_TOOLS {
         let real = std::env::split_paths(SYSTEM_PATH)
             .map(|dir| dir.join(name))
@@ -1808,6 +1892,32 @@ mod tests {
         let out = dir.join("../../bin/sh");
         assert!(!is_test_path(out.to_str().unwrap()), "{}", out.display());
         assert!(!is_test_path(dir.join("not-there").to_str().unwrap()));
+    }
+
+    /// A test machine's `uname -s` is the system a test chose (`runs_on`),
+    /// else the computer's; anything else asked of `uname` is the
+    /// computer's own answer.
+    #[tokio::test]
+    async fn a_test_machine_says_the_system_it_was_given() {
+        let home = Home::new();
+        let uname = ["/bin/uname", "/usr/bin/uname"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .unwrap();
+        let real = |args: &str| {
+            let out = command(uname).arg(args).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let asked = |args: &'static str| async move {
+            crate::hc::sh(None, &format!("uname {args}"), &[], 5)
+                .await
+                .unwrap()
+                .stdout
+        };
+        assert_eq!(asked("-s").await, real("-s"));
+        runs_on(&home, "Darwin");
+        assert_eq!(asked("-s").await, "Darwin\n");
+        assert_eq!(asked("-m").await, real("-m"));
     }
 
     #[test]

@@ -2487,6 +2487,86 @@ async fn a_copy_nothing_shows_stops_a_resume() {
     left_running(&t, &shell, untied(&shell["labels"])).await;
 }
 
+/// A wrapper whose command line still names the conversation once its
+/// agent quit isn't a copy (pr-79-round6.md, defect 2): a tmux server
+/// started as `tmux new 'claude --resume SID'`, keeping the person's other
+/// windows, and a `bash -c 'claude --resume SID; bash'`. A resume goes on,
+/// and asks nobody to quit them.
+#[tokio::test]
+async fn a_wrapper_that_names_the_conversation_isnt_a_copy() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let me = fake::my_uid();
+    let claude = home.join("bin/claude").display().to_string();
+    let tmux = format!("tmux new {claude} --resume {SID}");
+    let bash = format!("bash -c {claude} --resume {SID}; bash");
+    fake::processes(
+        &home,
+        &[
+            fake::Process::new(me, 4100, 1, &tmux),
+            fake::Process::new(me, 4200, 1, &bash),
+        ],
+    );
+    assert_eq!(resume_sid(None, &home.join("w")).await.as_deref(), Ok("t1"));
+    assert_eq!(starts(&herdr).len(), 1);
+}
+
+/// A Linux machine whose `ps` can't do what Sheepy once asked of it
+/// (BusyBox's has no `-w` or `-p`), or that has none (a slim image): the
+/// look for copies and the stop read /proc, so a restart starts the agent
+/// again and never leaves the conversation with nothing (probe R6-P2), and
+/// a take-over ends the copy it takes over and goes on.
+#[tokio::test]
+async fn a_linux_machine_without_a_full_ps_still_moves() {
+    let home = Home::new();
+    agents_in(&home);
+    let _herdr = Herdr::with_terminals("");
+    let ps = home.join(".harness/bin/ps");
+    let harness_ps = std::fs::read_to_string(&ps).unwrap();
+    let busybox = "#!/bin/sh\nfor a in \"$@\"; do case $a in -w*|-p|-e) \
+                   echo \"ps: unrecognized option: ${a#-}\" >&2; exit 1 ;; esac; done\n\
+                   echo 'ps: no such listing here' >&2; exit 1\n";
+
+    let (t, _) = claude_in_a_terminal(&home).await;
+    let log = home.join(format!(".claude/projects/-w/{SID}.jsonl"));
+    fake::write_program(&ps, busybox);
+    let restarted = restart_timed(
+        &mut timing::Clock::new(),
+        t.clone(),
+        log.to_str().unwrap().into(),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(restarted.as_deref(), Ok("t2"));
+    fake::write_program(&ps, &harness_ps);
+    assert_eq!(
+        agents_on(&home, SID).await,
+        (vec![], vec!["t2".to_string()]),
+        "the restarted agent runs"
+    );
+}
+
+/// A take-over on a Linux machine with no `ps` at all: the stop reads
+/// /proc, so the copy taken over ends and it goes on (pr-79-round6.md, take
+/// note: STOP read a ps that can't run as "already gone").
+#[tokio::test]
+async fn a_take_over_on_a_linux_machine_without_ps_ends_its_copy() {
+    let home = Home::new();
+    agents_in(&home);
+    let herdr = Herdr::with_terminals("");
+    let mut outside = Outside::start(&home, &home.join("bin/claude"), &["--resume", SID]);
+    fake::write_program(&home.join(".harness/bin/ps"), NO_PS);
+    let r = take_over_of(None, &outside, "claude", SID, &home.join("w")).await;
+    assert_eq!(r.as_deref(), Ok("t1"));
+    assert!(!outside.running(), "taken over");
+    assert_eq!(starts(&herdr).len(), 1);
+}
+
+/// A slim image's `ps`: there is none.
+const NO_PS: &str = "#!/bin/sh\necho 'sh: 1: ps: not found' >&2\nexit 127\n";
+
 /// A process in a test machine's list (`fake::processes`): Claude Code in
 /// `home`'s bin, resuming SID.
 struct Copy {
@@ -2498,12 +2578,7 @@ struct Copy {
 
 impl Copy {
     fn as_process(&self) -> fake::Process<'_> {
-        fake::Process {
-            uid: self.uid,
-            pid: self.pid,
-            ppid: self.ppid,
-            args: &self.args,
-        }
+        fake::Process::new(self.uid, self.pid, self.ppid, &self.args)
     }
 }
 
@@ -2522,35 +2597,50 @@ fn copy(home: &Path, uid: u32, pid: u64, ppid: u64) -> Copy {
 /// Claude Code's record of a session it runs (~/.claude/sessions/<pid>.json,
 /// as discovery reads it, agents.py) counts while Claude Code runs as its
 /// pid, though its command line doesn't say which conversation (`claude
-/// -c`). One left by a process that ended doesn't.
+/// -c`), and is the process that wrote it (its `procStart`, where Linux
+/// tells). One left by a process that ended doesn't, nor one whose pid
+/// another Claude Code has since.
 #[tokio::test]
 async fn a_record_of_a_running_session_stops_a_resume() {
     let home = Home::new();
     agents_in(&home);
     let _herdr = Herdr::with_terminals("");
-    let sessions = home.join(".claude/sessions");
-    std::fs::create_dir_all(&sessions).unwrap();
-    std::fs::write(
-        sessions.join("4300.json"),
-        format!(r#"{{"pid":4300,"sessionId":"{SID}","cwd":"/w"}}"#),
-    )
-    .unwrap();
+    home.write(
+        ".claude/sessions/4300.json",
+        &format!(r#"{{"pid":4300,"sessionId":"{SID}","cwd":"/w","procStart":"77"}}"#),
+    );
     let args = format!("{} -c", home.join("bin/claude").display());
-    let running = fake::Process {
-        uid: fake::my_uid(),
-        pid: 4300,
-        ppid: 1,
-        args: &args,
-    };
+    let mut running = fake::Process::new(fake::my_uid(), 4300, 1, &args);
+    running.start = 77;
     fake::processes(&home, &[running]);
     let w = home.join("w");
-    assert_eq!(
-        resume_sid(None, &w).await,
-        Err("Another copy of it runs on this computer already, as process 4300, so nothing was started: quit that copy, then resume it again.".into())
-    );
-    // It ended, its record left.
-    fake::processes(&home, &[]);
+    let refused = "Another copy of it runs on this computer already, as process 4300, so nothing was started: quit that copy, then resume it again.";
+    assert_eq!(resume_sid(None, &w).await, Err(refused.into()));
+    // On macOS, where its start isn't read, it counts the same.
+    fake::runs_on(&home, "Darwin");
+    assert_eq!(resume_sid(None, &w).await, Err(refused.into()));
+    fake::runs_on(&home, "Linux");
+    // Its pid used again, by another Claude Code that started later.
+    fake::processes(&home, &[fake::Process::new(fake::my_uid(), 4300, 1, &args)]);
     assert_eq!(resume_sid(None, &w).await.as_deref(), Ok("t1"));
+}
+
+/// A Claude Code record whose process ended (its record left, as after a
+/// SIGKILL) stops nothing.
+#[tokio::test]
+async fn a_record_left_by_a_process_that_ended_stops_nothing() {
+    let home = Home::new();
+    agents_in(&home);
+    let _herdr = Herdr::with_terminals("");
+    home.write(
+        ".claude/sessions/4300.json",
+        &format!(r#"{{"pid":4300,"sessionId":"{SID}"}}"#),
+    );
+    let args = format!("{} -c", home.join("bin/claude").display());
+    let mut ended = fake::Process::new(fake::my_uid(), 4300, 1, &args);
+    ended.zombie = true;
+    fake::processes(&home, &[ended]);
+    assert_eq!(resume_sid(None, &home.join("w")).await.as_deref(), Ok("t1"));
 }
 
 /// Taking over one copy of the conversation while another copy runs: the
