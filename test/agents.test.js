@@ -595,22 +595,24 @@ test("locate: a label's session running in another Codex isn't this one's, thoug
 });
 
 test("locate: two new Codex processes in one folder: each has its own log, not the other's", (t) => {
-  // X started 5 minutes ago, Y 30 s after it; the person typed into Y first, and a new
+  // X started 5 minutes ago, Y 2 minutes after it; the person typed into Y first, and a new
   // session writes its log only with its first turn (codex-rs/core/src/session/mod.rs:1984-1990).
+  // ps's ages here don't grow as the test runs, so each second a slow run takes moves both
+  // starts a second later from the logs: 2 minutes apart, Y stays the closer for a minute.
   const m = machine(t);
   const project = join(m.root, "shop");
   mkdirSync(project);
   const day = ".codex/sessions/2026/12/18";
   const procs = (yAge) => [...codexUnder(5000001, 5000003, "", { etime: "05:00", cwd: project }),
     ...codexUnder(5000011, 5000013, "", { tty: "ttys004", etime: yAge, cwd: project })];
-  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("04:30")));
-  const y = m.write(`${day}/rollout-2026-12-18T10-00-31-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(Date.now() - 269 * SECOND))));
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("03:00")));
+  const y = m.write(`${day}/rollout-2026-12-18T10-02-01-${ID.y}.jsonl`, lines(sessionMeta(ID.y, project, iso(Date.now() - 179 * SECOND))));
   assert.deepEqual(m.run("locate", "5000001"), found(null), "X, before its own log: not Y's");
   assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: its own");
-  const away = [...procs("04:30"), ...codexUnder(5000021, 5000023, "", { tty: "ttys005", etime: "04:29", cwd: join(m.root, "other") })];
+  const away = [...procs("03:00"), ...codexUnder(5000021, 5000023, "", { tty: "ttys005", etime: "02:59", cwd: join(m.root, "other") })];
   writeFileSync(join(m.bin, "procs.json"), JSON.stringify(away));
   assert.deepEqual(m.run("locate", "5000011"), found(y), "Y, beside a Codex in another folder begun as its log did: its own");
-  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("04:30")));
+  writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs("03:00")));
   const x = m.write(`${day}/rollout-2026-12-18T10-00-02-${ID.a}.jsonl`, lines(sessionMeta(ID.a, project, iso(Date.now() - 298 * SECOND))));
   assert.deepEqual(m.run("locate", "5000001"), found(x), "X, once it has written: its own");
   assert.deepEqual(m.run("locate", "5000011"), found(y), "Y: still its own");
