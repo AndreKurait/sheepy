@@ -9,7 +9,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Palette } from "./components/Palette";
 import { CommandPalette, runCommand } from "./components/CommandPalette";
 import { Shortcuts, KeysContext, useKeys, recording } from "./components/Shortcuts";
-import { pressed, runsAt, inTextField, shortcutHint } from "./lib/keys.js";
+import { pressed, runsAt, inTextField, shortcutHint, chordOf, CANCEL } from "./lib/keys.js";
 import { commandList } from "./lib/commands.js";
 import { useView } from "./components/ViewMenu";
 import { useModels } from "./components/ModelMenu";
@@ -501,8 +501,16 @@ export default function App() {
     };
     const press = (e: KeyboardEvent) => {
       if (recording.on || e.isComposing) return;
+      const target = e.target as HTMLElement | null;
+      const dialog = dialogOf(target);
+      if (dialog && chordOf(e) === CANCEL) {
+        e.preventDefault();
+        e.stopPropagation();
+        dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true }));
+        return;
+      }
       const hit = pressed(e, now.current.keys);
-      if (!hit || !runsAt(hit.chord, placeOf(e.target as HTMLElement | null))) return;
+      if (!hit || !runsAt(hit.chord, placeOf(target))) return;
       e.preventDefault();
       e.stopPropagation();
       run(hit.id);
@@ -651,6 +659,20 @@ const OWN_KEYS = '[role="dialog"], [role="alertdialog"], .popover, .viewer';
 // What takes Esc wherever the focus is, while it's open: a modal dialog, a
 // confirmation, a menu.
 const HOLDS_KEYS = '[aria-modal="true"], [role="alertdialog"], .popover';
+
+// Dialogs and menus, where ⌘. is Cancel, as in every Mac dialog.
+const DIALOGS = '[role="dialog"], [role="alertdialog"], .popover';
+
+/**
+ * The dialog or menu a key press is for: where it was pressed, or the open
+ * modal or menu (the last one opened) when the focus isn't in one; or null.
+ * Its Esc closes it.
+ */
+function dialogOf(el: HTMLElement | null): HTMLElement | null {
+  if (el?.closest?.(DIALOGS)) return el;
+  const open = document.querySelectorAll<HTMLElement>(HOLDS_KEYS);
+  return open[open.length - 1] ?? null;
+}
 
 /** Where a key was pressed, for which shortcuts run there (lib/keys.js runsAt). */
 function placeOf(el: HTMLElement | null): "window" | "field" | "terminal" {

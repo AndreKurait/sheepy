@@ -172,14 +172,14 @@ describe("keyboard shortcuts", () => {
     press("/", { metaKey: true });
     fireEvent.change(panel().getByLabelText("Find an action or a shortcut"), { target: { value: "appearance dark" } });
     fireEvent.click(panel().getByRole("button", { name: "Set the shortcut for Appearance: Dark" }));
-    press("d", { metaKey: true, ctrlKey: true });
-    await waitFor(() => expect(panel().getByText("⌃⌘D")).toBeTruthy());
+    press("t", { metaKey: true, ctrlKey: true });
+    await waitFor(() => expect(panel().getByText("⌃⌘T")).toBeTruthy());
     fireEvent.click(panel().getByRole("button", { name: "Done" }));
-    press("d", { metaKey: true, ctrlKey: true });
+    press("t", { metaKey: true, ctrlKey: true });
     await waitFor(() => expect(document.documentElement.dataset.theme).toBe("dark"));
     press("k", { metaKey: true });
     const dark = (await screen.findByText("Appearance: Dark")).closest("button") as HTMLElement;
-    expect(within(dark).getByText("⌃⌘D")).toBeTruthy();
+    expect(within(dark).getByText("⌃⌘T")).toBeTruthy();
   });
 
   it("while typing, only shortcuts with ⌘ or ⌃ run; a terminal keeps ⌃ keys", async () => {
@@ -238,7 +238,7 @@ describe("where shortcuts run, and the keyboard's focus", () => {
     await waitFor(() => expect(unreadRows()).toBe(0));
   });
 
-  it("⇧Esc is Esc in the message box and in a dialog; elsewhere it marks every session read", async () => {
+  it("⇧Esc is Esc in the message box and in a dialog; ⇧⌘A marks every session read, even while typing", async () => {
     withUnread("t1");
     render(<App />);
     await side().findByText("Write docs");
@@ -258,7 +258,32 @@ describe("where shortcuts run, and the keyboard's focus", () => {
     expect(unreadRows()).toBe(1);
 
     press("Escape", { shiftKey: true }, document.body);
+    expect(unreadRows()).toBe(1);
+    press("A", { metaKey: true, shiftKey: true }, await messageBox());
     await waitFor(() => expect(unreadRows()).toBe(0));
+  });
+
+  it("⌘. in a dialog is its Cancel: it closes it, and the working agent goes on", async () => {
+    withUnread("t1");
+    render(<App />);
+    await side().findByText("Write docs");
+    press("1", { metaKey: true });
+    await waitFor(() => expect(title()).toBe("Tune cache"));
+    await messageBox();
+    window.dispatchEvent(new Event("sheepy:close-session"));
+    const ask = await screen.findByRole("alertdialog");
+    const cancel = within(ask).getByRole("button", { name: "Cancel" });
+    await waitFor(() => expect(document.activeElement).toBe(cancel));
+    expect(press(".", { metaKey: true, code: "Period" }, cancel)).toBe(false);
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).toBeNull());
+    press("/", { metaKey: true });
+    const search = await waitFor(() => panel().getByLabelText("Find an action or a shortcut"));
+    press(".", { metaKey: true, code: "Period" }, search);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+    expect(callsOf("interrupt")).toEqual([]);
+    // Outside a dialog, ⌘. stops it.
+    press(".", { metaKey: true, code: "Period" }, await messageBox());
+    await waitFor(() => expect(callsOf("interrupt")).toEqual([{ address: "t1" }]));
   });
 
   it("⌘K → Keyboard shortcuts… puts the keyboard in the panel; Esc closes it without stopping the agent, and the message box gets it back", async () => {
@@ -520,8 +545,42 @@ describe("the shortcuts panel, from the keyboard and against lockouts", () => {
     press("s", { metaKey: true });
     expect(panel().getByRole("alert").textContent).toMatch(/⌘S saves the file in Agent settings.*again/);
     expect(localStorage.getItem("keys")).toBeNull();
+    // Another key a dialog uses asks too.
+    press("Enter", { metaKey: true });
+    expect(panel().getByRole("alert").textContent).toMatch(/⌘↩ starts the first choice in New session.*again/);
+    press("s", { metaKey: true });
+    expect(panel().getByRole("alert").textContent).toMatch(/⌘S/);
     press("s", { metaKey: true });
     await waitFor(() => expect(JSON.parse(localStorage.getItem("keys")!)).toEqual({ sidebar: ["cmd+s"] }));
+  });
+
+  it("⇧Esc closes the panel, as Esc does", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    press("Escape", { shiftKey: true }, panel().getByLabelText("Find an action or a shortcut"));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Keyboard shortcuts" })).toBeNull());
+  });
+
+  it("a press another action ran by another reading moves to the new action, with a note (French ⌘&, ⌘1)", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Set the shortcut for Fork this session" }));
+    press("&", { metaKey: true, code: "Digit1" });
+    await waitFor(() => expect(panel().getByRole("status").textContent).toMatch(/⌘& now runs “Fork this session”; it was “Session 1 in the sidebar”'s/));
+    expect(JSON.parse(localStorage.getItem("keys")!)).toEqual({ "fork-session": ["cmd+&"], "session-1": [] });
+  });
+
+  it("Show commands can't be left with only a key that doesn't run while typing", async () => {
+    render(<App />);
+    await side().findByText("Write docs");
+    press("/", { metaKey: true });
+    fireEvent.click(panel().getByRole("button", { name: "Change the shortcut for Show commands" }));
+    press("k");
+    expect(panel().getByRole("alert").textContent).toMatch(/“Show commands” needs a shortcut with ⌘ or ⌃/);
+    press("Escape");
+    expect(localStorage.getItem("keys")).toBeNull();
   });
 
   it("a plain-key shortcut doesn't run in a menu picked from by typing", async () => {

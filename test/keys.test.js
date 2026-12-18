@@ -70,7 +70,8 @@ test("the defaults: what other Mac apps use", () => {
   assert.equal(run(press("1", { metaKey: true })), "session-1");
   assert.equal(run(press("9", { metaKey: true })), "session-9");
   assert.equal(run(press("u", { metaKey: true, shiftKey: true })), "mark-unread");
-  assert.equal(run(press("Escape", { shiftKey: true })), "mark-all-read");
+  assert.equal(run(press("A", { metaKey: true, shiftKey: true })), "mark-all-read");
+  assert.equal(run(press("Escape", { shiftKey: true })), null, "⇧Esc is Esc in the message box, so it isn't a default");
   assert.equal(run(press("`", { ctrlKey: true }, "Backquote")), "shell");
   assert.equal(run(press("+", { metaKey: true, shiftKey: true }, "Equal")), "zoom-in", "⌘+ with ⇧");
   assert.equal(run(press("=", { metaKey: true })), "zoom-in", "⌘+ without");
@@ -143,7 +144,7 @@ test("stored changes come back; anything odd is dropped", () => {
   const known = new Set([...ACTIONS.map((a) => a.id), ...commandList([], {}).map((c) => c.id)]);
   assert.deepEqual(parseKeys('{"palette":["cmd+p"],"sidebar":[]}', known), { palette: ["cmd+p"], sidebar: [] });
   assert.deepEqual(parseKeys('{"palette":["Cmd+P","cmd+p","nonsense+p"]}', known), { palette: ["cmd+p"] }, "tidied, once each");
-  assert.deepEqual(parseKeys('{"theme-dark":["ctrl+cmd+d"]}', known), { "theme-dark": ["ctrl+cmd+d"] }, "a palette command");
+  assert.deepEqual(parseKeys('{"theme-dark":["ctrl+cmd+t"]}', known), { "theme-dark": ["ctrl+cmd+t"] }, "a palette command");
   assert.deepEqual(parseKeys('{"go:t1":["cmd+j"]}', known), {}, "a session isn't an action");
   assert.deepEqual(parseKeys('{"palette":"cmd+p"}', known), {});
   for (const bad of [null, "", "{", "7", "[]", '"x"']) assert.deepEqual(parseKeys(bad, known), {});
@@ -181,8 +182,8 @@ test("shortcuts the Mac or typing needs are refused, with why", () => {
   assert.match(setChord({}, "palette", "enter").error, /on its own/);
   assert.match(setChord({}, "palette", "escape").error, /on its own/);
   assert.match(setChord({}, "palette", "nonsense").error, /isn't a shortcut/);
-  assert.ok(setChord({}, "palette", "j").changes, "a plain letter works outside text fields");
-  assert.ok(setChord({}, "palette", "alt+enter").changes, "with a modifier, Enter is fine");
+  assert.ok(setChord({}, "fork-session", "j").changes, "a plain letter works outside text fields");
+  assert.ok(setChord({}, "fork-session", "alt+enter").changes, "with a modifier, Enter is fine");
 });
 
 test("removing one shortcut, and resetting an action", () => {
@@ -200,9 +201,9 @@ test("removing one shortcut, and resetting an action", () => {
 
 test("a palette command can take a shortcut and lose it", () => {
   const more = [...ACTIONS, { id: "theme-dark", title: "Appearance: Dark", group: "View", keys: [] }];
-  const r = setChord({}, "theme-dark", "ctrl+cmd+d", { actions: more });
-  assert.deepEqual(r.changes, { "theme-dark": ["ctrl+cmd+d"] });
-  assert.equal(actionOf("ctrl+cmd+d", keysOf(r.changes)), "theme-dark");
+  const r = setChord({}, "theme-dark", "ctrl+cmd+t", { actions: more });
+  assert.deepEqual(r.changes, { "theme-dark": ["ctrl+cmd+t"] });
+  assert.equal(actionOf("ctrl+cmd+t", keysOf(r.changes)), "theme-dark");
   assert.deepEqual(resetAction(r.changes, "theme-dark", more).changes, {});
 });
 
@@ -243,12 +244,12 @@ test("a shortcut a person chose wins over a later Sheepy's default for another a
     assert.deepEqual(keys["new-thing"], [], "the default gives way");
   }
   // A palette command's shortcut, the same.
-  assert.equal(actionOf("ctrl+cmd+d", keysOf({ "theme-dark": ["ctrl+cmd+d"] }, [{ id: "toggle-dark", title: "Dark", group: "View", keys: ["ctrl+cmd+d"] }])), "theme-dark");
+  assert.equal(actionOf("ctrl+cmd+t", keysOf({ "theme-dark": ["ctrl+cmd+t"] }, [{ id: "toggle-dark", title: "Dark", group: "View", keys: ["ctrl+cmd+t"] }])), "theme-dark");
 });
 
 test("stored shortcuts for actions that no longer exist, or ones Sheepy refuses, are dropped", () => {
   const known = new Set(["palette", "theme-dark"]);
-  assert.deepEqual(parseKeys('{"palette":["cmd+p"],"theme-dark":["ctrl+cmd+d"]}', known), { palette: ["cmd+p"], "theme-dark": ["ctrl+cmd+d"] });
+  assert.deepEqual(parseKeys('{"palette":["cmd+p"],"theme-dark":["ctrl+cmd+t"]}', known), { palette: ["cmd+p"], "theme-dark": ["ctrl+cmd+t"] });
   assert.deepEqual(parseKeys('{"theme-gone":["cmd+e"]}', known), {}, "a theme a later Sheepy dropped");
   assert.deepEqual(parseKeys('{"constructor":["cmd+j"],"__proto__":["cmd+j"]}', known), {}, "names every object has");
   assert.deepEqual(parseKeys('{"palette":["cmd+c","escape","cmd+p"]}', known), { palette: ["cmd+p"] }, "what setting one refuses");
@@ -271,8 +272,8 @@ test("shortcuts macOS takes first, or that typing and moving around need, are re
   for (const chord of ["up", "down", "left", "right", "shift+tab", "shift+up", "home", "pageup"]) {
     assert.match(setChord({}, "palette", chord).error ?? "", /on its own/, chord);
   }
-  assert.ok(setChord({}, "palette", "alt+up").changes, "with ⌥, an arrow is fine");
-  assert.ok(setChord({}, "palette", "shift+escape").changes, "⇧Esc is a default");
+  assert.ok(setChord({}, "fork-session", "alt+up").changes, "with ⌥, an arrow is fine");
+  assert.ok(setChord({}, "fork-session", "shift+escape").changes, "⇧Esc can be set");
 });
 
 test("more of the defaults, and keys that run nothing", () => {
@@ -333,7 +334,7 @@ const LAYOUTS = {
     shell: press("\\", { ctrlKey: true }, "Backquote"),
   },
   French: {
-    forward: press("$", { metaKey: true }, "BracketRight"), zoomIn: press("+", { metaKey: true, shiftKey: true }, "Slash"),
+    forward: press("]", { metaKey: true, altKey: true, shiftKey: true }, "Minus"), zoomIn: press("+", { metaKey: true, shiftKey: true }, "Slash"),
     shell: press("@", { ctrlKey: true }, "Backquote"),
   },
   Nordic: {
@@ -368,9 +369,10 @@ test("the new defaults can be pressed on every keyboard", () => {
     ["⇧⌘[", "previous-session", { US: press("{", { metaKey: true, shiftKey: true }, "BracketLeft"),
       German: press("Ü", { metaKey: true, shiftKey: true }, "BracketLeft"), French: press("Dead", { metaKey: true, shiftKey: true }, "BracketLeft"),
       Spanish: press("Dead", { metaKey: true, shiftKey: true }, "BracketLeft"), Italian: press("é", { metaKey: true, shiftKey: true }, "BracketLeft"),
-      Nordic: press("Å", { metaKey: true, shiftKey: true }, "BracketLeft"), JIS: press("{", { metaKey: true, shiftKey: true }, "BracketRight") }],
+      Nordic: press("Å", { metaKey: true, shiftKey: true }, "BracketLeft"), JIS: press("{", { metaKey: true, shiftKey: true }, "BracketRight"),
+      "German {": press("{", { metaKey: true, altKey: true }, "Digit8"), "French {": press("{", { metaKey: true, altKey: true }, "Digit5") }],
     ["⇧⌘]", "next-session", { US: press("}", { metaKey: true, shiftKey: true }, "BracketRight"),
-      German: press("*", { metaKey: true, shiftKey: true }, "BracketRight"), French: press("*", { metaKey: true, shiftKey: true }, "BracketRight"),
+      German: press("}", { metaKey: true, altKey: true }, "Digit9"), French: press("}", { metaKey: true, altKey: true }, "Minus"),
       Nordic: press("Dead", { metaKey: true, shiftKey: true }, "BracketRight"), JIS: press("}", { metaKey: true, shiftKey: true }, "Backslash") }],
     ["⌘1", "session-1", { US: press("1", { metaKey: true }, "Digit1"), French: press("&", { metaKey: true }, "Digit1") }],
     ["⌘8", "session-8", { French: press("!", { metaKey: true }, "Digit8") }],
@@ -419,7 +421,7 @@ test("stored shortcuts that leave Show commands or Keyboard shortcuts with none 
   assert.deepEqual(loaded({ palette: [], shortcuts: [] }).shortcuts, ["cmd+/"]);
   const taken = loaded({ "fork-session": ["cmd+k"], palette: [] });
   assert.deepEqual([taken.palette, taken["fork-session"]], [["cmd+k"], []]);
-  assert.deepEqual(loaded({ palette: ["f11"], shortcuts: ["cmd+/"] }).palette, ["f11"], "any shortcut of its own is kept");
+  assert.deepEqual(loaded({ palette: ["f11"], shortcuts: ["cmd+/"] }).palette, ["f11", "cmd+k"], "its own are kept, beside a default that runs while typing");
   const crossed = loaded({ shortcuts: [], palette: ["cmd+/"] });
   assert.deepEqual([crossed.palette, crossed.shortcuts], [["cmd+k"], ["cmd+/"]], "getting one's back can't leave the other with none");
 });
@@ -462,3 +464,76 @@ test("a menu picked from by typing (the Model and Effort menus) counts as a text
   assert.ok(inTextField({ tagName: "SELECT" }));
 });
 
+
+// Setting a shortcut from a key press, as the panel does: every way the press is read leaves other actions.
+const record = (id, e, changes = {}) => setChord(changes, id, chordOf(e), { also: chordsOf(e).slice(1) });
+const french = {
+  colon: press(":", { metaKey: true }, "Period"), semicolon: press(";", { metaKey: true }, "Comma"),
+  dollar: press("$", { metaKey: true }, "BracketRight"), star: press("*", { metaKey: true, shiftKey: true }, "BracketRight"),
+  ampersand: press("&", { metaKey: true }, "Digit1"), paren: press(")", { metaKey: true }, "Minus"),
+  forward: LAYOUTS.French.forward,
+};
+
+test("a key that types another sign than a US keyboard's there runs only what it types", () => {
+  assert.equal(run(french.colon), null, "French ⌘: isn't ⌘. (stop)");
+  assert.equal(run(french.semicolon), null, "French ⌘; isn't ⌘, (agent settings)");
+  assert.equal(run(french.dollar), null, "French ⌘$ isn't ⌘]");
+  assert.equal(run(french.paren), null, "French ⌘) isn't ⌘- (zoom out)");
+  assert.equal(run(french.star), null, "French ⇧⌘* isn't ⇧⌘]");
+  assert.equal(run(french.ampersand), "session-1", "a digit key is its digit too");
+  assert.equal(run(french.forward), "forward", "French ⌘] is ⌥⇧⌘), which types ]");
+  assert.equal(run(press("@", { metaKey: true, shiftKey: true }, "BracketLeft")), null, "JIS ⇧⌘@ isn't ⇧⌘[");
+});
+
+test("the agent is never stopped by where a key is, only by a typed ⌘.", () => {
+  assert.equal(run(press("ç", { metaKey: true }, "Period")), null, "a key that types no ASCII sign, where a US . is");
+  assert.equal(run(press(".", { metaKey: true }, "Period")), "stop");
+  assert.equal(run(press("ü", { metaKey: true }, "BracketLeft")), "back", "other actions still go by where the key is");
+});
+
+test("setting a shortcut takes it from every action the same press ran", () => {
+  const amp = record("fork-session", french.ampersand);
+  assert.deepEqual(amp.took, ["session-1"], "French ⌘& was ⌘1");
+  assert.deepEqual(keysOf(amp.changes)["session-1"], []);
+  assert.equal(run(french.ampersand, amp.changes), "fork-session");
+  const dollar = record("fork-session", french.dollar);
+  assert.deepEqual([dollar.changes, dollar.took], [{ "fork-session": ["cmd+$"] }, []], "French ⌘$ ran nothing");
+  assert.equal(run(french.forward, dollar.changes), "forward", "Forward keeps ⌘]");
+  const star = record("fork-session", french.star);
+  assert.deepEqual([star.changes, star.took], [{ "fork-session": ["cmd+*"] }, []]);
+  assert.equal(run(press("}", { metaKey: true, altKey: true }, "Minus"), star.changes), "next-session", "Next session keeps ⇧⌘]");
+  const slash = record("fork-session", press("/", { metaKey: true, shiftKey: true }, "Digit7"), { "zoom-in": ["shift+cmd+7"] });
+  assert.match(slash.error ?? "", /“Keyboard shortcuts…” needs a shortcut/, "its only ⌘/ isn't taken");
+  const both = record("fork-session", press("/", { metaKey: true, shiftKey: true }, "Digit7"), { "zoom-in": ["shift+cmd+7"], shortcuts: ["cmd+/", "cmd+j"] });
+  assert.deepEqual(both.took?.sort(), ["shortcuts", "zoom-in"], "German ⇧⌘7: with ⇧ and without");
+});
+
+test("a press with ⇧ is shown as the sign the keyboard typed", () => {
+  assert.equal(formatChord(chordOf(press("(", { metaKey: true, shiftKey: true }, "Digit8"))), "⌘(", "German ⇧⌘8");
+  assert.equal(formatChord(chordOf(press("\"", { metaKey: true, shiftKey: true }, "Digit2"))), "⌘\"", "German ⇧⌘2");
+  assert.equal(formatChord(chordOf(press("*", { metaKey: true, shiftKey: true }, "BracketRight"))), "⌘*", "German ⇧ on the + key");
+  assert.equal(formatChord(chordOf(press("!", { metaKey: true, shiftKey: true }, "Digit1"))), "⇧⌘1", "⇧ on the key a US keyboard has it on");
+  assert.equal(formatChord(chordOf(press("{", { metaKey: true, altKey: true }, "Digit8"))), "⇧⌘[", "German { is ⇧[");
+});
+
+test("Show commands and Keyboard shortcuts keep a shortcut with ⌘ or ⌃, which runs while typing", () => {
+  assert.match(setChord({}, "palette", "k").error ?? "", /“Show commands” needs a shortcut with ⌘ or ⌃/);
+  assert.match(setChord({}, "shortcuts", "f6").error ?? "", /“Keyboard shortcuts…” needs a shortcut with ⌘ or ⌃/);
+  const plain = setChord({}, "palette", "k", { replace: false }).changes;
+  assert.deepEqual(plain, { palette: ["cmd+k", "k"] }, "beside one, a plain key is fine");
+  assert.match(removeChord(plain ?? {}, "palette", "cmd+k").error ?? "", /needs a shortcut with ⌘ or ⌃/);
+  assert.deepEqual(setChord({}, "palette", "ctrl+f6").changes, { palette: ["ctrl+f6"] });
+  const known = new Set(ACTIONS.map((a) => a.id));
+  const loaded = keysOf(parseKeys('{"palette":["k"],"shortcuts":["/"]}', known));
+  assert.deepEqual([loaded.palette, loaded.shortcuts], [["k", "cmd+k"], ["/", "cmd+/"]]);
+});
+
+test("the emoji picker and Look Up are the Mac's", () => {
+  assert.match(refusal("ctrl+cmd+space") ?? "", /Emoji/);
+  assert.match(refusal("ctrl+cmd+d") ?? "", /looks up/);
+});
+
+test("⌥ letters and the number pad's digits go by where the key is", () => {
+  assert.equal(chordOf(press("a", { metaKey: true, altKey: true }, "KeyQ")), "alt+cmd+q", "⌥ changes what a letter types");
+  assert.equal(chordOf(press("1", { metaKey: true, altKey: true }, "Numpad1")), "alt+cmd+1");
+});

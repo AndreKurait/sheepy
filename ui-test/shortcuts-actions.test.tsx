@@ -94,7 +94,11 @@ describe("what the shortcuts do", () => {
     expect(await fromStart(() => press("G", { metaKey: true, shiftKey: true }))).toBe(shiftEnter);
   });
 
+  // ⇧Esc set for Mark all as read, as a person can.
+  const markAllOnShiftEsc = () => localStorage.setItem("keys", JSON.stringify({ "mark-all-read": ["shift+escape"] }));
+
   it("an open menu has Esc wherever the focus is: ⇧Esc closes the View menu and marks nothing read", async () => {
+    markAllOnShiftEsc();
     serve();
     await openFirst();
     fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar, names and zoom"));
@@ -104,7 +108,18 @@ describe("what the shortcuts do", () => {
     expect(unreadRows()).toBe(1);
   });
 
+  it("with a menu open and the focus nowhere, ⌘. closes the menu and stops nothing", async () => {
+    serve("t1");
+    await openFirst();
+    fireEvent.click(screen.getByTitle("Font, width, appearance, sidebar, names and zoom"));
+    expect(document.querySelector(".view-menu .popover")).toBeTruthy();
+    expect(press(".", { metaKey: true, code: "Period" }, document.body)).toBe(false);
+    await waitFor(() => expect(document.querySelector(".view-menu .popover")).toBeNull());
+    expect(callsOf("interrupt")).toEqual([]);
+  });
+
   it("in the file viewer, ⇧Esc is the viewer's Esc: it closes, and marks nothing read", async () => {
+    markAllOnShiftEsc();
     serve();
     await openFirst([["assistant", "The plan is in /srv/shop/PLAN.md."]]);
     fireEvent.click(screen.getByText("/srv/shop/PLAN.md"));
@@ -113,6 +128,16 @@ describe("what the shortcuts do", () => {
     press("Escape", { shiftKey: true }, button);
     await waitFor(() => expect(document.querySelector("aside.viewer")).toBeNull());
     expect(unreadRows()).toBe(1);
+  });
+
+  it("Type a message puts the keyboard in the message box", async () => {
+    localStorage.setItem("keys", JSON.stringify({ "focus-message": ["ctrl+cmd+m"] }));
+    serve();
+    await openFirst();
+    const box = await waitFor(() => { const el = document.querySelector(".composer-wrap textarea") as HTMLElement | null; expect(el).toBeTruthy(); return el!; });
+    box.blur();
+    press("m", { metaKey: true, ctrlKey: true }, document.body);
+    await waitFor(() => expect(document.activeElement).toBe(box));
   });
 
   it("a key pressed while an input method is composing runs nothing", async () => {

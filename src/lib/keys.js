@@ -30,16 +30,22 @@ const CODES = {
   Backquote: "`", Minus: "-", Equal: "=", BracketLeft: "[", BracketRight: "]", Backslash: "\\",
   Semicolon: ";", Quote: "'", Comma: ",", Period: ".", Slash: "/",
 };
-// What ⇧ types on a US keyboard, and the key it's on: "{" is ⇧[.
+// What ⇧ types on a US keyboard, and the key it's on: "!" is ⇧1. Other
+// keyboards put these signs elsewhere (a German ⇧8 types "("), so this is
+// used only when the key is that US key.
 const SHIFTED = {
   "~": "`", "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7", "*": "8", "(": "9", ")": "0",
-  "_": "-", "+": "=", "{": "[", "}": "]", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/",
+  "_": "-", "+": "=", "|": "\\", ":": ";", "\"": "'", "<": ",", ">": ".", "?": "/",
 };
-// Keys that come in pairs doing opposite things (back and forward, zoom out
-// and in), which some keyboards have one key over from a US keyboard's (a
-// JIS keyboard's [ is where a US ] is). A key that types one of them is
-// read only by what it types, never by where it is.
-const PAIRED = new Set(["[", "]", "-", "="]);
+// { and } are ⇧[ and ⇧] wherever the keyboard has them (⇧ on a JIS
+// keyboard's [ and ] keys, ⌥ on a French or German one's).
+const BRACES = { "{": "[", "}": "]" };
+// The key left of 1 (under Esc) is the terminal's, by where it is, on every
+// keyboard: it types ` on a US keyboard, @ on a French one, \ on an Italian one.
+const TERMINAL_KEY = "Backquote";
+// Actions that only ever run by what the keys type, never by where a key is:
+// a press that types something else can't stop the agent.
+const ONLY_AS_TYPED = new Set(["stop"]);
 const MOD_KEYS = new Set(["Shift", "Control", "Alt", "Meta", "CapsLock", "Fn", "OS", "Hyper", "Super"]);
 
 /**
@@ -68,7 +74,7 @@ export const ACTIONS = [
   { id: "focus-message", title: "Type a message", group: "Sessions", keys: [] },
   { id: "stop", title: "Stop the agent", group: "Sessions", keys: ["cmd+."] },
   { id: "mark-unread", title: "Mark this session as unread", group: "Sessions", keys: ["shift+cmd+u"] },
-  { id: "mark-all-read", title: "Mark all sessions as read", group: "Sessions", keys: ["shift+escape"] },
+  { id: "mark-all-read", title: "Mark all sessions as read", group: "Sessions", keys: ["shift+cmd+a"] },
   { id: "fork-session", title: "Fork this session", group: "Sessions", keys: [] },
   { id: "restart-session", title: "Restart this session", group: "Sessions", keys: [] },
   { id: "close-session", title: "Close this session…", group: "Sessions", keys: [] },
@@ -102,6 +108,7 @@ export const RESERVED = {
   "shift+cmd+3": "takes a screenshot", "shift+cmd+4": "takes a screenshot of part of the screen", "shift+cmd+5": "opens the screenshot tools",
   "ctrl+cmd+q": "locks the screen", "shift+cmd+q": "logs out", "alt+cmd+d": "shows or hides the Dock",
   "ctrl+left": "moves to the space on the left", "ctrl+right": "moves to the space on the right",
+  "ctrl+cmd+space": "opens Emoji & Symbols", "ctrl+cmd+d": "looks up the word",
 };
 
 /**
@@ -143,39 +150,59 @@ const TYPING_KEYS = ["escape", "enter", "backspace", "delete", "space"];
 const MOVING_KEYS = ["tab", "up", "down", "left", "right", "home", "end", "pageup", "pagedown"];
 
 /**
- * The shortcuts a key press can mean, most likely first: [] for a modifier
- * on its own. A key is read by what it types and by where it is, since
- * keyboards differ:
- * - a letter or a digit is what it types ("z" on a German keyboard's Y key);
- * - a sign typed with ⇧ is the US key it's on with ⇧ ("{" is ⇧⌘[), then the
- *   sign itself without the ⇧ or ⌥ some keyboards need to type it ("/" is
- *   ⇧7 on a German keyboard, "]" is ⌥6; a US keyboard's ⌥ signs aren't
- *   ASCII);
- * - then where the key is, as on a US keyboard ($ on a French keyboard is
- *   where a US ] is), except for the paired keys (PAIRED).
+ * The ways a key press can be read: by what it types (`typed`, most likely
+ * first), and by where the key is on a US keyboard (`at`), for when what it
+ * types has no shortcut.
+ * - A letter or a digit is what it types ("z" on a German keyboard's Y key).
+ * - A sign is itself, without the ⇧ or ⌥ some keyboards need to type it
+ *   ("/" is ⇧7 on a German keyboard, "]" is ⌥6; a US keyboard's ⌥ signs
+ *   aren't ASCII). On its own US key, a sign typed with ⇧ is that key with
+ *   ⇧ first ("!" is ⇧⌘1); { and } are ⇧[ and ⇧] (BRACES).
+ * - Where the key is counts only when it can't be another sign: a letter
+ *   or digit key ("&" is ⌘1 on a French keyboard), a key that types no
+ *   ASCII sign (é, a dead key), and the terminal's key (TERMINAL_KEY). A key
+ *   that types a different sign there (French ":" where a US "." is) is
+ *   only what it types.
+ * @param {KeyboardEvent | null | undefined} e
+ * @returns {{ typed: string[], at: string | null }}
+ */
+function readings(e) {
+  if (!e || MOD_KEYS.has(e.key)) return { typed: [], at: null };
+  const held = MODS.filter((m) => (m === "ctrl" ? e.ctrlKey : m === "alt" ? e.altKey : m === "shift" ? e.shiftKey : e.metaKey));
+  const k = String(e.key ?? "");
+  const code = String(e.code ?? "");
+  const named = namedKey(k, code);
+  if (named) return { typed: [chord(held, named)], at: null };
+  if (k.length === 1 && /[a-z0-9]/i.test(k) && !e.altKey) return { typed: [chord(held, k.toLowerCase())], at: null };
+  const sign = k.length === 1 && /[!-~]/.test(k) && !/[a-z0-9]/i.test(k) ? k : null;
+  const key = placed(code);
+  const byPlace = key ? chord(held, key) : null;
+  if (!sign) return { typed: [], at: byPlace };
+  const plain = held.filter((m) => m !== "shift" && m !== "alt");
+  /** @type {string[]} */
+  const typed = [];
+  if (BRACES[sign]) typed.push(chord(MODS.filter((m) => m === "shift" || plain.includes(m)), BRACES[sign]));
+  else {
+    if (e.shiftKey && key && SHIFTED[sign] === key) typed.push(byPlace);
+    typed.push(chord(plain, sign === PLUS ? PLUS_KEY : sign));
+  }
+  const elsewhere = key && !/^[a-z0-9]$/.test(key) && code !== TERMINAL_KEY;
+  return { typed: [...new Set(typed)], at: elsewhere ? null : byPlace };
+}
+
+function chord(mods, key) {
+  return [...mods, key].join("+");
+}
+
+/**
+ * Every shortcut a key press can mean, most likely first: [] for a
+ * modifier on its own (readings).
  * @param {KeyboardEvent | null | undefined} e
  * @returns {string[]}
  */
 export function chordsOf(e) {
-  if (!e || MOD_KEYS.has(e.key)) return [];
-  const held = MODS.filter((m) => (m === "ctrl" ? e.ctrlKey : m === "alt" ? e.altKey : m === "shift" ? e.shiftKey : e.metaKey));
-  const chord = (mods, key) => [...mods, key].join("+");
-  const k = String(e.key ?? "");
-  const code = String(e.code ?? "");
-  const named = namedKey(k, code);
-  if (named) return [chord(held, named)];
-  if (k.length === 1 && /[a-z0-9]/i.test(k) && !e.altKey) return [chord(held, k.toLowerCase())];
-  /** @type {string[]} */
-  const out = [];
-  const typed = k.length === 1 && /[!-~]/.test(k) && !/[a-z0-9]/i.test(k) ? k : null;
-  const sign = typed === PLUS ? PLUS_KEY : typed;
-  const unshifted = typed && e.shiftKey ? SHIFTED[typed] : undefined;
-  if (unshifted) out.push(chord(held, unshifted));
-  if (sign) out.push(chord(held.filter((m) => m !== "shift" && m !== "alt"), sign));
-  const at = placed(code);
-  const base = unshifted ?? sign;
-  if (at && !(base && PAIRED.has(base))) out.push(chord(held, at));
-  return [...new Set(out)];
+  const { typed, at } = readings(e);
+  return [...new Set(at ? [...typed, at] : typed)];
 }
 
 /** The shortcut a key press makes ("shift+cmd+f"), as it's recorded, or null for a modifier on its own. */
@@ -262,20 +289,37 @@ export function parseKeys(stored, known) {
 }
 
 /**
- * Changes that leave an essential action with no shortcut give it back its
- * defaults. Their defaults differ, so getting one's back never takes the
- * other's: this ends once each has had its own back.
+ * Changes that leave an essential action with no ⌘ or ⌃ shortcut give it
+ * its defaults back, beside its own. Their defaults differ, so one's never
+ * takes the other's: each needs this once at most. Past that (changes this
+ * code can't mend), it's every default.
  */
 function withEssentials(changes) {
   let out = changes;
-  for (let id = bare(out); id; id = bare(out)) out = reset(out, id, ACTIONS);
-  return out;
+  for (let mended = 0; mended < ESSENTIAL.length; mended++) {
+    const id = bare(out);
+    if (!id) return out;
+    out = withDefaults(out, id);
+  }
+  return bare(out) ? {} : out;
 }
 
-/** An essential action the changes leave with no shortcut, or undefined. */
+/** An action's own shortcuts and its defaults; anything else that had a default gives it up. */
+function withDefaults(changes, id) {
+  const defaults = ACTIONS.find((a) => a.id === id)?.keys ?? [];
+  const mine = keysOf(changes)[id] ?? [];
+  const next = reset(changes, id, ACTIONS);
+  return tidy({ ...next, [id]: [...new Set([...mine, ...defaults])] }, ACTIONS);
+}
+
+/** An essential action the changes leave with no ⌘ or ⌃ shortcut, which runs while typing; or undefined. */
 function bare(changes, actions = ACTIONS) {
   const now = keysOf(changes, actions);
-  return ESSENTIAL.find((e) => !now[e]?.length);
+  return ESSENTIAL.find((e) => !(now[e] ?? []).some(runsWhileTyping));
+}
+
+function runsWhileTyping(chord) {
+  return runsAt(chord, "field");
 }
 
 /**
@@ -302,19 +346,26 @@ export function actionOf(chord, keys) {
   return null;
 }
 
+/** ⌘., the Mac's Cancel: in a dialog or a menu it's Esc, whatever it's set to run. */
+export const CANCEL = "cmd+.";
+
 /**
- * What a key press runs: the action of the first way of reading it
- * (chordsOf) that has one, and that shortcut; or null. `keys`: from keysOf.
+ * What a key press runs, and by which shortcut: the action of the first
+ * reading by what it types that has one, or else of where the key is
+ * (readings), unless that action runs only as typed (ONLY_AS_TYPED); or
+ * null. `keys`: from keysOf.
  * @param {KeyboardEvent} e
  * @param {Keys} keys
  * @returns {{ id: string, chord: string } | null}
  */
 export function pressed(e, keys) {
-  for (const chord of chordsOf(e)) {
-    const id = actionOf(chord, keys);
-    if (id) return { id, chord };
+  const { typed, at } = readings(e);
+  for (const c of typed) {
+    const id = actionOf(c, keys);
+    if (id) return { id, chord: c };
   }
-  return null;
+  const id = actionOf(at, keys);
+  return id && !ONLY_AS_TYPED.has(id) ? { id, chord: /** @type {string} */ (at) } : null;
 }
 
 // The terminal panel's own shortcut, which runs in a terminal too.
@@ -363,22 +414,24 @@ export function refusal(chord) {
 function lockout(changes, actions) {
   const id = bare(changes, actions);
   const title = ACTIONS.find((a) => a.id === id)?.title;
-  return title ? `“${title}” needs a shortcut, or nothing could open it: give it another one first.` : null;
+  return title ? `“${title}” needs a shortcut with ⌘ or ⌃, or nothing could open it while you type: give it another one first.` : null;
 }
 
 /**
  * Setting `chord` for action `id`: the changes after, or why it can't be.
  * The shortcut leaves any other action that had it (`took`: those actions),
  * since one shortcut runs one action. `replace`: the shortcut replaces the
- * action's others, instead of being added to them. `warning`: what the
- * shortcut takes from a dialog (DIALOG_KEYS).
+ * action's others, instead of being added to them. `also`: the other ways
+ * the same press is read (chordsOf), which leave other actions too, since
+ * the press now runs this one. `warning`: what the shortcut takes from a
+ * dialog (DIALOG_KEYS).
  * @param {Keys} changes
  * @param {string} id
  * @param {string} chord
- * @param {{ replace?: boolean, actions?: { id: string, keys: string[] }[] }} [options]
+ * @param {{ replace?: boolean, also?: string[], actions?: { id: string, keys: string[] }[] }} [options]
  * @returns {{ changes: Keys, took: string[], warning?: string, error?: undefined } | { error: string, changes?: undefined, took?: undefined, warning?: undefined }}
  */
-export function setChord(changes, id, chord, { replace = true, actions = ACTIONS } = {}) {
+export function setChord(changes, id, chord, { replace = true, also = [], actions = ACTIONS } = {}) {
   const c = normalChord(chord);
   if (!c) return { error: "That isn't a shortcut." };
   const why = refusal(c);
@@ -387,8 +440,9 @@ export function setChord(changes, id, chord, { replace = true, actions = ACTIONS
   const next = { ...changes };
   /** @type {string[]} */
   const took = [];
+  const press = new Set([c, ...also.map(normalChord).filter((a) => a !== null)]);
   for (const [other, list] of Object.entries(now)) {
-    if (other !== id && list.includes(c)) { next[other] = list.filter((k) => k !== c); took.push(other); }
+    if (other !== id && list.some((k) => press.has(k))) { next[other] = list.filter((k) => !press.has(k)); took.push(other); }
   }
   const mine = replace ? [c] : [...new Set([...(now[id] ?? []), c])];
   next[id] = mine;

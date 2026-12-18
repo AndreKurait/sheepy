@@ -1,6 +1,6 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useReturnFocus } from "./focus";
-import { ACTIONS, chordOf, formatChord, keysOf, parseKeys, setChord, removeChord, resetAction, changed, filterActions, shortcutHint } from "../lib/keys.js";
+import { ACTIONS, chordsOf, formatChord, keysOf, parseKeys, setChord, removeChord, resetAction, changed, filterActions, shortcutHint } from "../lib/keys.js";
 import { commandList } from "../lib/commands.js";
 
 type Changes = Record<string, string[]>;
@@ -75,9 +75,10 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape" && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) { setSetting(null); return; }
-      const chord = chordOf(e);
+      // The press is recorded as it's read first; the other ways it's read leave other actions too.
+      const [chord, ...also] = chordsOf(e);
       if (!chord) return;
-      const r = setChord(changesNow.current, setting.id, chord, { replace: !setting.add, actions: all });
+      const r = setChord(changesNow.current, setting.id, chord, { replace: !setting.add, also, actions: all });
       if (r.error !== undefined || !r.changes || !r.took) { setNote({ text: r.error ?? "That isn't a shortcut.", error: true }); return; }
       if (r.warning && warned !== chord) { warned = chord; setNote({ text: `${r.warning} Press it again to set it.`, error: true }); return; }
       onChange(r.changes);
@@ -97,7 +98,8 @@ export function Shortcuts({ changes, onChange, more, onClose }: {
       const at = document.activeElement;
       const here = !at || at === document.body || Boolean(box.current?.contains(at));
       if (recording.on || e.defaultPrevented || !here || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "Escape" && !e.shiftKey) { e.preventDefault(); onClose(); return; }
+      // ⇧Esc too, as in every dialog here.
+      if (e.key === "Escape") { e.preventDefault(); onClose(); return; }
       if (e.key !== "Tab") return;
       const stops = [...(box.current?.querySelectorAll<HTMLElement>("input, button:not(:disabled)") ?? [])];
       const [first, last] = [stops[0], stops[stops.length - 1]];

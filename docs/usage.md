@@ -71,23 +71,28 @@ Everything Sheepy does, part by part. For a first look, see the [README](../READ
   slow one in ten, the slowest, and each step's typical time. Each one is
   also in the log as a `timing:` line, with its steps.
 - **Keyboard shortcuts** (⌘/, or ⌘K): every action and its shortcuts.
-  The defaults follow other Mac apps: ⌃Tab and ⌃⇧Tab (or ⇧⌘] and ⇧⌘[)
-  go to the next and previous session in the sidebar, ⌘1 to ⌘8 to that
-  one and ⌘9 to the last, ⌥⌘A to the next unread one, ⌘N starts a session,
-  ⌘, opens agent settings, ⌘. stops the agent, ⇧⌘U marks the session
-  unread and ⇧Esc marks every session read. Choose *Change* or *Set* on
-  any action and press the keys you want; any command in ⌘K (a theme, a
-  font) can take one too. A shortcut another action had moves to the new
-  one, and the list says so. The Mac's own (⌘Q, ⌘W, ⌘C…) and the keys
-  for editing text (⌘←, ⌃A, ⌘B…) are refused. A key a dialog uses for
-  itself (⌘S in agent settings, ⌘↩ in a new session) is pressed twice to
-  take it. *Show commands* and *Keyboard shortcuts…* always keep at least
-  one shortcut, as nothing else opens them. *Reset* puts an action's
-  back, *Reset all* every one. Shortcuts with ⌘ or ⌃ work while you
-  type; others only outside text fields, menus and dialogs (so ⇧Esc in
-  the message box still stops the agent), and in a terminal only ⌘ ones
-  and ⌃\`. On any keyboard, a shortcut works by the sign the keys type
-  (⌘/ is ⇧⌘7 on a German keyboard, ⌘] is ⌥⌘6) or by where the key is on
-  a US keyboard (⌘] is ⌘$ on a French one); the number pad's + zooms in
-  too.
+  The defaults follow other Mac apps: ⌃Tab and ⌃⇧Tab (or ⇧⌘] and ⇧⌘[) go
+  to the next and previous session in the sidebar, ⌘1 to ⌘8 to that one
+  and ⌘9 to the last, ⌥⌘A to the next unread one, ⌘N starts a session,
+  ⌘, opens agent settings, ⌘. stops the agent (in a dialog or a menu
+  it's Cancel, as on every Mac), ⇧⌘U marks the session unread and ⇧⌘A
+  marks every session read. Choose *Change* or *Set* on any action and
+  press the keys you want; any command in ⌘K (a theme, a font) can take
+  one too. A shortcut another action had moves to the new one, and the
+  list says so, also when your keyboard reads the same keys as another
+  shortcut (⌘& is ⌘1 on a French keyboard). The Mac's own (⌘Q, ⌘W, ⌘C,
+  ⌃⌘Space…) and the keys for editing text (⌘←, ⌃A, ⌘B…) are refused. A
+  key a dialog uses for itself (⌘S in agent settings, ⌘↩ in a new
+  session) is pressed twice to take it. *Show commands* and *Keyboard
+  shortcuts…* always keep at least one shortcut with ⌘ or ⌃, as nothing
+  else opens them and those work while you type. *Reset* puts an
+  action's back, *Reset all* every one. Shortcuts with ⌘ or ⌃ work while
+  you type; others only outside text fields, menus and dialogs, and in a
+  terminal only ⌘ ones and ⌃\`. On any keyboard, a shortcut works by the
+  sign the keys type: ⌘/ is ⇧⌘7 on a German keyboard, ⌘] is ⌥⌘6 there
+  and ⌥⇧⌘) on a French one, and ⇧⌘[ is ⌥⌘8 or ⌥⌘( (they type {). A digit
+  key is its digit too (⌘& is ⌘1 on a French keyboard), and a key that
+  types no sign (ü, é, a dead key) is the key a US keyboard has there.
+  ⌃\` is the key left of 1 on every keyboard. The number pad's + zooms
+  in too.
 
