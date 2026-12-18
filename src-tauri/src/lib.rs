@@ -5504,6 +5504,46 @@ mod tests {
         );
     }
 
+    /// What ssh would use for each host, as `ssh -G` prints it (one
+    /// lowercase `keyword value` line each), decides which are git servers,
+    /// on any computer: the test machine's `ssh` here is a stand-in. An
+    /// answer from an `ssh -G` that failed is not read.
+    #[tokio::test]
+    async fn ssh_hosts_reads_who_and_where_each_host_is_from_ssh() {
+        let home = hc::fake::Home::new();
+        home.write(
+            ".ssh/config",
+            "Host devdesk\nHost repo\nHost code\nHost lost\n",
+        );
+        hc::fake::write_program(
+            &home.join(".harness/bin/ssh"),
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/ssh-calls"
+case $3 in
+  devdesk) printf 'user me\nhostname devdesk.example.com\nport 22\n' ;;
+  repo) printf 'user git\nhostname 10.0.0.5\nport 22\n' ;;
+  code) printf 'user me\nhostname gitlab.example.com\nport 22\n' ;;
+  *) printf 'user git\n'; echo "ssh: Could not resolve hostname $3" >&2; exit 255 ;;
+esac
+"#,
+        );
+        assert_eq!(
+            ssh_hosts().await,
+            ["devdesk", "lost"],
+            "repo logs in as git and code is at gitlab, by ssh -G; lost's ssh -G failed"
+        );
+        let mut calls: Vec<String> = std::fs::read_to_string(home.join("ssh-calls"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        calls.sort();
+        assert_eq!(
+            calls,
+            ["-G -- code", "-G -- devdesk", "-G -- lost", "-G -- repo"]
+        );
+    }
+
     // ---- Commands that hand a machine's question to another module ----
 
     /// Each `exec --json` call, its script cut to the script's first line
