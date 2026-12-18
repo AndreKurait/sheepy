@@ -566,8 +566,7 @@ mod tests {
 
     #[tokio::test]
     async fn line_of_finds_where_a_record_starts() {
-        let dir = crate::hc::fake::Folder::new();
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::hc::fake::Home::new();
         let log = dir.join("parent.jsonl");
         let a = r#"{"type":"user","uuid":"aaaa1111-0000","parentUuid":null}"#;
         // Names the record as its parent first: not the record.
@@ -599,16 +598,13 @@ mod tests {
     /// is imported in its place.
     #[test]
     fn agents_py_never_imports_the_folders_modules() {
-        let dir =
-            std::env::temp_dir().join(format!("sheepy-agents-isolated-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("json.py"),
+        let _home = crate::hc::fake::Home::new();
+        let dir = crate::hc::fake::Folder::new();
+        dir.write(
+            "json.py",
             "raise SystemExit(\"the folder's json.py ran\")\n",
-        )
-        .unwrap();
-        let out = std::process::Command::new("sh")
+        );
+        let out = crate::hc::fake::command("sh")
             .args([
                 "-c",
                 super::PYTHON,
@@ -618,7 +614,6 @@ mod tests {
             .current_dir(&dir)
             .output()
             .unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(String::from_utf8_lossy(&out.stderr), "");
         assert_eq!(String::from_utf8_lossy(&out.stdout), "\"ok\"");
     }
@@ -652,8 +647,8 @@ mod tests {
     /// Codex's own helpers, a name from the title when it has none.
     #[test]
     fn codex_tasks_come_from_codex_own_list() {
-        use std::process::Command;
-        let home = crate::hc::fake::Folder::new();
+        use crate::hc::fake::command;
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         let make = r#"
 import sqlite3, sys
@@ -668,7 +663,7 @@ rows = [
 con.executemany("insert into threads values (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 con.commit()
 "#;
-        let made = Command::new("python3")
+        let made = command("python3")
             .args([
                 "-c",
                 make,
@@ -677,9 +672,8 @@ con.commit()
             .status()
             .unwrap();
         assert!(made.success());
-        let out = Command::new("python3")
+        let out = command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         assert!(
@@ -717,7 +711,7 @@ con.commit()
     /// named ones by their latest name, unnamed ones too, never its helpers.
     #[test]
     fn codex_tasks_without_its_database() {
-        let home = crate::hc::fake::Folder::new();
+        let home = crate::hc::fake::Home::new();
         let day = home.join(".codex/sessions/2026/12/03");
         std::fs::create_dir_all(&day).unwrap();
         std::fs::write(home.join(".codex/state_5.sqlite"), "not a database").unwrap();
@@ -755,9 +749,8 @@ con.commit()
             ),
         )
         .unwrap();
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         assert!(
@@ -781,7 +774,7 @@ con.commit()
     /// its session index where an older Codex has no database.
     #[test]
     fn codex_names_fall_back_to_its_session_index() {
-        let home = crate::hc::fake::Folder::new();
+        let home = crate::hc::fake::Home::new();
         std::fs::create_dir_all(home.join(".codex")).unwrap();
         std::fs::write(
             home.join(".codex/session_index.jsonl"),
@@ -789,9 +782,8 @@ con.commit()
         )
         .unwrap();
         let call = "import json,sys\ng={'__name__':'agents'}\nexec(sys.argv[1],g)\nprint(json.dumps(g['codex_names']()))";
-        let out = std::process::Command::new("python3")
+        let out = crate::hc::fake::command("python3")
             .args(["-c", call, AGENTS_PY])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         assert!(
@@ -807,11 +799,9 @@ con.commit()
 
     #[test]
     fn a_home_without_codex_has_no_tasks() {
-        let home = crate::hc::fake::Folder::new();
-        std::fs::create_dir_all(&home).unwrap();
-        let out = std::process::Command::new("python3")
+        let _home = crate::hc::fake::Home::new();
+        let out = crate::hc::fake::command("python3")
             .args(["-c", AGENTS_PY, "codex-tasks"])
-            .env("HOME", home.path())
             .output()
             .unwrap();
         assert_eq!(
@@ -886,18 +876,41 @@ con.commit()
 
     #[tokio::test]
     async fn locating_finds_nothing_for_a_process_without_a_session() {
-        // This test's own process has no Claude Code session file (nor has
-        // any other: the home is empty).
+        // A process this test started has no Claude Code session file (nor
+        // has any other: the home is empty).
         let _home = crate::hc::fake::Home::new();
-        let found = locate("local", std::process::id() as u64).await.unwrap();
+        let process = Running::start();
+        let found = locate("local", process.pid().into()).await.unwrap();
         assert_eq!(found, None);
     }
 
     /// The pid of a process that has ended: none runs with it now.
     fn ended_pid() -> u32 {
-        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let mut child = crate::hc::fake::command("true").spawn().unwrap();
         child.wait().unwrap();
         child.id()
+    }
+
+    /// A process of this test's own, running until dropped, for a session's
+    /// record to name: the harness's `ps` lists only what the test started,
+    /// not the test's own process.
+    struct Running(std::process::Child);
+
+    impl Running {
+        fn start() -> Running {
+            Running(crate::hc::fake::command("sleep").arg("60").spawn().unwrap())
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// Claude Code's records as they are while sessions start and end: one
@@ -909,7 +922,8 @@ con.commit()
     #[tokio::test]
     async fn records_half_written_or_gone_leave_the_running_sessions_listed() {
         let home = crate::hc::fake::Home::new();
-        let me = std::process::id();
+        let session = Running::start();
+        let me = session.pid();
         let kept = "0412402d-2239-43de-b2a4-2e360538da01";
         let lost = "0412402d-2239-43de-b2a4-2e360538da02";
         let record = |sid: &str, pid: u32| {
@@ -948,13 +962,15 @@ con.commit()
     }
 
     /// On a machine, its sessions come from its own records (the stand-in
-    /// machine runs here, so this test's process runs there too); a machine
-    /// that can't be reached says why, which the window takes as nothing new.
+    /// machine runs here, so a process this test started runs there too); a
+    /// machine that can't be reached says why, which the window takes as
+    /// nothing new.
     #[tokio::test]
     async fn sessions_on_a_machine_are_its_own_and_one_out_of_reach_says_why() {
         let _home = crate::hc::fake::Home::new();
         let herdr = crate::hc::fake::Herdr::machine("");
-        let me = std::process::id();
+        let session = Running::start();
+        let me = session.pid();
         let sid = "0412402d-2239-43de-b2a4-2e360538da04";
         let record = herdr.home().join(format!(".claude/sessions/{me}.json"));
         std::fs::create_dir_all(record.parent().unwrap()).unwrap();
@@ -988,7 +1004,7 @@ con.commit()
     impl Codex {
         fn start(args: &[&str]) -> Codex {
             use std::os::unix::process::CommandExt;
-            let child = std::process::Command::new("python3")
+            let child = crate::hc::fake::command("python3")
                 .arg0("codex")
                 .args(["-c", "import time; time.sleep(60)"])
                 .args(args)
@@ -1054,9 +1070,8 @@ con.commit()
     fn python3_missing_is_told_from_agents_py_failing() {
         let nothing = crate::hc::fake::Folder::new();
         std::fs::create_dir_all(nothing.path()).unwrap();
-        let out = std::process::Command::new("/bin/sh")
+        let out = crate::hc::fake::command("/bin/sh")
             .args(["-c", PYTHON, "sh", "print('ran')"])
-            .env_clear()
             .env("PATH", nothing.path())
             .output()
             .unwrap();

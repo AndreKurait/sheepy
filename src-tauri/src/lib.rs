@@ -33,7 +33,7 @@ struct Latest(Mutex<Option<Value>>);
 fn watch_terminals(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            let child = tokio::process::Command::new(hc::bin())
+            let child = hc::core_command()
                 .args(["events", "--json"])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null())
@@ -72,7 +72,7 @@ fn watch_terminals(app: AppHandle) {
 /// The first picture a fresh `herdr-core events` sends: everything it knows
 /// now, in full.
 async fn fresh_picture() -> Result<Value, String> {
-    let mut child = tokio::process::Command::new(hc::bin())
+    let mut child = hc::core_command()
         .args(["events", "--json"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -425,6 +425,7 @@ pub(crate) async fn find_program(machine: Option<&str>, program: &str) -> Option
         .await
         .ok()
         .and_then(|o| program_path(&o.stdout, program))
+        .filter(|p| hc::program_allowed(p))
 }
 
 /// Finds an executable file on PATH, skipping shell functions and aliases:
@@ -2376,8 +2377,9 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_what_the_process_started_too() {
+        let _home = hc::fake::Home::new();
         // A launcher (sh) whose real program (sleep) runs below it.
-        let mut child = tokio::process::Command::new("sh")
+        let mut child = hc::local_command("sh")
             .args(["-c", "sleep 30 & echo $! ; wait"])
             .stdout(std::process::Stdio::piped())
             .spawn()
@@ -2444,10 +2446,8 @@ mod tests {
 
     #[tokio::test]
     async fn stop_ends_only_the_program_named() {
-        let mut child = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let _home = hc::fake::Home::new();
+        let mut child = hc::local_command("sleep").arg("30").spawn().unwrap();
         let pid = child.id().unwrap().to_string();
         let other = hc::sh(None, STOP, &[&pid, "codex"], 20).await.unwrap();
         assert_eq!(other.code, 3, "a sleep isn't codex: left alone");
@@ -2509,7 +2509,7 @@ mod tests {
         // Not executable yet: it must not be taken for the program.
         std::fs::write(&exe, "").unwrap();
         let run = |path: &str| {
-            let out = std::process::Command::new("/bin/sh")
+            let out = hc::fake::command("/bin/sh")
                 .arg("-c")
                 .arg(PROGRAM_LOOK)
                 .arg("sh")
@@ -2533,28 +2533,89 @@ mod tests {
     /// test (thread) asks its own stand-in again.
     #[tokio::test]
     async fn programs_found_are_remembered_per_test() {
-        let here = hc::fake::Herdr::answering(
-            &hc::fake::answer::Exec::exited(0, "SHEEPY-PATH:/x/codex\n", "").answer(),
+        let codex_in = |herdr: &hc::fake::Herdr| {
+            let codex = herdr.home().join("bin/codex");
+            std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+            hc::fake::write_program(&codex, "#!/bin/sh\n");
+            codex.to_str().unwrap().to_string()
+        };
+        let here = hc::fake::Herdr::machine("");
+        let codex = codex_in(&here);
+        assert_eq!(
+            agent_argv(Some("vps"), Agent::Codex).await,
+            [codex.as_str()]
         );
-        assert_eq!(agent_argv(Some("vps"), Agent::Codex).await, ["/x/codex"]);
-        assert_eq!(agent_argv(Some("vps"), Agent::Codex).await, ["/x/codex"]);
+        assert_eq!(
+            agent_argv(Some("vps"), Agent::Codex).await,
+            [codex.as_str()]
+        );
         assert_eq!(here.calls().len(), 1, "asked once");
-        let there = std::thread::spawn(|| {
+        let (argv, codex, asked) = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap();
             rt.block_on(async {
-                let herdr = hc::fake::Herdr::answering(
-                    &hc::fake::answer::Exec::exited(0, "SHEEPY-PATH:/y/codex\n", "").answer(),
-                );
+                let herdr = hc::fake::Herdr::machine("");
+                let codex = codex_in(&herdr);
                 let argv = agent_argv(Some("vps"), Agent::Codex).await;
-                (argv, herdr.calls().len())
+                (argv, codex, herdr.calls().len())
             })
         })
         .join()
         .unwrap();
-        assert_eq!(there, (vec!["/y/codex".to_string()], 1));
+        assert_eq!((argv, asked), (vec![codex], 1), "its own stand-in's");
+    }
+
+    /// The models palette asks the Codex a test put in its fake home, and
+    /// no other: without one there, nothing is run.
+    #[tokio::test]
+    async fn codex_models_asks_only_a_codex_in_the_fake_home() {
+        let home = hc::fake::Home::new();
+        let none = codex_models(None).await.unwrap();
+        assert_eq!(none["models"], serde_json::json!([]));
+        let codex = home.join("bin/codex");
+        std::fs::create_dir_all(codex.parent().unwrap()).unwrap();
+        hc::fake::write_program(
+            &codex,
+            r#"#!/bin/sh
+echo '{"models": [{"slug": "fake-1", "display_name": "Fake", "visibility": "list"}]}'
+"#,
+        );
+        let found = codex_models(None).await.unwrap();
+        assert_eq!(found["models"][0]["slug"], "fake-1");
+    }
+
+    /// In tests a program is found only in a test's own folders: on its
+    /// PATH or its login shell's, never the computer's (where a real
+    /// `codex` or `claude` may be).
+    #[tokio::test]
+    async fn programs_are_found_only_in_the_fake_home() {
+        let home = hc::fake::Home::new();
+        assert_eq!(
+            find_program(None, "sh").await,
+            None,
+            "the system's: not found"
+        );
+        let on_path = home.join("bin/claude");
+        std::fs::create_dir_all(on_path.parent().unwrap()).unwrap();
+        hc::fake::write_program(&on_path, "#!/bin/sh\n");
+        assert_eq!(
+            find_program(None, "claude").await.as_deref(),
+            on_path.to_str()
+        );
+        let from_profile = home.join("tools/codex");
+        std::fs::create_dir_all(from_profile.parent().unwrap()).unwrap();
+        hc::fake::write_program(&from_profile, "#!/bin/sh\n");
+        home.write(
+            ".profile",
+            &format!("PATH={}:$PATH", from_profile.parent().unwrap().display()),
+        );
+        assert_eq!(
+            find_program(None, "codex").await.as_deref(),
+            from_profile.to_str(),
+            "through the login shell"
+        );
     }
 
     #[test]
@@ -2689,7 +2750,7 @@ mod tests {
         let listed = list_dirs(None, "~".into()).await.unwrap();
         assert_eq!(
             listed,
-            serde_json::json!({"path": home.to_str().unwrap(), "state": "dir", "dirs": [".tmp", "code"]})
+            serde_json::json!({"path": home.to_str().unwrap(), "state": "dir", "dirs": [".harness", ".tmp", "code"]})
         );
     }
 
@@ -2834,7 +2895,7 @@ mod tests {
                 bin.display()
             ),
         );
-        let out = std::process::Command::new("/bin/sh")
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")
@@ -2884,12 +2945,13 @@ mod tests {
             &format!("#!/bin/sh\necho 'UserShell: {}'\n", shell.display()),
         );
         let look = |path: String| {
-            let out = std::process::Command::new("/bin/sh")
+            // Started as launchd starts it: no SHELL.
+            let out = hc::fake::command("/bin/sh")
                 .arg("-c")
                 .arg(PROGRAM_LOOK)
                 .arg("sh")
                 .arg("codex")
-                .env_clear()
+                .env_remove("SHELL")
                 .env("PATH", path)
                 .env("HOME", dir.path())
                 .output()
@@ -2923,7 +2985,7 @@ mod tests {
                 bin.display()
             ),
         );
-        let out = std::process::Command::new("/bin/sh")
+        let out = hc::fake::command("/bin/sh")
             .arg("-c")
             .arg(PROGRAM_LOOK)
             .arg("sh")

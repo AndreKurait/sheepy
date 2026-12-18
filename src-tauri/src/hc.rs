@@ -34,15 +34,63 @@ pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
-/// A program to run on this computer, with the environment Sheepy has. In
+/// Whether Sheepy may use a program it found at `path`: always. In tests,
+/// only one inside a test's own folder, so no test runs a real agent.
+pub fn program_allowed(path: &str) -> bool {
+    #[cfg(test)]
+    return fake::is_test_path(path);
+    #[cfg(not(test))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+/// A program to run on this computer, with the environment Sheepy has,
+/// ended if Sheepy stops waiting for it (a timeout, a dropped call). In
 /// tests, with only the fake home's (`fake::machine_env`), so nothing a test
 /// runs reaches the real home, shell or PATH.
+#[allow(clippy::disallowed_methods)] // The one place programs are made.
 pub fn local_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
-    #[cfg_attr(not(test), allow(unused_mut))]
-    let mut cmd = Command::new(program);
     #[cfg(test)]
-    cmd.env_clear().envs(fake::machine_env(&fake::home()));
+    let mut cmd = Command::from(fake::command(program));
+    #[cfg(not(test))]
+    let mut cmd = Command::new(program);
+    cmd.kill_on_drop(true);
     cmd
+}
+
+/// herdr-core (`bin()`), to run. Its stand-in in tests makes its own
+/// environment (see `fake`).
+#[allow(clippy::disallowed_methods)]
+pub fn core_command() -> Command {
+    Command::new(bin())
+}
+
+/// A new folder in the temporary folder, `<prefix>-<random>`, that only this
+/// user can enter (0700): made new, never one that was there, as `mkdtemp`
+/// does, so no other call or program shares it. The caller removes it.
+pub fn private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
+    use std::hash::BuildHasher;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const TRIES: usize = 100;
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let base = std::env::temp_dir();
+    for _ in 0..TRIES {
+        // RandomState's keys are random, and differ for each one made.
+        let name = std::collections::hash_map::RandomState::new()
+            .hash_one((std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
+        let path = base.join(format!("{prefix}-{name:016x}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            made => return made.map(|()| path),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no new folder name in {}", base.display()),
+    ))
 }
 
 /// The test harness: a fake home and a herdr-core stand-in (see its docs).
@@ -95,6 +143,34 @@ impl CoreError {
         })
     }
 
+    /// The exit code herdr-core gives with an error of `kind`
+    /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; any other
+    /// kind, unreachable, spawn_failed, internal and live (`rm` of a
+    /// terminal still running, api.rs `terminal_rm`) among them: 1).
+    pub fn exit_code_of(kind: &str) -> i32 {
+        match kind {
+            "usage" => 2,
+            "not_found" => 3,
+            "machine_unknown" => 4,
+            "unavailable" => 5,
+            "invalid_params" => 6,
+            "needs_target" => 7,
+            "config" => 8,
+            "blocked" => 9,
+            "status_mismatch" => 10,
+            "finished" => 11,
+            "cancelled" => 130,
+            _ => 1,
+        }
+    }
+
+    /// Whether herdr-core, exiting with `code`, printed it: the code is
+    /// the one it gives for the error's kind. A program that `exec` ran
+    /// may print the same shape, with its own code.
+    pub fn is_herdr_cores(&self, code: i32) -> bool {
+        CoreError::exit_code_of(&self.kind) == code
+    }
+
     /// In plain words for the person: what happened, then what to do.
     pub fn words(&self) -> String {
         if self.hint.is_empty() {
@@ -107,7 +183,7 @@ impl CoreError {
 
 /// Runs herdr-core with `args`; what it printed.
 pub async fn run(args: &[&str]) -> Result<Out, String> {
-    let out = Command::new(bin())
+    let out = core_command()
         .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true)
@@ -126,11 +202,7 @@ pub async fn exec(on: Option<&str>, argv: &[String], timeout: u64) -> Result<Out
     match on {
         None => {
             let (prog, rest) = argv.split_first().ok_or("nothing to run")?;
-            let child = local_command(prog)
-                .args(rest)
-                .stdin(Stdio::null())
-                .kill_on_drop(true)
-                .output();
+            let child = local_command(prog).args(rest).stdin(Stdio::null()).output();
             let out = tokio::time::timeout(std::time::Duration::from_secs(timeout), child)
                 .await
                 .map_err(|_| format!("{prog} took longer than {timeout}s"))?
@@ -194,7 +266,7 @@ pub async fn exec_with_input(
     let t = timeout.to_string();
     let mut args = vec!["exec", "-i", "--on", machine, "--timeout", t.as_str(), "--"];
     args.extend(argv);
-    let mut child = Command::new(bin())
+    let mut child = core_command()
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -220,7 +292,7 @@ pub async fn exec_with_input(
     let code = out.status.code().unwrap_or(-1);
     if code != 0 {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if let Some(e) = CoreError::parse(&stderr) {
+        if let Some(e) = CoreError::parse(&stderr).filter(|e| e.is_herdr_cores(code)) {
             return Err(e.words());
         }
         // herdr-core's note when it ended the program (its cli/output.rs).
@@ -431,6 +503,14 @@ mod tests {
                 "the program's own 124"
             );
         }
+        {
+            // A program's own error in herdr-core's shape, with an exit code
+            // herdr-core wouldn't give for it (unavailable is 5): the
+            // program's.
+            let said = Answer::error(Kind::Unavailable, "the program said this", "").stderr;
+            let _herdr = fake::Herdr::answering(&Exec::exited(3, "", &said).raw());
+            assert_eq!(exec_with_input("vps", &["x"], b"x", 3).await, Ok(3));
+        }
     }
 
     #[test]
@@ -461,7 +541,7 @@ mod tests {
     /// only waiting to be reaped, within 5 s.
     async fn ends(pid: &str) -> bool {
         for _ in 0..50 {
-            let ps = std::process::Command::new("ps")
+            let ps = fake::command("ps")
                 .args(["-o", "stat=", "-p", pid])
                 .output()
                 .unwrap();
@@ -474,14 +554,16 @@ mod tests {
         false
     }
 
-    /// Reads the pid a script left in `file`, once it's there.
+    /// Reads the pid a script left in `file`, once it's there (within 10 s,
+    /// else the test fails rather than waiting forever).
     async fn pid_in(file: &std::path::Path) -> String {
-        loop {
+        for _ in 0..500 {
             if let Ok(pid) = std::fs::read_to_string(file) {
                 return pid.trim().to_string();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+        panic!("no pid in {} after 10 s", file.display())
     }
 
     /// A call Sheepy stops waiting for ends its process, here or through
@@ -501,6 +583,22 @@ mod tests {
         assert!(
             ends(&pid_in(&home.join("pid")).await).await,
             "the local one"
+        );
+        // Any other program run here (an installer, `ssh -G`) as well.
+        let given_up = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            local_command("sh")
+                .args([
+                    "-c",
+                    r#"echo $$ > "$HOME/other.part"; mv "$HOME/other.part" "$HOME/other"; exec sleep 30"#,
+                ])
+                .output(),
+        )
+        .await;
+        assert!(given_up.is_err(), "{given_up:?}");
+        assert!(
+            ends(&pid_in(&home.join("other")).await).await,
+            "another program here"
         );
 
         let herdr = fake::Herdr::new(

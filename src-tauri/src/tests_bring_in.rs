@@ -157,10 +157,10 @@ struct Outside(std::process::Child);
 
 impl Outside {
     fn start(home: &Path, program: &Path, args: &[&str]) -> Outside {
-        let child = std::process::Command::new(program)
+        // In `home`'s environment, which may be a machine's, not this thread's.
+        let child = fake::command(program)
             .args(args)
             .current_dir(home.join("w"))
-            .env_clear()
             .envs(fake::machine_env(home))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -819,6 +819,10 @@ async fn an_agent_in_a_terminal_goes_on_in_the_chat() {
         assert!(run.iter().any(|a| a == label), "{label}: {run:?}");
     }
     assert_eq!(state_of(&home, &key_of(run))["state"], "idle");
+    // Gone, which herdr-core's rm refuses while the program runs: the agent
+    // there was stopped, not passed over.
+    let t1 = hc::run(&["get", "t1", "--json"]).await.unwrap();
+    assert_eq!((t1.code, t1.stdout.as_str()), (3, ""));
 }
 
 /// The chat can't start (the agent quits as it starts there): the
