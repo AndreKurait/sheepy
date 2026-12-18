@@ -317,10 +317,17 @@ const TEST_FOLDER: &str = "sheepy-test";
 
 /// Whether `path` is inside a test's own folder (a fake home, a stand-in's,
 /// a `Folder`). In tests, a program found anywhere else counts as not
-/// found, so no test runs a real `claude` or `codex`.
+/// found, so no test runs a real `claude` or `codex`. Judged by where the
+/// path really leads, `..` and links followed: a link in the harness bin to
+/// a system tool isn't one, nor is a path that isn't there.
 pub fn is_test_path(path: &str) -> bool {
-    Path::new(path)
-        .strip_prefix(std::env::temp_dir())
+    let (Ok(path), Ok(temp)) = (
+        std::fs::canonicalize(path),
+        std::fs::canonicalize(std::env::temp_dir()),
+    ) else {
+        return false;
+    };
+    path.strip_prefix(temp)
         .ok()
         .and_then(|rest| rest.components().next())
         .and_then(|first| first.as_os_str().to_str())
@@ -1011,6 +1018,19 @@ mod tests {
         assert_eq!(bin(), PathBuf::from(NO_HERDR));
     }
 
+    /// A test's own folder is one by where it really is: a path that climbs
+    /// out of one (`..`) isn't, nor is one that isn't there.
+    #[test]
+    fn a_test_path_is_one_where_it_really_is() {
+        let dir = Folder::new();
+        let program = dir.join("codex");
+        write_program(&program, "#!/bin/sh\n");
+        assert!(is_test_path(program.to_str().unwrap()));
+        let out = dir.join("../../bin/sh");
+        assert!(!is_test_path(out.to_str().unwrap()), "{}", out.display());
+        assert!(!is_test_path(dir.join("not-there").to_str().unwrap()));
+    }
+
     #[test]
     fn without_a_home_there_is_none_to_reach() {
         assert_eq!(home(), PathBuf::from(NO_HOME));
@@ -1043,13 +1063,10 @@ mod tests {
         let home = Home::new();
         let herdr = Herdr::machine("");
         for h in [home.path().to_path_buf(), herdr.home()] {
+            assert!(is_test_path(h.to_str().unwrap()), "{}", h.display());
             let [.., (_, path), _] = machine_env(&h);
             for dir in std::env::split_paths(&path) {
-                assert!(
-                    is_test_path(dir.to_str().unwrap()),
-                    "{} on PATH",
-                    dir.display()
-                );
+                assert!(dir.starts_with(&h), "{} on PATH", dir.display());
             }
         }
         let found = crate::hc::sh(None, "command -v sh; command -v ls", &[], 5)
