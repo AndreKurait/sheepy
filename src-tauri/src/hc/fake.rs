@@ -429,7 +429,9 @@ impl Herdr {
     /// A stand-in that runs `script` (sh, the call's arguments as `$@`).
     pub fn new(script: &str) -> Herdr {
         let folder = Folder::new();
-        std::fs::create_dir(folder.join("calls")).unwrap();
+        for part in ["calls", "stdin", "work"] {
+            std::fs::create_dir(folder.join(part)).unwrap();
+        }
         make_home(&folder.join("home"));
         let program = folder.join("herdr-core");
         write_program(&program, &format!("{}{script}\n", preamble(&folder)));
@@ -481,10 +483,10 @@ impl Herdr {
   command -v -- "$1" > /dev/null 2>&1 || {{ {missing}; }}
   [ "$reads" = 1 ] || exec < /dev/null
   [ "$json" = 1 ] || {{ "$@"; exit; }}
-  (exec "$@" > "$c/out" 2> "$c/err") 2> /dev/null; s=$?
+  (exec "$@" > "$w/out" 2> "$w/err") 2> /dev/null; s=$?
   code=$s; signal=null
   if [ $s -gt 128 ] && [ $s -le 192 ]; then code=null; signal=$((s - 128)); fi
-  printf '{{"code":%s,"ms":{ms},"signal":%s,"stderr":"%s","stdout":"%s","timed_out":false,"truncated":false}}\n' "$code" "$signal" "$(base64 < "$c/err" | tr -d '\n')" "$(base64 < "$c/out" | tr -d '\n')"
+  printf '{{"code":%s,"ms":{ms},"signal":%s,"stderr":"%s","stdout":"%s","timed_out":false,"truncated":false}}\n' "$code" "$signal" "$(base64 < "$w/err" | tr -d '\n')" "$(base64 < "$w/out" | tr -d '\n')"
   exit 0
 fi
 {others}"#,
@@ -518,10 +520,10 @@ fi
         numbered.sort();
         numbered
             .into_iter()
-            .map(|(n, call)| {
-                let argv = std::fs::read(call.join("argv"))
-                    .unwrap_or_else(|_| panic!("call {n} is still being recorded"));
-                let argv = String::from_utf8(argv).expect("arguments are text");
+            .map(|(_, call)| {
+                // Each is linked into place whole: never half of one.
+                let argv =
+                    String::from_utf8(std::fs::read(call).unwrap()).expect("arguments are text");
                 argv.split_terminator('\0').map(String::from).collect()
             })
             .collect()
@@ -530,7 +532,7 @@ fi
     /// What call `i` (from 0, as in `calls`) read from its stdin, when it was
     /// an `exec -i`.
     pub fn stdin(&self, i: usize) -> Option<Vec<u8>> {
-        std::fs::read(self.dir().join(format!("calls/{i}/stdin"))).ok()
+        std::fs::read(self.dir().join(format!("stdin/{i}"))).ok()
     }
 }
 
@@ -568,13 +570,13 @@ d={d}
 if [ "${{HERDR_STAND_IN:-}}" != "$d" ]; then
   exec /usr/bin/env -i HERDR_STAND_IN="$d" {env} /bin/sh "$0" "$@"
 fi
-n=0
-until mkdir "$d/calls/$n" 2>/dev/null; do
-  [ -d "$d/calls" ] && [ "$n" -lt 100000 ] || {{ echo "herdr-core stand-in: can't note the call in $d" >&2; exit 127; }}
+w=$(mktemp -d "$d/work/call.XXXXXX") || {{ echo "herdr-core stand-in: no room in $d" >&2; exit 127; }}
+for a in "$@"; do printf '%s\0' "$a"; done > "$w/argv" || exit 127
+n=$(ls "$d/calls" | wc -l); n=$((n))
+until ln "$w/argv" "$d/calls/$n" 2>/dev/null; do
+  [ "$n" -lt 100000 ] || {{ echo "herdr-core stand-in: can't note the call in $d" >&2; exit 127; }}
   n=$((n + 1))
 done
-c="$d/calls/$n"
-for a in "$@"; do printf '%s\0' "$a"; done > "$c/argv.part" && mv "$c/argv.part" "$c/argv"
 reads=0
 if [ "${{1:-}}" = exec ]; then
   for a in "$@"; do
@@ -582,9 +584,10 @@ if [ "${{1:-}}" = exec ]; then
   done
 fi
 if [ "$reads" = 1 ]; then
-  head -c {over} > "$c/stdin"
-  if [ "$(($(wc -c < "$c/stdin")))" -gt {most} ]; then {too_much}; fi
-  exec < "$c/stdin"
+  head -c {over} > "$w/stdin"
+  mv "$w/stdin" "$d/stdin/$n"
+  if [ "$(($(wc -c < "$d/stdin/$n")))" -gt {most} ]; then {too_much}; fi
+  exec < "$d/stdin/$n"
 fi
 "#
     )
@@ -1227,6 +1230,42 @@ mod tests {
         assert_eq!((other.code, other.stderr), (2, usage.stderr));
         assert_eq!(herdr.calls().len(), 6);
         assert_eq!(herdr.stdin(1).as_deref(), Some(&b"in"[..]));
+    }
+
+    /// A call cut short (Sheepy gave up on it) is noted whole or not at
+    /// all: `calls()` never finds half of one.
+    #[tokio::test]
+    async fn a_call_cut_short_is_noted_whole_or_not_at_all() {
+        let herdr = Herdr::new("true");
+        let mut finished = 0;
+        for i in 0..300u64 {
+            let wait = std::time::Duration::from_micros(500 + (i % 10) * 500);
+            if tokio::time::timeout(wait, crate::hc::run(&["ls", "x y"]))
+                .await
+                .is_ok()
+            {
+                finished += 1;
+            }
+        }
+        let calls = herdr.calls();
+        assert!(calls.len() >= finished, "{} < {finished}", calls.len());
+        assert!(calls.iter().all(|c| c == &["ls", "x y"]), "{calls:?}");
+    }
+
+    /// Calls are numbered in the order they came, and a long run of them
+    /// stays quick (each call finds its number from the count so far).
+    #[test]
+    fn many_calls_are_kept_in_order() {
+        let herdr = Herdr::new("true");
+        let started = std::time::Instant::now();
+        for i in 0..400 {
+            assert_eq!(herdr_core(&[&i.to_string()], b"").0, 0);
+        }
+        let took = started.elapsed();
+        let calls = herdr.calls();
+        let want: Vec<Vec<String>> = (0..400).map(|i| vec![i.to_string()]).collect();
+        assert_eq!(calls, want);
+        assert!(took < std::time::Duration::from_secs(30), "{took:?}");
     }
 
     #[test]
