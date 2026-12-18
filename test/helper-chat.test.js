@@ -707,6 +707,19 @@ test("the helper's usage, when it's started without what it needs", (t) => {
   assert.equal(done.stderr, "usage: sheepy_agent.py <dir> claude|codex <cwd> <program> [--resume id [--fork 1 [--fork-at p]]] [--model m] [--effort e] [--name n]\n");
 });
 
+test("a session folder that's missing: exited at once, saying the folder isn't there (not that the agent isn't installed)", async (t) => {
+  for (const agent of ["claude", "codex"]) {
+    const root = mkdtempSync(join(tmpdir(), "sheepy-chat-gone-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const gone = join(root, "gone");
+    const s = chat(t, agent, {}, { cwd: gone });
+    assert.equal(await within(s.exited, EXIT_LIMIT, "the helper's exit"), 1);
+    const why = `there's no folder ${gone}`;
+    assert.deepEqual(s.events("error"), [{ t: "error", text: why }], agent);
+    assert.deepEqual(pick(s.state(), ["state", "error"]), { state: "exited", error: why }, agent);
+  }
+});
+
 test("a session folder that isn't a folder: exited at once, saying why", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "sheepy-chat-file-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

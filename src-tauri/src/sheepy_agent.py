@@ -1236,8 +1236,12 @@ def main(argv):
                                                           opts["--resume"], opts["--model"], opts["--effort"], opts["--name"],
                                                           fork=fork, fork_at=opts["--fork-at"] if fork else None)
     except FileNotFoundError:
-        h.emit("error", text="%s isn't installed there (%s)" % (agent, program))
-        h.exited(error="%s isn't installed there (%s)" % (agent, program))
+        # Starting it says this for a missing folder as for a missing program.
+        where = os.path.expanduser(cwd)
+        why = ("there's no folder %s" % where if not os.path.exists(where)
+               else "%s isn't installed there (%s)" % (agent, program))
+        h.emit("error", text=why)
+        h.exited(error=why)
         return 1
     except Exception as e:
         # Whatever it was, Sheepy hears of it now, not after its wait.
