@@ -33,14 +33,17 @@ test("CI runs every suite and holds what they cover to a floor: types, logic, wi
   // The screen tests, then scripts/coverage.mjs, which runs the logic tests (test/*.test.js) and checks the floors.
   assert.equal(scripts.coverage, "vitest run --coverage && node scripts/coverage.mjs");
   assert.ok(window.indexOf("python3-coverage") >= 0 && window.indexOf("python3-coverage") < window.indexOf("run: npm run coverage"), "the helper's Python is measured too");
+  // Pinned: coverage.py's settings (exclude_lines, include_namespace_packages) behave as tested on this version.
+  assert.match(window, /install -y --no-install-recommends python3-coverage=7\.13\.5\+dfsg1-0ubuntu1\n/);
   const rust = job(ci, "rust");
   for (const step of ["cargo fmt --check", "cargo clippy --all-targets --locked -- -D warnings"]) assert.ok(rust.includes(`run: ${step}`), step);
   assert.match(rust, /components: .*llvm-tools-preview/);
-  assert.match(rust, /tool: cargo-llvm-cov/);
+  // Pinned, so a new release can't drop the flag's name below or change llvm-cov's default filter.
+  assert.match(rust, /tool: cargo-llvm-cov@0\.9\.4\n/);
   // The tests run once, measured, and the floor is checked on the lcov they write (production lines only).
-  // --disable-default-ignore-filename-regex: llvm-cov would otherwise drop files in tests/, examples/ or
+  // --no-default-ignore-filename-regex: llvm-cov would otherwise drop files in tests/, examples/ or
   // benches/ folders and files named tests.rs or *_tests.rs; rust-coverage.mjs keeps src-tauri/src/ only.
-  const [, lcov] = rust.match(/- working-directory: src-tauri\n {8}run: cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path (\S+)\n/) ?? [];
+  const [, lcov] = rust.match(/- working-directory: src-tauri\n {8}run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path (\S+)\n/) ?? [];
   assert.ok(lcov, "the Rust tests, measured");
   assert.ok(rust.includes(`run: node scripts/rust-coverage.mjs src-tauri/${lcov}`), "the Rust floor, on that lcov");
   assert.ok(rust.indexOf("rust-coverage.mjs") > rust.indexOf("cargo llvm-cov"));

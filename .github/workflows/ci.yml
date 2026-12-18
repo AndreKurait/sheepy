@@ -28,9 +28,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       # coverage.py, to measure the helper's Python as the logic tests run it.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-coverage
-      # The screen and logic tests, and the share of lines of src/ and of the
-      # helper's Python they run, held to their floors.
+      # Pinned to the version scripts/coverage.mjs's settings are tested on.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-coverage=7.13.5+dfsg1-0ubuntu1
+      # The screen and logic tests, and the share of lines of the window's
+      # code and of the helper's Python they run, held to their floors.
       - run: npm run coverage
       - run: npm run build
   # On Linux: the Rust side doesn't need a Mac to be checked, and Linux
@@ -51,9 +52,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy, llvm-tools-preview
+      # Pinned, so a new release can't rename the flag the measured tests
+      # use or change llvm-cov's default file filter.
       - uses: taiki-e/install-action@v2
         with:
-          tool: cargo-llvm-cov
+          tool: cargo-llvm-cov@0.9.4
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -67,5 +70,5 @@ jobs:
       # folders and files named tests.rs or *_tests.rs; the flag keeps them,
       # and the next step counts only files under src-tauri/src/.
       - working-directory: src-tauri
-        run: cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path target/rust.lcov
+        run: cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov
       - run: node scripts/rust-coverage.mjs src-tauri/target/rust.lcov

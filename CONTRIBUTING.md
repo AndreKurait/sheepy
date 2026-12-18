@@ -47,35 +47,57 @@ CI (`.github/workflows/ci.yml`) runs all of it on every pull request and
 push to `main`; a failure blocks the merge.
 
 CI also holds each part to at least 90% of its lines run by the tests, and
-fails below it: the window (`src/`), the helper's Python (every `.py`
-file under `src-tauri/src`) and the Rust side (`src-tauri/src/`). Every
-file counts, so a file no test loads counts as 0%. Check a change's tests
-with:
+fails below it. The three parts are:
+
+- the window: every JS or TS file in the repository, except those in
+  `test/`, `ui-test/`, `scripts/`, `src-tauri/`, `node_modules/` and build
+  output, and the build's config (`scripts/window-files.mjs`);
+- the helper's Python: every `.py` file under `src-tauri/src`;
+- the Rust side: every `.rs` file under `src-tauri/src`, except test-only
+  ones (a file its parent declares under `#[cfg(test)]`).
+
+Every file counts, so a file no test loads counts as 0%. Check a change's
+tests with:
 
 ```sh
-npm run coverage   # the screen and logic tests, then the share of lines of src/ and of the helper's Python they run
-cd src-tauri && cargo llvm-cov --locked --disable-default-ignore-filename-regex --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
+npm run coverage   # the screen and logic tests, then the share of lines of the window's code and of the helper's Python they run
+cd src-tauri && cargo llvm-cov --locked --no-default-ignore-filename-regex --lcov --output-path target/rust.lcov && cd .. && node scripts/rust-coverage.mjs src-tauri/target/rust.lcov
 ```
 
 The floors are in `scripts/coverage.mjs`. The helper's Python is measured
-when `python3 -m coverage` is there (`pip install coverage`). The Rust side
-needs cargo-llvm-cov (`cargo install cargo-llvm-cov`), and counts only
-production lines: those in `#[cfg(test)]` modules are left out
-(`scripts/rust-coverage.mjs`). Test what changed, so the share doesn't drop.
+when `python3 -m coverage` is there (`pip install coverage==7.13.5`, the
+version CI uses). coverage.py's own exclusions, such as `# pragma: no
+cover`, are switched off, so every line counts. The Rust side needs
+cargo-llvm-cov (`cargo install cargo-llvm-cov@0.9.4`), and counts only
+production lines: those in inline `#[cfg(test)]` modules are left out. A
+`.rs` file the measured build didn't compile, such as one under
+`#![cfg(target_os = "macos")]`, counts as 0 of its lines of code, and the
+script names it. Test what changed, so the share doesn't drop.
 
 Code that hides from the measurement fails the check, naming its file and
 line:
 
-- a coverage-ignore comment (`v8 ignore`, `c8 ignore`, `istanbul ignore`,
-  `# pragma: no cover`) or `coverage(off)`;
-- production Rust under a `#[cfg(...)]` that CI's Linux debug build doesn't
-  compile, such as `target_os = "macos"`, `windows` or
-  `not(debug_assertions)` (`test`, `not(test)` and `debug_assertions` are
-  fine; a `cfg!(...)` expression is too, since both branches compile). Such
-  code needs a coverage job that compiles it;
-- `#[path]` on a Rust module, and a `#[cfg(test)] mod name;` inside an
-  inline module or a function: the script finds a test-only module's file
-  by its name.
+- in the window, a coverage-ignore hint (`v8 ignore`, `c8 ignore`,
+  `istanbul ignore`, `node:coverage ignore`), even one split over lines.
+  A comment that only mentions one fails too: reword it, e.g. `v8-ignore`;
+- in the window, `import.meta.vitest`, `_ts_decorate` and vite's generated
+  `__vite_ssr_` and `__vite__cjsImport` names, whose code vitest's coverage
+  skips;
+- in Rust, `coverage(off)`, and production code under a `cfg` that CI's
+  build (Linux, debug, with and without `test`) doesn't compile, such as
+  `target_os = "macos"`, `windows`, `not(debug_assertions)` or
+  `feature = "..."`. `unix`, `target_os = "linux"`, `test`, `not(test)`
+  and `debug_assertions` are fine, and so are `any`, `all` and `not` of
+  them. A `cfg!(...)` expression is fine too, since both branches
+  compile. Code that CI can't compile needs a coverage job that compiles
+  it;
+- in Rust, a `path` attribute on a module (also inside `cfg_attr`): the
+  script finds a test-only module's file by its name.
+
+A known limit: a macro that builds the `cfg` attribute (such as
+`#[$name(target_os = "macos")]` with `cfg` passed in) isn't seen by the
+inline scan. Such code is rare and shows in the diff, and a whole file it
+leaves out still counts as 0.
 
 ## Pull requests
 
