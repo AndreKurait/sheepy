@@ -39,6 +39,12 @@ once_per_run = functools.lru_cache(maxsize=None)
 # environment can as well put their own ps and lsof first on PATH, and a log
 # still has to be a rollout file under ~/.codex/sessions (is_log).
 PROC = os.environ.get("SHEEPY_PROC", "/proc")
+# Where Codex 0.157 and later keep a lock for each session being written:
+# <id>.lock, taken in the process that runs the session as it's created or
+# resumed, before its first write, and held while it runs
+# (codex-rs/rollout/src/writer_lock.rs:20, 46-97; thread-store/src/local/
+# live_writer.rs:74-75, 98, 169-172). A process that only reads a log never takes it.
+LOCKS = os.path.expanduser("~/.codex/thread-writer-locks")
 # How long lsof may take for every Codex process at once. When it takes longer,
 # what they have open can't be read (not "nothing"). Sheepy waits 30 s for all of
 # discovery (src-tauri/src/logs.rs:99).
@@ -46,8 +52,9 @@ LSOF_LIMIT = 5
 # A new session's log begins as its thread does, while the terminal program
 # starts (codex-rs/rollout/src/recorder.rs:933-941), and long before its first
 # write: one begun more than this many seconds after a Codex process started is
-# another's. Its cost: a Codex whose sign-in or folder-trust screen (shown
-# before the thread starts, tui/src/lib.rs:1472, 2043) waits longer has none.
+# another's. Its cost: a Codex whose sign-in, folder-trust or model-migration
+# screen (shown before the thread starts: tui/src/lib.rs:1472, 2043;
+# startup.rs:665, 803) waits longer has none.
 NEW_SESSION_START = 30
 # Codex's options that take a value: codex-rs/utils/cli/src/shared_options.rs,
 # config_override.rs:26-33, tui/src/cli.rs:87, cli/src/main.rs:345, 956-970.
@@ -65,9 +72,9 @@ RESUMABLE_SOURCES = (None, "cli", "vscode")
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
 # column with the rest as its heading).
-def run(*a, limit=10):
+def run(*a, limit=10, env=None):
     try:
-        return subprocess.run(a, capture_output=True, text=True, timeout=limit).stdout
+        return subprocess.run(a, capture_output=True, text=True, timeout=limit, env=env).stdout
     except Exception:
         return ""
 
@@ -83,20 +90,6 @@ def tree(root):
         q = [k for p in q for k in kids.get(p, [])]
         out += q
     return out
-
-
-def seconds(etime):
-    # ps's elapsed time: [[dd-]hh:]mm:ss
-    e = etime.strip()
-    days = 0
-    if "-" in e:
-        d, e = e.split("-", 1)
-        days = int(d)
-    parts = [int(x) for x in e.split(":")]
-    while len(parts) < 3:
-        parts.insert(0, 0)
-    h, m, s = parts
-    return days * 86400 + h * 3600 + m * 60 + s
 
 
 @once_per_run
@@ -159,12 +152,14 @@ def held_log(pid, words):
     session begun in its folder since it started (a `/new` too). With two
     sessions' logs that count, which is this one's can't be told from them."""
     named = named_sessions(words) or set()
-    start, cwd = started_at(pid), cwd_of(pid)
+    start, folder, locks = started_at(pid), session_folder(pid), locks_held(pid)
     sessions = {}
     for path in open_logs(pid) or []:
         meta = meta_of(path) or {}
         session = session_id(meta.get("id"))
-        if session in named or begun_here(meta, start, cwd):
+        if locks is not None and session not in locks:
+            continue  # only being read
+        if session in named or begun_here(meta, start, folder):
             sessions.setdefault(session, []).append(path)
     return newest(sessions.popitem()[1]) if len(sessions) == 1 else None
 
@@ -237,7 +232,8 @@ def lsof_codex():
             fd = value
         elif kind == "n" and pid in shown:
             if fd == "cwd":
-                shown[pid] = (os.path.realpath(value), shown[pid][1])
+                # Not one it can't read: "/proc/<pid>/cwd (readlink: Permission denied)".
+                shown[pid] = (os.path.realpath(value) if os.path.isdir(value) else None, shown[pid][1])
             else:
                 shown[pid][1].append(value)
     return shown
@@ -438,11 +434,44 @@ def log_session(path):
 
 @once_per_run
 def started_at(pid):
-    """When process `pid` started (a time.time()), or None."""
-    elapsed = run("ps", "-o", "etime=", "-p", str(pid))
-    if not elapsed.strip():
+    """When process `pid` started (a time.time(), to the second), or None: ps's
+    start time, in the C locale's words, not its age, which is older by the
+    time it's used."""
+    began = run("ps", "-o", "lstart=", "-p", str(pid), env=dict(os.environ, LC_ALL="C"))
+    try:
+        return time.mktime(time.strptime(" ".join(began.split()), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
         return None
-    return time.time() - seconds(elapsed)
+
+
+@once_per_run
+def session_folder(pid):
+    """The folder Codex process `pid` gives its sessions, or None when that
+    can't be told: the one -C (--cd) names, against the folder it runs in,
+    since Codex doesn't move there (codex-rs/utils/cli/src/shared_options.rs:70-72),
+    else that folder. With --worktree it's a new checkout, which its command
+    line doesn't name (shared_options.rs:75-76)."""
+    words = all_processes().get(pid, (0, []))[1]
+    cwd = cwd_of(pid)
+    if cwd is None or "--worktree" in words:
+        return None
+    for word, after in zip(words, words[1:] + [None]):
+        if word in ("-C", "--cd") or word.startswith("--cd="):
+            named = after if word in ("-C", "--cd") else word[len("--cd="):]
+            return os.path.realpath(os.path.join(cwd, named)) if named else None
+    return cwd
+
+
+def locks_held(pid):
+    """The ids of the sessions whose writer lock (LOCKS) process `pid` has open;
+    None when this Codex keeps no locks (before 0.157) or what `pid` has open
+    can't be read."""
+    paths = open_files(pid)
+    if paths is None or not os.path.isdir(LOCKS):
+        return None
+    locks = os.path.realpath(LOCKS)
+    return {session_id(os.path.basename(path)[:-len(".lock")]) for path in paths
+            if path.endswith(".lock") and os.path.dirname(os.path.realpath(path)) == locks} - {None}
 
 
 @once_per_run
@@ -466,7 +495,7 @@ def begun_with(pid):
     processes have open can be read, one no Codex has open has ended, and one
     another Codex has open (not the shared background server, which holds every
     terminal's) is that one's: neither is this one's."""
-    start, cwd = started_at(pid), cwd_of(pid)
+    start, folder = started_at(pid), session_folder(pid)
     if start is None:
         return None
     seen = open_files(pid) is not None
@@ -479,7 +508,7 @@ def begun_with(pid):
             continue
         meta = meta_of(path) or {}
         t = when(meta.get("timestamp"))
-        if not begun_here(meta, start, cwd) or t > start + NEW_SESSION_START:
+        if not begun_here(meta, start, folder) or t > start + NEW_SESSION_START:
             continue
         holders = log_holders().get(os.path.realpath(path), set())
         if seen and (not holders or any(not shared_server(all_processes()[h][1]) for h in holders - {pid})):
@@ -492,7 +521,7 @@ def begun_with(pid):
     gap, path, t = best
     for other, _ in other_codexes(pid):
         began = started_at(other)
-        if began is not None and abs(t - began) <= gap + CLOCK_SLACK and cwd_of(other) == cwd:
+        if began is not None and abs(t - began) <= gap + CLOCK_SLACK and session_folder(other) == folder:
             return None
     return path
 

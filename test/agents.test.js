@@ -41,23 +41,30 @@ const READS_CODEX_DATABASE = spawnSync("python3", ["-I", "-c", "import sqlite3, 
 // ps(1): the processes in procs.json beside it ({ pid, ppid, tty, comm, args,
 // etime, cwd }), in the columns asked for (-o name=), every one (-e) or one
 // (-p pid). Its columns are padded as procps pads them; a -p for a process
-// that isn't there prints nothing and fails, as ps does. Each age (etime) is
-// what it was when the machine was made (the time in `clock` beside it), and
-// grows from then as a real one does, so a slow run doesn't move a start.
+// that isn't there prints nothing and fails, as ps does. A process's start
+// (lstart) is its age (etime) before the time in `clock` beside it, which is
+// when the machine was made: however long a run takes, its start stays put.
+// Its age grows from then, as a real one does.
 const PS = `#!/usr/bin/env python3
 import json, os, sys, time
 here = os.path.dirname(sys.argv[0])
 clock = float(open(os.path.join(here, "clock")).read())
 
-def aged(etime):
+def age(etime):
     e = etime.strip()
-    if not e:
-        return e
     days = int(e.split("-")[0]) if "-" in e else 0
     parts = [int(x) for x in e.split("-")[-1].split(":")]
     while len(parts) < 3:
         parts.insert(0, 0)
-    s = days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2] + int(time.time() - clock)
+    return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+def start(etime):
+    return time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(clock - age(etime))) if etime.strip() else ""
+
+def elapsed(etime):
+    if not etime.strip():
+        return ""
+    s = age(etime) + int(time.time() - clock)
     d, s = divmod(s, 86400)
     h, s = divmod(s, 3600)
     m, s = divmod(s, 60)
@@ -75,7 +82,7 @@ for i, a in enumerate(args):
 picked = [p for p in procs if only is None or p["pid"] == only]
 for p in picked:
     cells = {"pid": "%7d" % p["pid"], "ppid": "%7d" % p["ppid"], "tty": "%-8s" % p.get("tty", "?"),
-             "comm": p["comm"], "args": p.get("args") or p["comm"], "etime": "%11s" % aged(p.get("etime", "00:01"))}
+             "comm": p["comm"], "args": p.get("args") or p["comm"], "lstart": start(p.get("etime", "00:01")), "etime": "%11s" % elapsed(p.get("etime", "00:01"))}
     print(" ".join(cells[c] for c in cols))
 sys.exit(0 if picked else 1)
 `;
@@ -585,6 +592,7 @@ test("locate: the log the outermost Codex has open is its own, whatever its comm
     ["resume Checkout timeout fix", { holds: ["a", "notes"], outside: true }, "a", "its log and a file beside Codex's logs that isn't one: its own"],
     ["resume Review", { holds: ["b", "h"], fresh: ["b", "h"] }, null, "two sessions' logs: as by its command line, none"],
     [`resume ${ID.b}`, { holds: ["b", "h"] }, "b", "two sessions' logs: as by its command line, the id's"],
+    [`resume ${ID.a}`, { holds: ["a", "a_"], edited: true }, "a_", "both of its session's logs: the one written last"],
   ];
   for (const via of ["proc", "lsof"]) {
     for (const [args, options, want, note] of cases) {
@@ -665,17 +673,27 @@ const sheepyChat = (cwd, server = "/opt/homebrew/bin/codex app-server") => [
 /** A new terminal Codex (5000003, under shell 5000001), run for 5 minutes in ~/shop, beside
  * `others(project)`, with `logs`: [key, seconds after it began, source, thread source]. `seen`:
  * what Codex processes have open can be read ("proc", or "lsof" on a machine without /proc), and
- * `holds` { pid: [keys] } is what they have; else it can't be. */
-function newCodex(t, { args = "", logs = [], others = () => [], seen = null, holds = {} } = {}) {
+ * `holds` { pid: [keys] } is what they have; else it can't be. `locks`: Codex keeps writer locks
+ * (0.157 and later), for the sessions with these keys; `lock:<key>` in `holds` is one open.
+ * `at`: the folder the Codex runs in, and `logFolder` the one its logs name, each "shop", "home"
+ * (the machine's root) or "link" (a link to ~/shop, as macOS's /tmp is to /private/tmp). */
+function newCodex(t, { args = "", logs = [], others = () => [], seen = null, holds = {}, locks = null, at = "shop", logFolder = "shop" } = {}) {
   const began = Date.now() - 300 * SECOND;
   const m = machine(t);
   const project = join(m.root, "shop");
   mkdirSync(project);
-  const procs = [...codexUnder(5000001, 5000003, args, { etime: "05:00", cwd: project }), ...others(project)];
+  symlinkSync(project, join(m.root, "link"));
+  const folders = { shop: project, home: m.root, link: join(m.root, "link") };
+  const procs = [...codexUnder(5000001, 5000003, typeof args === "function" ? args(project) : args, { etime: "05:00", cwd: folders[at] }),
+    ...others(project)];
   const paths = {};
   for (const [key, after, source = "cli", threadSource] of logs) {
     paths[key] = m.write(`.codex/sessions/2026/12/18/rollout-2026-12-18T10-00-00-${ID[key]}.jsonl`,
-      lines(sessionMeta(ID[key], project, iso(began + after * SECOND), source, threadSource)));
+      lines(sessionMeta(ID[key], folders[logFolder], iso(began + after * SECOND), source, threadSource)));
+  }
+  if (locks) {
+    mkdirSync(join(m.home, ".codex/thread-writer-locks"), { recursive: true });
+    for (const key of locks) paths[`lock:${key}`] = m.write(`.codex/thread-writer-locks/${ID[key]}.lock`, "");
   }
   if (seen === "lsof") m.noProc();
   const held = { 5000003: [], ...holds };
@@ -687,6 +705,69 @@ function newCodex(t, { args = "", logs = [], others = () => [], seen = null, hol
   writeFileSync(join(m.bin, "procs.json"), JSON.stringify(procs));
   return { m, paths, project };
 }
+
+test("locate: where Codex keeps writer locks, an open log is a Codex's own only with its session's lock", (t) => {
+  // A terminal Codex's picker (`/resume` before its first message) reads other sessions' logs
+  // (codex-rs/rollout/src/recorder.rs:404-437); the process that writes a session holds its
+  // lock, ~/.codex/thread-writer-locks/<id>.lock (rollout/src/writer_lock.rs:46-97).
+  const sibling = (cwd) => codexUnder(5000011, 5000013, "", { tty: "ttys004", etime: "04:00", cwd });
+  const cases = [
+    [{ logs: [["y", 60]], locks: ["y"], holds: { 5000003: ["y"] } }, null,
+      "the picker reading a sibling's log begun in its folder 60 s after it; the sibling has quit"],
+    [{ logs: [["y", 60]], locks: ["y"], others: sibling, holds: { 5000003: ["y"], 5000013: ["y", "lock:y"] } }, null,
+      "the same, the sibling still running it"],
+    [{ logs: [["a", 3]], locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log and lock"],
+    [{ logs: [["y", 400]], locks: ["y"], holds: { 5000003: ["y", "lock:y"] } }, "y", "after a /new: that session's log and lock"],
+  ];
+  for (const seen of ["proc", "lsof"]) {
+    for (const [options, want, note] of cases) {
+      const { m, paths } = newCodex(t, { args: "--no-daemon", seen, ...options });
+      assert.deepEqual(m.run("locate", "5000001"), found(paths[want]), `${seen}: ${note}`);
+    }
+  }
+});
+
+test("locate: a Codex started with -C (--cd) gives its sessions that folder; with --worktree, which can't be told: none", (t) => {
+  // Codex doesn't move to the folder -C names; it gives it to the session (codex-rs/utils/cli/src/
+  // shared_options.rs:70-72). --worktree gives a new checkout's (shared_options.rs:75-76). Each
+  // Codex here runs in the machine's root, and its log names ~/shop.
+  const cases = [
+    [(shop) => `-C ${shop}`, {}, "a", "run from another folder, its log run by the shared server"],
+    [(shop) => `--cd=${shop}`, {}, "a", "--cd="],
+    [() => "-C shop", {}, "a", "a folder relative to the one it runs in"],
+    [(shop) => `--no-daemon -C ${shop}`, { seen: "proc", locks: ["a"], holds: { 5000003: ["a", "lock:a"] } }, "a", "its own log open in it"],
+    [(shop) => `--no-daemon -C ${shop}`, { logs: [["y", 400]], seen: "proc", locks: ["y"], holds: { 5000003: ["y", "lock:y"] } }, "y",
+      "after a /new, its log and lock open"],
+    [() => "--worktree", { at: "shop" }, null, "run in ~/shop, but its sessions are a new checkout's, which its command line doesn't name"],
+    [() => "", {}, null, "without -C, the log of a folder it doesn't run in isn't its own"],
+    [() => "", { at: "shop", logs: [["a", 0.5]], others: (shop) => codexUnder(5000011, 5000013, `-C ${shop}`, { tty: "ttys004", etime: "04:59", cwd: dirname(shop) }) },
+      null, "run in ~/shop, beside a Codex begun a second later elsewhere with -C ~/shop: either one's"],
+  ];
+  for (const [args, options, want, note] of cases) {
+    const { m, paths } = newCodex(t, { args, logs: [["a", 3]], at: "home", ...options });
+    assert.deepEqual(m.run("locate", "5000001"), found(paths[want]), note);
+  }
+});
+
+test("locate: a folder reached through a link is the folder", (t) => {
+  // macOS's /tmp is a link to /private/tmp: the folder a process runs in is the real one, and a
+  // log may name either.
+  const cases = [
+    [{ logFolder: "link" }, "the log names the link, the process runs in the folder"],
+    [{ at: "link" }, "lsof names the link, the log the folder"],
+  ];
+  for (const [options, note] of cases) {
+    const { m, paths } = newCodex(t, { logs: [["a", 3]], ...options });
+    assert.deepEqual(m.run("locate", "5000001"), found(paths.a), note);
+  }
+});
+
+test("discover: a folder lsof can't read isn't a folder", (t) => {
+  // lsof names what it can't read so: /proc/<pid>/cwd (readlink: Permission denied).
+  const m = machine(t, codexUnder(5000001, 5000003, "", { etime: "05:00", cwd: "/proc/5000003/cwd (readlink: Permission denied)" }));
+  const codex = JSON.parse(m.run("discover").out).sessions.filter((s) => s.agent === "codex");
+  assert.deepEqual(codex.map((s) => s.cwd), [null]);
+});
 
 test("locate: a new terminal Codex's log is a terminal session's: not a Sheepy chat's, a job's or one that has ended", (t) => {
   // In its own process a terminal Codex's sessions are `cli` (codex-rs/tui/src/lib.rs:713). Run by
@@ -764,6 +845,7 @@ test("locate: an id in a prompt after an option without a value isn't resumed", 
     [`--search -m o3 resume ${ID.a}`, "a", "a flag and an option with its value, then `resume <id>`"],
     [`-m o3 why does resume ${ID.b} pick`, null, "an option with its value, then a prompt"],
     [`-i shot.png resume ${ID.a}`, null, "--image takes any number of files: which word ends them can't be told"],
+    [`-c model="o3" resume ${ID.a}`, "a", "-c takes a value"],
   ];
   for (const [args, want, note] of cases) {
     const { m, logs } = resumedByLabel(t, args, { database: "none" });
@@ -804,7 +886,7 @@ test("discover: lsof is asked once a run, for every Codex, and each process's st
   assert.deepEqual(codex.filter((s) => s.log === a).length, 8, "the 8 resumed by its id have its log");
   const made = calls();
   assert.equal(made.filter((c) => c.startsWith("lsof")).length, 1, "one lsof");
-  const starts = made.filter((c) => c.startsWith("ps -o etime="));
+  const starts = made.filter((c) => c.startsWith("ps -o lstart="));
   assert.deepEqual(starts, [...new Set(starts)], "each process's start asked once");
   writeFileSync(join(m.bin, "calls.log"), "");
   writeFileSync(join(m.bin, "lsof-hangs"), "");
