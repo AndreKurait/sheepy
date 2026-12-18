@@ -12,7 +12,8 @@
 // window file missing from the report, on a Python file coverage.py didn't
 // report, on code the window's build ships that isn't counted as the
 // window's (also an inline <script> or event handler in a page it ships),
-// and on a symbolic link to code in the window's folders or src-tauri/src.
+// on a symbolic link to code in the window's folders or src-tauri/src, and
+// on code Tauri bundles into the app as a resource or sidecar.
 // The repository's files are the ones git lists (tracked, and new ones it
 // doesn't ignore), dependencies and cargo's home aside; the window's counted
 // code is its files among them.
@@ -21,7 +22,7 @@
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import astV8ToIstanbul from "ast-v8-to-istanbul";
 import { parseAstAsync } from "vitest/node";
@@ -66,10 +67,15 @@ const PYTHON_HIDING = [SOURCE_MAP];
 const EXCLUDE_NOTHING = "(?!)";
 const UNREPORTED = "coverage.py didn't measure this file (it skips names with characters such as . + # in them), so it can't be counted; rename it";
 const NOT_IN_WINDOW_REPORT = "the window's code, but in neither suite's coverage report: vitest.config.ts and scripts/coverage.mjs disagree on which files count";
-const LINKED = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+const LINKED = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file itself here";
+const LINKED_FOLDER = "a symbolic link to a folder with code in it: the coverage tools and this check don't follow links alike, so that code could ship unmeasured; put the folder itself here";
+const LINKED_LOOP = "a symbolic link that doesn't resolve (it loops back to itself), so this check can't tell what it hides: remove it, or point it at the file";
 const MAP_FILE = "a source map file: the coverage tools remap code through a map, so it could fold a file's lines into a few; remove it";
 const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
 const SHIPPED_UNLISTED = "the window's build ships this code, but git doesn't list the file (it is ignored, or in a submodule), so no report counts it: commit it, or generate it where git sees it";
+const PUBLIC_SCRIPT = "a script in public/, which the window's build ships as is and no part counts: add it as an npm dependency, or move it into src/ and test it";
+const BUNDLED = "Tauri bundles this into the app, and no part counts it: embed it with include_str! where a part counts it (the helper's Python in src-tauri/src, the window's JS or TS in its folders)";
+const UNREAD_CONFIG = "a Tauri config this check can't read, so code it bundles could ship unseen: write it as src-tauri/tauri*.conf.json";
 const SHIPPED_UNSEEN = "the window's build ships this virtual module (code a plugin makes, not a file), which neither suite's coverage can count: put the code in a JS or TS file the window imports";
 /**
  * The helper modules the bundler adds itself (vite's in its dist/node, and
@@ -85,11 +91,20 @@ const BUNDLER_MODULES = [
   "\0rolldown_dynamic_import_helper.js",
 ];
 /**
- * The ?query keys with which an imported script still ships as code: run in
- * a worker (vite's worker plugin), or handed over as a URL the app can load
- * as a script (a worklet, import()). ?raw and ?inline give it as a string.
+ * The ?query keys with which an imported script runs as code, in a worker
+ * (vite's worker plugin). ?raw and ?inline give it as a string; a ?url or
+ * new URL(..., import.meta.url) file ships as an asset, read from what the
+ * build emits.
  */
-const CODE_QUERIES = ["worker", "sharedworker", "worker_file", "url"];
+const WORKER_QUERIES = ["worker", "sharedworker", "worker_file"];
+/** The folder whose files vite copies into the app as they are (vite's publicDir). */
+const PUBLIC_FOLDER = "public";
+/** Where Tauri's config lists files it bundles into the app: resources, and sidecar programs. */
+const BUNDLE_KEYS = ["resources", "externalBin"];
+/** The Tauri configs this check reads, in src-tauri: tauri.conf.json, and the platform ones Tauri merges in (tauri.macos.conf.json...). */
+const TAURI_CONFIG = /^src-tauri\/tauri(?:\.[\w-]+)?\.conf\.json$/;
+/** Tauri configs in formats this check doesn't read. */
+const OTHER_TAURI_CONFIG = /^src-tauri\/(?:Tauri\.toml|tauri(?:\.[\w-]+)?\.conf\.json5)$/;
 /** The files a link to which could hide code from a part's tools: the window's scripts, the helper's Python, Rust. */
 const CODE_EXTENSIONS = [".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs"];
 
@@ -239,15 +254,34 @@ export function repositoryFiles(root = ROOT, env = process.env) {
 /** Whether `path` names a file a part's tools read as code. */
 const isCodeFile = (path) => CODE_EXTENSIONS.some((extension) => path.endsWith(extension));
 
-/** Whether the link at `path` is, or points to, code or a folder; one to a doc or an image hides nothing. */
-function isLinkToCode(path) {
-  const target = statSync(path, { throwIfNoEntry: false });
-  return Boolean(target?.isDirectory()) || isCodeFile(path) || isCodeFile(target ? realpathSync(path) : readlinkSync(path));
+/** Whether the folder at `path` holds code: a code file, or a link (which could lead to one), at any depth. */
+function holdsCode(path) {
+  try {
+    return readdirSync(path, { recursive: true, withFileTypes: true }).some((entry) => entry.isSymbolicLink() || (entry.isFile() && isCodeFile(entry.name)));
+  } catch {
+    return true;
+  }
 }
 
-/** "path: why" for each of `files` (relative to `root`) that is a symbolic link to code or a folder. */
+/** Why the link at `path` could hide code, or null: it is, or points to, code or a folder with code, or it loops. One to a doc or an image hides nothing. */
+function linkWhy(path) {
+  let target;
+  try {
+    target = statSync(path, { throwIfNoEntry: false });
+  } catch {
+    return LINKED_LOOP;
+  }
+  if (target?.isDirectory()) return holdsCode(path) ? LINKED_FOLDER : null;
+  return isCodeFile(path) || isCodeFile(target ? realpathSync(path) : readlinkSync(path)) ? LINKED : null;
+}
+
+/** "path: why" for each of `files` (relative to `root`) that is a symbolic link that could hide code. */
 export function symlinkProblems(root, files) {
-  return files.filter((file) => isSymlink(join(root, file)) && isLinkToCode(join(root, file))).map((file) => `${file}: ${LINKED}`);
+  return files
+    .filter((file) => isSymlink(join(root, file)))
+    .map((file) => ({ file, why: linkWhy(join(root, file)) }))
+    .filter(({ why }) => why)
+    .map(({ file, why }) => `${file}: ${why}`);
 }
 
 /** Whether `file` (relative to the repository) is in the window's folders. */
@@ -274,8 +308,9 @@ function filesUnder(folder) {
 /**
  * What the window's production build ships (vite build, nothing written):
  * every module it reads, its workers' builds too, as ids (absolute paths,
- * with any ?query, or virtual "\0..." ones), and every file it copies from
- * its public folder, as paths.
+ * with any ?query, or virtual "\0..." ones); the files of the assets it
+ * emits (?url and new URL(..., import.meta.url) ones, none inlined), as
+ * paths; and every file it copies from its public folder, as paths.
  */
 export async function buildModules(root = ROOT, configFile = join(root, "vite.config.ts")) {
   const ids = new Set();
@@ -285,6 +320,9 @@ export async function buildModules(root = ROOT, configFile = join(root, "vite.co
     buildEnd() {
       for (const id of this.getModuleIds()) ids.add(id);
     },
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) if (output.type === "asset") for (const file of output.originalFileNames) ids.add(join(root, file));
+    },
   });
   const publicFiles = {
     name: "sheepy-coverage-public",
@@ -292,20 +330,21 @@ export async function buildModules(root = ROOT, configFile = join(root, "vite.co
       if (copyPublicDir) publicFolder = publicDir;
     },
   };
-  await build({ root, configFile, logLevel: "silent", build: { write: false }, plugins: [collect(), publicFiles], worker: { plugins: () => [collect()] } });
+  await build({ root, configFile, logLevel: "silent", build: { write: false, assetsInlineLimit: 0 }, plugins: [collect(), publicFiles], worker: { plugins: () => [collect()] } });
   for (const file of filesUnder(publicFolder)) ids.add(file);
   return [...ids];
 }
 
-/** Whether a ?query import ships its file as code: a worker (?worker, ?sharedworker...) or a URL (?url, ?worker&url), not a string or inlined CSS. */
-const isCodeQuery = (query) => [...new URLSearchParams(query).keys()].some((key) => CODE_QUERIES.includes(key));
+/** Whether a ?query import runs its file as code: a worker (?worker, ?worker&url, ?sharedworker...), not a URL, a string or inlined CSS. */
+const isCodeQuery = (query) => [...new URLSearchParams(query).keys()].some((key) => WORKER_QUERIES.includes(key));
 
 /**
  * Why no coverage report counts a module the window's build ships as the
  * window's code, or null when one does or it isn't code the window owns: a
  * dependency, the bundler's helpers, the page, styles, images, or a
- * ?raw/?inline import. `windowFiles` is the window's counted files
- * (relative to `root`, the repository).
+ * ?raw/?inline import. A ?url import's file is judged as an emitted asset.
+ * `windowFiles` is the window's counted files (relative to `root`, the
+ * repository).
  */
 function uncountedWhy(id, windowFiles, root) {
   if (id.startsWith("\0")) return BUNDLER_MODULES.includes(id) ? null : SHIPPED_UNSEEN;
@@ -313,6 +352,7 @@ function uncountedWhy(id, windowFiles, root) {
   const path = relative(root, file);
   if (path.split("/").includes("node_modules") || !isScript(path)) return null;
   if ((query !== undefined && !isCodeQuery(query)) || windowFiles.has(path)) return null;
+  if (isIn(path, PUBLIC_FOLDER)) return PUBLIC_SCRIPT;
   return !path.startsWith("..") && isWindowFile(path) ? SHIPPED_UNLISTED : SHIPPED_UNCOUNTED;
 }
 
@@ -374,6 +414,55 @@ export function inlinePageCode(pages) {
   );
 }
 
+/** The 1-based line of `needle`'s first place in `text`, or 1 when it isn't there as written. */
+const lineOf = (text, needle) => text.slice(0, Math.max(text.indexOf(needle), 0)).split("\n").length;
+
+/** The paths (relative to src-tauri) a Tauri config's bundle lists under `key`: an array of paths, or an object whose keys are the paths (resources' source → target form). */
+function bundleEntries(config, key) {
+  const entries = config.bundle?.[key] ?? [];
+  return Array.isArray(entries) ? entries : Object.keys(entries);
+}
+
+/**
+ * Whether a bundle entry at `path` (absolute) ships code: a code file, a
+ * folder with code in it, a glob whose fixed folder has code in it (globs
+ * aren't expanded: it fails closed), or, for a sidecar (which Tauri finds
+ * as <path>-<target triple>), such a file that is code.
+ */
+function shipsCode(path, key) {
+  const glob = path.search(/[*?[{]/);
+  if (glob >= 0) {
+    const fixed = path.slice(0, glob);
+    return isCodeFile(path) || holdsCode(fixed.endsWith("/") ? fixed : dirname(fixed));
+  }
+  if (isCodeFile(path)) return true;
+  if (statSync(path, { throwIfNoEntry: false })?.isDirectory()) return holdsCode(path);
+  if (key !== "externalBin" || !existsSync(dirname(path))) return false;
+  return readdirSync(dirname(path)).some((name) => name.startsWith(`${basename(path)}-`) && isCodeFile(name));
+}
+
+/**
+ * "config:line: why" for each file Tauri bundles into the app that is code
+ * (bundle.resources and bundle.externalBin in every src-tauri/tauri*.conf.json
+ * among the repository's `files`, at `root`), and "config: why" for a Tauri
+ * config in a format this check doesn't read.
+ */
+export function bundledCode(root = ROOT, files = repositoryFiles(root)) {
+  const unread = files.filter((file) => OTHER_TAURI_CONFIG.test(file)).map((file) => `${file}: ${UNREAD_CONFIG}`);
+  const bundled = files
+    .filter((file) => TAURI_CONFIG.test(file))
+    .flatMap((file) => {
+      const text = readFileSync(join(root, file), "utf8");
+      const config = JSON.parse(text);
+      return BUNDLE_KEYS.flatMap((key) =>
+        bundleEntries(config, key)
+          .filter((entry) => shipsCode(join(root, "src-tauri", entry), key))
+          .map((entry) => `${file}:${lineOf(text, JSON.stringify(entry))}: bundle.${key} ${JSON.stringify(entry)}: ${BUNDLED}`),
+      );
+    });
+  return [...unread, ...bundled];
+}
+
 /** "file: why" for each of the window's `sources` (absolute) in neither suite's report (`files`, from addCoverage). */
 export function unreportedWindow(files, sources) {
   return sources.filter((file) => !files.has(file)).map((file) => `${relative(ROOT, file)}: ${NOT_IN_WINDOW_REPORT}`);
@@ -409,7 +498,8 @@ async function main() {
   const files = addCoverage(new Map(), JSON.parse(readFileSync(join(OUT, "ui/coverage-final.json"), "utf8")));
   for (const map of await logicCoverage(logic)) addCoverage(files, map);
   const listed = repositoryFiles();
-  const windowListed = listed.filter(isWindowFile);
+  // Links aside, as for the helper's Python: the link check names one that could hide code.
+  const windowListed = listed.filter((file) => isWindowFile(file) && !isSymlink(join(ROOT, file)));
   const window = windowListed.map((file) => join(ROOT, file));
   // Only the repository's window files: vitest's report also has any file its glob finds on
   // disk, such as a nested worktree's. One missing from the report fails below (unreportedWindow).
@@ -429,6 +519,7 @@ async function main() {
     ...hiddenPythonCode(pythonSources.map(textOf(realpathSync(ROOT)))),
     ...sourceMapFiles(ROOT, listed),
     ...linkedSources(ROOT, listed),
+    ...bundledCode(ROOT, listed),
   ];
   if (measuring) {
     const report = pythonReport(measuring, python);

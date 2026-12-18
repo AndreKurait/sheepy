@@ -6,8 +6,12 @@
 const EXTENSIONS = ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"];
 /** Folders that hold no source: dependencies, git's own, and build and test output. */
 const NOT_SOURCE_FOLDERS = ["node_modules", ".git", "dist", "dist-ssr", "coverage", "src-tauri/target", "src-tauri/gen"];
-/** Other folders that aren't the window: its tests, the tools, the Rust side and the GitHub workflows' scripts. */
-const NOT_WINDOW_FOLDERS = ["test", "ui-test", "scripts", "src-tauri", ".github"];
+/**
+ * Other folders that aren't the window: its tests, the tools, the Rust side,
+ * the GitHub workflows' scripts, and public/, whose files the build copies
+ * as they are (a script there fails in scripts/coverage.mjs).
+ */
+const NOT_WINDOW_FOLDERS = ["test", "ui-test", "scripts", "src-tauri", ".github", "public"];
 /** The tools' config files at the top of the repository (vite.config.ts, eslint.config.js...) end in .config. and one of these. */
 const CONFIG_EXTENSIONS = ["js", "ts", "mjs", "cjs"];
 

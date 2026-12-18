@@ -565,14 +565,22 @@ test("today's repository has no other crate and no Rust outside src-tauri/src", 
   assert.deepEqual(otherRust(ROOT), []);
 });
 
-test("a symbolic link to code under src-tauri/src fails, named: rustc follows it, so its code could ship unmeasured; one to a doc doesn't", (t) => {
-  const why = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+test("a symbolic link to code or a folder of it under src-tauri/src fails, named: rustc follows it, so its code could ship unmeasured; one to a doc doesn't", (t) => {
+  const why = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file itself here";
+  const folder = "a symbolic link to a folder with code in it: the coverage tools and this check don't follow links alike, so that code could ship unmeasured; put the folder itself here";
   const sources = { "lib.rs": rust("fn shipped() {}", "fn more() {}", "fn last() {}"), "real.rs": "fn r() {}", "mac/mod.rs": "fn m() {}" };
   const out = check(t, sources, ["lib.rs", "real.rs", "mac/mod.rs"], {
     files: { "README.md": "" },
     links: { "src-tauri/src/alias.rs": "real.rs", "src-tauri/src/plat": "mac", "src-tauri/src/README.md": "../../README.md" },
   });
-  assert.deepEqual(out.errors, [`src-tauri/src/alias.rs: ${why}`, `src-tauri/src/plat: ${why}`]);
+  assert.deepEqual(out.errors, [`src-tauri/src/alias.rs: ${why}`, `src-tauri/src/plat: ${folder}`]);
+  assert.equal(out.exitCode, 1);
+});
+
+test("a symbolic link that loops under src-tauri/src is named, not a crash", (t) => {
+  const loop = "a symbolic link that doesn't resolve (it loops back to itself), so this check can't tell what it hides: remove it, or point it at the file";
+  const out = check(t, { "lib.rs": rust("fn shipped() {}", "fn more() {}", "fn last() {}") }, ["lib.rs"], { links: { "src-tauri/src/loop.rs": "loop.rs" } });
+  assert.deepEqual(out.errors, [`src-tauri/src/loop.rs: ${loop}`]);
   assert.equal(out.exitCode, 1);
 });
 

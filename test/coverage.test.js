@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, hiddenPythonCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport,
+import { bundledCode, FLOORS, linesOf, addCoverage, windowFiles, pythonFiles, summary, logicCoverage, hiddenWindowCode, hiddenPythonCode, unreportedPython, unreportedWindow, pythonMeasuring, pythonReport,
   linkedSources, sourceMapFiles, buildModules, uncountedShipped, repositoryFiles, builtPages, inlinePageCode, shownPercent, print } from "../scripts/coverage.mjs";
 import { isWindowFile } from "../scripts/window-files.mjs";
 
@@ -122,7 +122,9 @@ test("the window's code is every JS or TS file outside the tests, the tools, the
   const notCounted = ["test/a.test.js", "ui-test/x.test.tsx", "scripts/coverage.mjs", "src-tauri/src/x.js", "dist/assets/a.js", "dist-ssr/a.js",
     "coverage/ui/a.js", "node_modules/x/a.js", "src/node_modules/x.js", ".git/hooks/a.js", "vite.config.ts", "vitest.config.ts", "src/styles.css", "README.md",
     // The review's cases: tools' config and the workflows' scripts aren't the window, so they can't lower its share.
-    "eslint.config.js", "postcss.config.cjs", "tailwind.config.mjs", "playwright.config.ts", ".github/x.js", ".github/scripts/label.js"];
+    "eslint.config.js", "postcss.config.cjs", "tailwind.config.mjs", "playwright.config.ts", ".github/x.js", ".github/scripts/label.js",
+    // The round-6 review's case: public/ is copied as it is (a script there fails instead), so a vendored library can't lower the share.
+    "public/vendor/lib.min.js"];
   assert.deepEqual(counted.filter((path) => !isWindowFile(path)), []);
   assert.deepEqual(notCounted.filter((path) => isWindowFile(path)), []);
 });
@@ -132,7 +134,7 @@ test("vitest's coverage counts the same files as isWindowFile", async () => {
   assert.deepEqual(config.test.coverage.include, ["**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts}"]);
   assert.deepEqual(config.test.coverage.exclude, [
     "node_modules/**", ".git/**", "dist/**", "dist-ssr/**", "coverage/**", "src-tauri/target/**", "src-tauri/gen/**",
-    "test/**", "ui-test/**", "scripts/**", "src-tauri/**", ".github/**", "**/node_modules/**", "*.config.{js,ts,mjs,cjs}",
+    "test/**", "ui-test/**", "scripts/**", "src-tauri/**", ".github/**", "public/**", "**/node_modules/**", "*.config.{js,ts,mjs,cjs}",
   ]);
 });
 
@@ -223,10 +225,12 @@ function repository(t, files, links = {}) {
   return root;
 }
 
-const LINKED = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file or folder itself here";
+const LINKED = "a symbolic link to code: the coverage tools and this check don't follow links alike, so the code behind it could ship unmeasured; put the file itself here";
+const LINKED_FOLDER = "a symbolic link to a folder with code in it: the coverage tools and this check don't follow links alike, so that code could ship unmeasured; put the folder itself here";
+const LINKED_LOOP = "a symbolic link that doesn't resolve (it loops back to itself), so this check can't tell what it hides: remove it, or point it at the file";
 
 test("a symbolic link to code or a folder in the window's folders or among the helper's Python fails, named; to a doc, or in dependencies and build output, it doesn't", (t) => {
-  const root = repository(t, { "src/real.js": "", "scripts/x.mjs": "", "src-tauri/src/agents.py": "", "node_modules/pkg/bin.js": "", "AGENTS.md": "", "README.md": "", "src/logo.svg": "" }, {
+  const root = repository(t, { "src/real.js": "", "scripts/x.mjs": "", "src-tauri/src/agents.py": "", "node_modules/pkg/bin.js": "", "AGENTS.md": "", "README.md": "", "src/logo.svg": "", "assets/logo.png": "", "assets/icons/a.svg": "" }, {
     "src/linked.js": "../scripts/x.mjs",
     "shared": "src",
     "src-tauri/src/helper.py": "agents.py",
@@ -240,8 +244,22 @@ test("a symbolic link to code or a folder in the window's folders or among the h
     "CLAUDE.md": "AGENTS.md",
     "docs/README.md": "../README.md",
     "src/icon.svg": "logo.svg",
+    // The round-6 review's case: a folder of images hides no code, and a folder link with code is named as one.
+    "src/img": "../assets",
   });
-  assert.deepEqual(linkedSources(root), [`shared: ${LINKED}`, `src-tauri/src/helper.py: ${LINKED}`, `src/data.json: ${LINKED}`, `src/gone.ts: ${LINKED}`, `src/linked.js: ${LINKED}`]);
+  assert.deepEqual(linkedSources(root), [
+    `shared: ${LINKED_FOLDER}`,
+    `src-tauri/src/helper.py: ${LINKED}`,
+    `src/data.json: ${LINKED}`,
+    `src/gone.ts: ${LINKED}`,
+    `src/linked.js: ${LINKED}`,
+  ]);
+});
+
+test("a symbolic link that loops is named, not a crash", (t) => {
+  // The round-6 review's case: a link left pointing at itself after a move.
+  const root = repository(t, {}, { "src/loop.ts": "loop.ts", "docs/a": "b", "docs/b": "a" });
+  assert.deepEqual(linkedSources(root), [`docs/a: ${LINKED_LOOP}`, `docs/b: ${LINKED_LOOP}`, `src/loop.ts: ${LINKED_LOOP}`]);
 });
 
 const SOURCE_MAP = "a source map comment: the coverage tools remap the file through it, so it could fold the file's lines into a few; remove it";
@@ -273,6 +291,7 @@ test("a .map file outside dependencies and build output fails, named", (t) => {
 
 const SHIPPED_UNCOUNTED = "the window's build ships this code, but it isn't counted as the window's (scripts/window-files.mjs leaves its folder out, or it is outside the repository): move it into the window's folders";
 const SHIPPED_UNLISTED = "the window's build ships this code, but git doesn't list the file (it is ignored, or in a submodule), so no report counts it: commit it, or generate it where git sees it";
+const PUBLIC_SCRIPT = "a script in public/, which the window's build ships as is and no part counts: add it as an npm dependency, or move it into src/ and test it";
 const SHIPPED_UNSEEN = "the window's build ships this virtual module (code a plugin makes, not a file), which neither suite's coverage can count: put the code in a JS or TS file the window imports";
 const INLINE_SCRIPT = "an inline <script> ships code that neither suite's coverage can count: move it into a JS or TS file and load it with <script src=...>";
 
@@ -285,18 +304,20 @@ test("a module the window's build ships that no report counts fails, named: from
     "/r/scripts/shared.mjs", "/r/src-tauri/x.js", "/r/test/fixtures/data.js", "/elsewhere/lib.js", "/r/eslint.config.js", "\0virtual:plugin-code",
     // A worker runs its file as code: one from scripts/ fails, once, by its file.
     "/r/scripts/w.js?worker", "/r/scripts/w.js", "/r/scripts/sw.js?sharedworker", "/r/scripts/u.js?worker&url",
-    // The round-5 review's cases: a ?url script can run (a worklet, import()); a window file git doesn't list isn't counted.
-    "/r/scripts/worklet.js?url", "/r/src/routeTree.gen.ts", "/r/src/vendor/lib/index.js?url",
+    // The round-5 review's cases: a window file git doesn't list isn't counted (a ?url one is judged as the asset it emits).
+    "/r/src/routeTree.gen.ts", "/r/src/vendor/lib/index.js",
+    // The round-6 review's case: a script vendored into public/.
+    "/r/public/vendor/lib.min.js",
   ];
   assert.deepEqual(uncountedShipped(ids, root, new Set(["src/main.tsx"])), [
     `../elsewhere/lib.js: ${SHIPPED_UNCOUNTED}`,
     `\\0virtual:plugin-code: ${SHIPPED_UNSEEN}`,
     `eslint.config.js: ${SHIPPED_UNCOUNTED}`,
+    `public/vendor/lib.min.js: ${PUBLIC_SCRIPT}`,
     `scripts/shared.mjs: ${SHIPPED_UNCOUNTED}`,
     `scripts/sw.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/u.js: ${SHIPPED_UNCOUNTED}`,
     `scripts/w.js: ${SHIPPED_UNCOUNTED}`,
-    `scripts/worklet.js: ${SHIPPED_UNCOUNTED}`,
     `src-tauri/x.js: ${SHIPPED_UNCOUNTED}`,
     `src/routeTree.gen.ts: ${SHIPPED_UNLISTED}`,
     `src/vendor/lib/index.js: ${SHIPPED_UNLISTED}`,
@@ -408,19 +429,71 @@ test("the window's build ships code git doesn't list, and it fails, named: a git
   assert.deepEqual(uncountedShipped(modules, root), [`src/logs/gen.ts: ${SHIPPED_UNLISTED}`, `src/vendor/lib/index.js: ${SHIPPED_UNLISTED}`]);
 });
 
-test("the window's build ships its public folder's pages and a ?url script; their code fails, named", async (t) => {
-  // The round-5 review's probes: a splash page vite copies from public/, and a worklet loaded by URL.
+test("the window's build ships its public folder's files and scripts it emits as assets; their code fails, named", async (t) => {
+  // The round-5 review's probes: a splash page vite copies from public/, and a worklet loaded by ?url.
+  // The round-6 review's: a worklet loaded by new URL(..., import.meta.url), small enough that vite would inline it, and a script vendored into public/.
   const root = repository(t, {
     "index.html": '<!doctype html><script type="module" src="/src/main.js"></script>',
-    "src/main.js": 'import worklet from "../scripts/worklet.js?url";\nimport counted from "./paint.js?url";\nCSS.paintWorklet?.addModule(worklet + counted);\n',
+    "src/main.js": [
+      'import worklet from "../scripts/worklet.js?url";',
+      'import counted from "./paint.js?url";',
+      "CSS.paintWorklet?.addModule(worklet + counted);",
+      'audioWorklet.addModule(new URL("../scripts/audio.js", import.meta.url));',
+      'audioWorklet.addModule(new URL("./tone.js", import.meta.url));',
+      'document.body.style.background = `url(${new URL("./logo.png", import.meta.url)})`;',
+    ].join("\n"),
     "src/paint.js": "registerPaint('x', class {});\n",
+    "src/tone.js": "registerProcessor('t', class {});\n",
+    "src/logo.png": "PNG",
     "scripts/worklet.js": "registerProcessor('x', class {});\n",
+    "scripts/audio.js": "registerProcessor('a', class {});\n",
     "public/splash.html": '<!doctype html>\n<script>window.SPLASH = 1;</script>\n',
     "public/favicon.svg": "<svg/>",
+    "public/vendor/lib.min.js": "var lib=1;\n",
   });
   const modules = await buildModules(root, false);
-  assert.deepEqual(uncountedShipped(modules, root), [`scripts/worklet.js: ${SHIPPED_UNCOUNTED}`]);
+  assert.deepEqual(uncountedShipped(modules, root), [`public/vendor/lib.min.js: ${PUBLIC_SCRIPT}`, `scripts/audio.js: ${SHIPPED_UNCOUNTED}`, `scripts/worklet.js: ${SHIPPED_UNCOUNTED}`]);
   assert.deepEqual(inlinePageCode(builtPages(modules, root)), [`public/splash.html:2: ${INLINE_SCRIPT}`]);
+});
+
+const BUNDLED = "Tauri bundles this into the app, and no part counts it: embed it with include_str! where a part counts it (the helper's Python in src-tauri/src, the window's JS or TS in its folders)";
+
+test("code Tauri bundles as a resource or sidecar fails, named by its config line, in every tauri*.conf.json; images, data and folders without code pass", (t) => {
+  // The round-6 review's case: a second Python helper or a webview script listed in bundle.resources ships unseen.
+  const root = repository(t, {
+    "src-tauri/tauri.conf.json": [
+      "{", //                                                      1
+      '  "bundle": {', //                                          2
+      '    "resources": [', //                                     3
+      '      "resources/helper2.py",', //                          4: code
+      '      "icons/logo.png",', //                                5
+      '      "data/",', //                                         6: a folder of data
+      '      "assets/",', //                                       7: a folder with code in it
+      '      "scripts/*"', //                                      8: a glob over code
+      "    ],", //                                                 9
+      '    "externalBin": ["binaries/helper", "binaries/tool"]', // 10: a script sidecar, then a program
+      "  }", //                                                    11
+      "}", //                                                      12
+    ].join("\n"),
+    // The macOS config, which Tauri merges in on a Mac (the release's build), with resources' source → target form.
+    "src-tauri/tauri.macos.conf.json": '{\n  "bundle": {\n    "resources": { "inject/init.js": "init.js", "notes.md": "notes.md" }\n  }\n}\n',
+    "src-tauri/tauri.dev.conf.json": '{ "build": { "devUrl": "http://localhost:1420" } }',
+    "src-tauri/resources/helper2.py": "print(1)\n", "src-tauri/icons/logo.png": "PNG", "src-tauri/data/a.json": "{}",
+    "src-tauri/assets/a.png": "PNG", "src-tauri/assets/deep/run.mjs": "x()\n", "src-tauri/scripts/a.sh": "", "src-tauri/scripts/b.ts": "",
+    "src-tauri/binaries/helper-aarch64-apple-darwin.py": "print(2)\n", "src-tauri/binaries/tool-aarch64-apple-darwin": "ELF",
+    "src-tauri/inject/init.js": "x()\n", "src-tauri/notes.md": "",
+    // A config format this check doesn't read.
+    "src-tauri/Tauri.toml": "[bundle]\n",
+  });
+  assert.deepEqual(bundledCode(root), [
+    `src-tauri/Tauri.toml: a Tauri config this check can't read, so code it bundles could ship unseen: write it as src-tauri/tauri*.conf.json`,
+    `src-tauri/tauri.conf.json:4: bundle.resources "resources/helper2.py": ${BUNDLED}`,
+    `src-tauri/tauri.conf.json:7: bundle.resources "assets/": ${BUNDLED}`,
+    `src-tauri/tauri.conf.json:8: bundle.resources "scripts/*": ${BUNDLED}`,
+    `src-tauri/tauri.conf.json:10: bundle.externalBin "binaries/helper": ${BUNDLED}`,
+    `src-tauri/tauri.macos.conf.json:3: bundle.resources "inject/init.js": ${BUNDLED}`,
+  ]);
+  assert.deepEqual(bundledCode(ROOT), [], "today's app bundles no code this way");
 });
 
 test("today's window build ships only code the window's coverage counts", async () => {
