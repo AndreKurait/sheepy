@@ -745,8 +745,6 @@ def run_codex(h, cwd, program, resume, model, effort, name=None, fork=False, for
         thread's turn it is: Codex may never say so (serverRequest/resolved).
         One it didn't tie to a turn stays answerable (an MCP server's
         question may outlive the turn). True when any went. Under asks_lock."""
-        if not ended:
-            return False
         gone = [rid for rid, (_, asked_in) in asks.items() if rid in texts and asked_in == ended]
         for rid in gone:
             del asks[rid], texts[rid]
