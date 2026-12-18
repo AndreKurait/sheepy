@@ -58,10 +58,12 @@ pub async fn read(machine: Option<&str>, agent: &str) -> Result<Value, String> {
 
 /// Writes $1 (from home) with the new text, from $2 (here) or stdin
 /// (another machine): the old file kept as <file>.sheepy-backup, its mode
-/// kept, the new one swapped in whole. GNU's stat first: its `-f` is the
-/// file system's status, which prints and fails, while the BSDs' `-c`
-/// prints nothing.
-const WRITE: &str = r#"f="$HOME/$1"; mkdir -p "$(dirname "$f")" || exit 1
+/// kept, the new one swapped in whole. A folder that can't be made is
+/// said in Sheepy's words, naming it: mkdir's own differ between systems,
+/// and some name nothing. GNU's stat first: its `-f` is the file system's
+/// status, which prints and fails, while the BSDs' `-c` prints nothing.
+const WRITE: &str = r#"f="$HOME/$1"; d=$(dirname "$f")
+mkdir -p "$d" 2>/dev/null || { echo "can't make the folder $d" >&2; exit 1; }
 [ -f "$f" ] && cp -p "$f" "$f.sheepy-backup"
 t="$f.sheepy-new"
 if [ "$#" -ge 2 ]; then printf '%s' "$2" > "$t"; else cat > "$t"; fi || exit 1
@@ -303,10 +305,12 @@ mod tests {
     async fn saving_here_where_its_folder_cant_be_made_says_why() {
         let home = fake::Home::new();
         home.write(".claude", "a file where the folder goes");
-        let err = write(None, "claude", "{}").await.unwrap_err();
-        assert!(
-            err.starts_with("couldn't save it: mkdir: ") && err.contains(".claude"),
-            "{err}"
+        assert_eq!(
+            write(None, "claude", "{}").await.unwrap_err(),
+            format!(
+                "couldn't save it: can't make the folder {}/.claude",
+                home.display()
+            )
         );
         assert_eq!(
             std::fs::read_to_string(home.join(".claude")).unwrap(),
