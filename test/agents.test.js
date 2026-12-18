@@ -219,9 +219,11 @@ test("locate: a new Codex whose prompt begins with \"resume\" isn't taken for a 
 //
 // A machine where a Codex, run for 5 minutes in ~/shop, has `args` on its command line.
 // `fresh`: the keys whose logs have been written since it started (the rest were written two
-// hours ago). `database`: Codex's ("codex"), an older Codex's without name, preview or
-// history_mode and without the partial index ("older"), one that can't be read ("unreadable"),
-// or none ("none"). A database other than "unreadable" or "none" needs withSqlite first.
+// hours ago). `database`: Codex's ("codex"); one from a Codex between migrations 0041 and
+// 0064, with names and previews but not yet the partial index, which an SQLite before 3.8 can
+// read too ("unindexed"); an older Codex's without name, preview or history_mode ("older");
+// one that can't be read ("unreadable"); or none ("none"). A database other than
+// "unreadable" or "none" needs withSqlite first.
 function resumedByLabel(t, args, { fresh = [], started = false, child = false, newer = 0, database = "codex" } = {}) {
   const began = Date.now() - 300 * SECOND;
   const m = machine(t);
@@ -271,7 +273,9 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
     row("s", { name: "Shelved", archived: 1, first: "park this" }),
   ];
   const db = join(m.home, ".codex/state_5.sqlite");
-  if (database === "codex" || database === "older") codexDatabase(m.home, ".codex/state_5.sqlite", rows, { older: database === "older" });
+  if (["codex", "unindexed", "older"].includes(database)) {
+    codexDatabase(m.home, ".codex/state_5.sqlite", rows, { older: database === "older", indexed: database === "codex" });
+  }
   if (database === "unreadable") m.write(".codex/state_5.sqlite", "not a database");
   return { m, logs, db };
 }
@@ -279,25 +283,30 @@ function resumedByLabel(t, args, { fresh = [], started = false, child = false, n
 const found = (log) => (log ? { code: 0, out: log + "\n" } : { code: 1, out: "" });
 // What a python3 whose SQLite can't read Codex's database gives instead: none, since a label
 // only the database holds can't be told from a prompt, nor a name and a prompt from a preview.
-const readable = (key) => (READS_CODEX_DATABASE ? key : null);
+const readable = (key, database) => (database === "unindexed" || READS_CODEX_DATABASE ? key : null);
+// The databases with names and previews: Codex's, and one every SQLite reads (so the label
+// rules run on Python 3.7 too).
+const LABELLED = ["codex", "unindexed"];
 
 test("locate: a Codex resumed by a label has that session's log once it's been written since the Codex started, its database only read", async (t) => {
   if (!(await withSqlite(t))) return;
-  const cases = [
+  const cases = (database) => [
     ["resume Checkout timeout fix", "a", "a", "its name in the index (its latest)"],
-    ["resume Checkout timeout fix go on with the tests", "a", readable("a"), "a name, then a prompt"],
+    ["resume Checkout timeout fix go on with the tests", "a", readable("a", database), "a name, then a prompt"],
     ["resume First try", "a", "a", "the name it had before (the index keeps it)"],
     ["resume Nightly build", "f", "f", "a name with its spaces as ps shows them"],
-    ["resume Payments review", "c", readable("c"), "its name in the database (not its sub-agent's, the same)"],
-    ["resume Speed up the API tests", "q", readable("q"), "no name: its preview"],
-    ["resume Old checkout notes", "l", readable("l"), "a legacy session's title"],
+    ["resume Payments review", "c", readable("c", database), "its name in the database (not its sub-agent's, the same)"],
+    ["resume Speed up the API tests", "q", readable("q", database), "no name: its preview"],
+    ["resume Old checkout notes", "l", readable("l", database), "a legacy session's title"],
   ];
-  for (const newer of [0, 1]) {
-    for (const [args, fresh, want, note] of cases) {
-      const { m, logs, db } = resumedByLabel(t, args, { fresh: [fresh], newer });
-      const before = [readFileSync(db), readFileSync(db + "-wal")];
-      assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${args}: ${note} (log ${newer} of a's written last)`);
-      assert.deepEqual([readFileSync(db), readFileSync(db + "-wal")], before, `${args}: Codex's database and its -wal are as they were`);
+  for (const database of LABELLED) {
+    for (const newer of [0, 1]) {
+      for (const [args, fresh, want, note] of cases(database)) {
+        const { m, logs, db } = resumedByLabel(t, args, { fresh: [fresh], newer, database });
+        const before = [readFileSync(db), readFileSync(db + "-wal")];
+        assert.deepEqual(m.run("locate", "5000001"), found(logs[want]), `${database} database, ${args}: ${note} (log ${newer} of a's written last)`);
+        assert.deepEqual([readFileSync(db), readFileSync(db + "-wal")], before, `${args}: Codex's database and its -wal are as they were`);
+      }
     }
   }
 });
@@ -309,18 +318,21 @@ test("locate: a Codex resumed by a label whose log hasn't been written since it 
     ["resume Checkout timeout fix and add tests", "a session's name, then words: a new Codex's prompt can begin so"],
     ["resume Speed up the API tests", "a preview"],
   ];
-  const got = cases.map(([args, note]) => [args, note, resumedByLabel(t, args).m.run("locate", "5000001")]);
-  assert.deepEqual(got, cases.map(([args, note]) => [args, note, found(null)]));
-  const both = resumedByLabel(t, "resume Review", { fresh: ["b", "h"] });
-  assert.deepEqual(both.m.run("locate", "5000001"), found(null), "two sessions named so, both written since it started");
-  const prefixed = resumedByLabel(t, "resume Nightly build fails on arm64", { fresh: ["f", "p"] });
-  assert.deepEqual(prefixed.m.run("locate", "5000001"), found(null), "a preview that begins with another session's name: either could be meant");
+  for (const database of LABELLED) {
+    const got = cases.map(([args, note]) => [args, note, resumedByLabel(t, args, { database }).m.run("locate", "5000001")]);
+    assert.deepEqual(got, cases.map(([args, note]) => [args, note, found(null)]), `${database} database`);
+    const both = resumedByLabel(t, "resume Review", { fresh: ["b", "h"], database });
+    assert.deepEqual(both.m.run("locate", "5000001"), found(null), `${database} database: two sessions named so, both written since it started`);
+    const prefixed = resumedByLabel(t, "resume Nightly build fails on arm64", { fresh: ["f", "p"], database });
+    assert.deepEqual(prefixed.m.run("locate", "5000001"), found(null), `${database} database: a preview that begins with another session's name: either could be meant`);
+  }
 });
 
 test("locate: a Codex resumed by a label that can't be told has no log, not one begun as it started or a process under it's", async (t) => {
   if (!(await withSqlite(t))) return;
   const cases = [
-    ["resume Checkout timeout fix and add tests", ["a"], "a session's name and its log written since, but also a log begun as it started"],
+    ["resume Checkout timeout fix", ["a"], "a session's name and its log written since, but also a log begun as it started"],
+    ["resume Checkout timeout fix and add tests", ["a"], "the same, with words after the name"],
     ["resume Review", ["b", "h"], "two sessions named so"],
     ["resume --last", [], "the most recent one Codex chose: not on its command line"],
     ["resume", [], "Codex's picker: not on its command line"],
@@ -333,8 +345,10 @@ test("locate: a Codex resumed by a label that can't be told has no log, not one 
     ["resume Nightly build fails on arm64", ["p"], "a preview that begins with another session's name: two could be meant"],
     ["resume Speed up the API tests", ["q"], "a preview, but also a log begun as it started"],
   ];
-  const got = cases.map(([args, fresh, note]) => [args, note, resumedByLabel(t, args, { fresh, started: true, child: true }).m.run("locate", "5000001")]);
-  assert.deepEqual(got, cases.map(([args, , note]) => [args, note, found(null)]));
+  for (const database of LABELLED) {
+    const got = cases.map(([args, fresh, note]) => [args, note, resumedByLabel(t, args, { fresh, started: true, child: true, database }).m.run("locate", "5000001")]);
+    assert.deepEqual(got, cases.map(([args, , note]) => [args, note, found(null)]), `${database} database`);
+  }
 });
 
 test("locate: a new Codex whose prompt begins with \"resume\" and no session's label: its own log", async (t) => {
@@ -345,9 +359,11 @@ test("locate: a new Codex whose prompt begins with \"resume\" and no session's l
     ["resume Shelved", "an archived session's name: Codex doesn't resume those"],
     ["resume Payments code review", "a session's title isn't its label once it has a name in the database"],
   ];
-  for (const [args, note] of cases) {
-    const { m, logs } = resumedByLabel(t, args, { started: true, child: true });
-    assert.deepEqual(m.run("locate", "5000001"), found(logs[readable("d")]), `${args}: ${note}`);
+  for (const database of LABELLED) {
+    for (const [args, note] of cases) {
+      const { m, logs } = resumedByLabel(t, args, { started: true, child: true, database });
+      assert.deepEqual(m.run("locate", "5000001"), found(logs[readable("d", database)]), `${database} database, ${args}: ${note}`);
+    }
   }
 });
 
@@ -373,6 +389,10 @@ test("locate: an older Codex's database, without names or previews, is read for 
   assert.deepEqual(legacy.m.run("locate", "5000001"), found(legacy.logs.l), "a title it has");
   const first = resumedByLabel(t, "resume Speed up the API tests", { fresh: ["q"], database: "older" });
   assert.deepEqual(first.m.run("locate", "5000001"), found(first.logs.q), "without previews, an unnamed session's first message");
+  for (const [args, note] of [["resume park this", "an archived session's first message"], ["resume check the totals", "a sub-agent's first message"]]) {
+    const { m, logs } = resumedByLabel(t, args, { started: true, database: "older" });
+    assert.deepEqual(m.run("locate", "5000001"), found(logs.d), `${args}: ${note} isn't a label Codex resumes by: a prompt, its own log`);
+  }
 });
 
 test("locate: when Codex's database can't be read, its index still names sessions, and a label only the database could hold can't be told", (t) => {
@@ -544,9 +564,10 @@ const NEWER = ["name", "history_mode", "preview"];
 // Codex opens it (codex-rs/state/src/sqlite/connection.rs), with its writes still in the -wal
 // file, and with Codex's partial index (codex-rs/state/migrations/0064_thread_listing_indexes.sql,
 // on this table's columns), which an SQLite before 3.8 can't read, as it can't read the real
-// one. `older`: an older Codex's, without NEWER or the partial index. Made with Node's SQLite
-// (withSqlite first), whatever python3 the tests run. Its path.
-function codexDatabase(home, path, rows, { older = false } = {}) {
+// one. `indexed`: false leaves the partial index out, as before migration 0064. `older`: an
+// older Codex's, without NEWER (or the partial index). Made with Node's SQLite (withSqlite
+// first), whatever python3 the tests run. Its path.
+function codexDatabase(home, path, rows, { older = false, indexed = !older } = {}) {
   const file = join(home, path);
   mkdirSync(dirname(file), { recursive: true });
   const making = join(mkdtempSync(join(dirname(home), "codex-db-")), "state.sqlite");
@@ -554,7 +575,7 @@ function codexDatabase(home, path, rows, { older = false } = {}) {
   db.exec("pragma journal_mode = wal; pragma wal_autocheckpoint = 0");
   const columns = THREADS.filter((c) => !(older && NEWER.includes(c)));
   db.exec(`create table threads (${columns.join(", ")})`);
-  if (!older) {
+  if (indexed) {
     db.exec(`create index idx_threads_interactive_recency_at_ms on threads(archived, recency_at_ms desc, id desc)
       where archived = 0 and source in ('cli', 'vscode')`);
   }
