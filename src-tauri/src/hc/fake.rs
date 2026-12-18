@@ -662,20 +662,7 @@ pub mod answer {
         }
 
         pub fn exit_code(self) -> i32 {
-            match self {
-                Kind::Usage => 2,
-                Kind::NotFound => 3,
-                Kind::MachineUnknown => 4,
-                Kind::Unavailable => 5,
-                Kind::InvalidParams => 6,
-                Kind::NeedsTarget => 7,
-                Kind::Config => 8,
-                Kind::Blocked => 9,
-                Kind::StatusMismatch => 10,
-                Kind::Finished => 11,
-                Kind::Cancelled => 130,
-                Kind::Unreachable | Kind::SpawnFailed | Kind::Internal => 1,
-            }
+            crate::hc::CoreError::exit_code_of(self.name())
         }
     }
 

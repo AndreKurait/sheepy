@@ -143,6 +143,33 @@ impl CoreError {
         })
     }
 
+    /// The exit code herdr-core gives with an error of `kind`
+    /// (crates/herdr-core/src/rpc.rs, `RpcError::exit_code`; any other
+    /// kind, unreachable, spawn_failed and internal among them: 1).
+    pub fn exit_code_of(kind: &str) -> i32 {
+        match kind {
+            "usage" => 2,
+            "not_found" => 3,
+            "machine_unknown" => 4,
+            "unavailable" => 5,
+            "invalid_params" => 6,
+            "needs_target" => 7,
+            "config" => 8,
+            "blocked" => 9,
+            "status_mismatch" => 10,
+            "finished" => 11,
+            "cancelled" => 130,
+            _ => 1,
+        }
+    }
+
+    /// Whether herdr-core, exiting with `code`, printed it: the code is
+    /// the one it gives for the error's kind. A program that `exec` ran
+    /// may print the same shape, with its own code.
+    pub fn is_herdr_cores(&self, code: i32) -> bool {
+        CoreError::exit_code_of(&self.kind) == code
+    }
+
     /// In plain words for the person: what happened, then what to do.
     pub fn words(&self) -> String {
         if self.hint.is_empty() {
@@ -264,7 +291,7 @@ pub async fn exec_with_input(
     let code = out.status.code().unwrap_or(-1);
     if code != 0 {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        if let Some(e) = CoreError::parse(&stderr) {
+        if let Some(e) = CoreError::parse(&stderr).filter(|e| e.is_herdr_cores(code)) {
             return Err(e.words());
         }
         // herdr-core's note when it ended the program (its cli/output.rs).
@@ -474,6 +501,14 @@ mod tests {
                 Ok(124),
                 "the program's own 124"
             );
+        }
+        {
+            // A program's own error in herdr-core's shape, with an exit code
+            // herdr-core wouldn't give for it (unavailable is 5): the
+            // program's.
+            let said = Answer::error(Kind::Unavailable, "the program said this", "").stderr;
+            let _herdr = fake::Herdr::answering(&Exec::exited(3, "", &said).raw());
+            assert_eq!(exec_with_input("vps", &["x"], b"x", 3).await, Ok(3));
         }
     }
 
