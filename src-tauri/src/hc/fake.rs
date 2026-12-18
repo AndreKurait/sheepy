@@ -789,9 +789,11 @@ pub mod answer {
         /// herdr-core's error: one line of JSON on stderr, nothing on
         /// stdout, the kind's exit code (crates/herdr-core/src/cli.rs,
         /// `fail`; the hint is always there, "" when it has none). A
-        /// cancelled with no message (Esc in its picker) prints nothing.
+        /// cancelled prints nothing, whatever its message, in the releases
+        /// v0.1.21 to v0.1.23 (`fail`'s `if err.kind == "cancelled"`); main
+        /// after v0.1.23 prints one that has a message.
         pub fn error(kind: Kind, message: &str, hint: &str) -> Answer {
-            if kind == Kind::Cancelled && message.is_empty() {
+            if kind == Kind::Cancelled {
                 return Answer {
                     stdout: String::new(),
                     stderr: String::new(),
@@ -1453,12 +1455,23 @@ mod tests {
             (out.code, out.stdout, out.stderr),
             (9, String::new(), e.stderr)
         );
-        // Esc in herdr-core's picker: nothing printed, only the code.
-        let esc = Answer::error(Kind::Cancelled, "", "");
-        assert_eq!(
-            (esc.stdout.as_str(), esc.stderr.as_str(), esc.code),
-            ("", "", 130)
-        );
+        // A cancelled is never printed, only its code: Esc in the picker,
+        // or a send the core cancelled (crates/herdr-core/src/server.rs).
+        for (message, hint) in [
+            ("", ""),
+            ("send cancelled before typing", "send again if still needed"),
+        ] {
+            let cancelled = Answer::error(Kind::Cancelled, message, hint);
+            assert_eq!(
+                (
+                    cancelled.stdout.as_str(),
+                    cancelled.stderr.as_str(),
+                    cancelled.code
+                ),
+                ("", "", 130),
+                "{message}"
+            );
+        }
         let codes: Vec<(&str, i32)> = [
             Kind::Usage,
             Kind::NotFound,
