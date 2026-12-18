@@ -97,7 +97,7 @@ pub async fn locate(address: &str, pid: u64) -> Result<Option<String>, String> {
 /// status, app }] } (agents.py discover). Nothing without python3.
 pub async fn discover(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "discover"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    if out.code == NO_PYTHON {
         return Ok(serde_json::json!({ "sessions": [], "note": "python3 isn't installed there" }));
     }
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
@@ -115,7 +115,7 @@ pub async fn discover(on: Option<&str>) -> Result<Value, String> {
 /// file, live, agent: "codex" }] }. No Codex there: none.
 pub async fn codex_tasks(on: Option<&str>) -> Result<Value, String> {
     let out = hc::sh(on, PYTHON, &[AGENTS_PY, "codex-tasks"], 30).await?;
-    if out.code == 1 && out.stdout.trim().is_empty() {
+    if out.code == NO_PYTHON {
         return Ok(serde_json::json!({ "sessions": [] }));
     }
     serde_json::from_str(out.stdout.trim()).map_err(|_| {
@@ -142,12 +142,16 @@ pub async fn codex_models(on: Option<&str>, codex: &str) -> Result<Value, String
     })
 }
 
+/// PYTHON's exit code when the machine has no python3: a shell's "command
+/// not found". A Python error exits 1, so it can't be taken for this.
+const NO_PYTHON: i32 = 127;
+
 /// src/agents.py: finding a running Codex's log and its model, and
 /// discovering sessions Sheepy didn't start. Run with python3 on the
 /// agent's machine (isolated, `-I`: nothing imported from the folder it's
 /// run in); nothing without it.
 const AGENTS_PY: &str = include_str!("agents.py");
-const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 1
+const PYTHON: &str = r#"command -v python3 >/dev/null 2>&1 || exit 127
 py=$1; shift; exec python3 -I -c "$py" "$@""#;
 
 /// For each Claude Code process under the pids given (as LOCATE finds them):
@@ -1491,6 +1495,33 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
     }
 
+    /// PYTHON on a machine without python3 ends with 127, a code of its
+    /// own: a Python error exits 1.
+    #[test]
+    fn without_python3_the_helper_says_so_with_its_own_code() {
+        let _home = crate::hc::fake::Home::new();
+        let empty = crate::hc::fake::Folder::new();
+        let out = crate::hc::fake::command("/bin/sh")
+            .args(["-c", PYTHON, "sh", "print('ran')"])
+            .env("PATH", empty.path())
+            .output()
+            .unwrap();
+        assert_eq!(
+            (
+                out.status.code(),
+                out.stdout.as_slice(),
+                out.stderr.as_slice()
+            ),
+            (Some(127), &b""[..], &b""[..])
+        );
+        let crash = crate::hc::fake::command("sh")
+            .args(["-c", PYTHON, "sh", "raise SystemExit('broken')"])
+            .output()
+            .unwrap();
+        assert_eq!(crash.status.code(), Some(1));
+        assert_eq!(String::from_utf8_lossy(&crash.stderr), "broken\n");
+    }
+
     /// agents.py's call for `what` (and its arguments) on vps.
     fn agents_call(what: &[&str], timeout: u64) -> Vec<String> {
         let mut args = vec![AGENTS_PY];
@@ -1513,16 +1544,20 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
         assert_eq!(herdr.calls(), [agents_call(&["discover"], 30)]);
         drop(herdr);
-        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
+        let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap(),
             json!({ "sessions": [], "note": "python3 isn't installed there" })
         );
-        let _herdr = fake::Herdr::answering(&Exec::exited(1, "{\"sess", TRACEBACK).answer());
-        assert_eq!(
-            discover(Some("vps")).await.unwrap_err(),
-            "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
-        );
+        // A Python error (exit 1), with or without part of an answer, isn't
+        // python3 missing: its last words are said.
+        for printed in ["{\"sess", ""] {
+            let _herdr = fake::Herdr::answering(&Exec::exited(1, printed, TRACEBACK).answer());
+            assert_eq!(
+                discover(Some("vps")).await.unwrap_err(),
+                "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
+            );
+        }
         let _herdr = fake::Herdr::answering(&Exec::exited(0, "not json", "").answer());
         assert_eq!(
             discover(Some("vps")).await.unwrap_err(),
@@ -1540,16 +1575,18 @@ cat "$f"; cat "$f.err" >&2; exit "$(cat "$f.code")""#
         );
         assert_eq!(herdr.calls(), [agents_call(&["codex-tasks"], 30)]);
         drop(herdr);
-        let _herdr = fake::Herdr::answering(&Exec::exited(1, "", "").answer());
+        let _herdr = fake::Herdr::answering(&Exec::exited(127, "", "").answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap(),
             json!({ "sessions": [] })
         );
-        let _herdr = fake::Herdr::answering(&Exec::exited(1, "[", TRACEBACK).answer());
-        assert_eq!(
-            codex_tasks(Some("vps")).await.unwrap_err(),
-            "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
-        );
+        for printed in ["[", ""] {
+            let _herdr = fake::Herdr::answering(&Exec::exited(1, printed, TRACEBACK).answer());
+            assert_eq!(
+                codex_tasks(Some("vps")).await.unwrap_err(),
+                "PermissionError: [Errno 13] Permission denied: '/proc/1/environ'"
+            );
+        }
         let _herdr = fake::Herdr::answering(&Exec::exited(0, "", "").answer());
         assert_eq!(
             codex_tasks(Some("vps")).await.unwrap_err(),
