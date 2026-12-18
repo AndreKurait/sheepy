@@ -101,21 +101,35 @@ line:
 Code the measurement can't count fails too, named:
 
 - in the window, a `sourceMappingURL` comment (also in the helper's
-  Python), and a `.map` file outside `node_modules/` and build output: the
-  coverage tools remap code through source maps;
+  Python), and a `.map` file in the repository: the coverage tools remap
+  code through source maps;
 - in the window, code its production build ships that isn't counted as the
   window's: a module imported from `scripts/`, `test/`, `src-tauri/` or
-  outside the repository, an inline `<script>` in `index.html`, a `?query`
-  import, or a plugin's virtual module (`coverage.mjs` runs `vite build`
-  without writing, and reads which modules it loaded);
+  outside the repository (by the app or by a Web Worker), a worker
+  (`?worker`, `?sharedworker`) of such a file, or a plugin's virtual module.
+  `coverage.mjs` runs `vite build` without writing, and reads which modules
+  it loaded. `?url`, `?raw` and `?inline` imports, styles, images and the
+  bundler's own helpers are fine;
+- an inline `<script>` with content in `index.html`, module or classic:
+  load it from a JS or TS file instead;
 - a symbolic link in the window's folders or under `src-tauri/src`;
-- in Rust, another crate (a path dependency or `[workspace]` in any
-  `Cargo.toml`) or any `.rs` file outside `src-tauri/src` other than
-  `src-tauri/build.rs`, and any file llvm-cov measured outside
-  `src-tauri/src`'s files (such as an `include!` from elsewhere, or
-  `build.rs` output), other than dependencies' and the toolchain's;
+- in Rust, another crate (a path dependency, a `workspace` key or a
+  `[workspace]` table in any `Cargo.toml`; a `[lib]` or `[[bin]]` path
+  inside `src-tauri/src` is fine) or any `.rs` file outside
+  `src-tauri/src` other than `src-tauri/build.rs`, and any file llvm-cov
+  measured outside `src-tauri/src`'s files (such as an `include!` from
+  elsewhere, or `build.rs` output), other than those under `$CARGO_HOME`
+  (by default `~/.cargo`) and the toolchain's. The script asks the `rustc`
+  on `PATH` where the toolchain is, so run it with the one that built the
+  lcov file;
 - in Rust, `include_str!` or `include_bytes!` of a `.py` file outside
-  `src-tauri/src`, which coverage.py doesn't measure.
+  `src-tauri/src`, which coverage.py doesn't measure, or of a JS or TS file
+  that isn't the window's code. Keep such a script in `src/` and include it
+  from there, so it counts as the window's.
+
+The repository's files are the ones `git ls-files` lists: tracked files,
+and new ones git doesn't ignore. Ignored files and a nested repository or
+worktree inside the checkout don't count.
 
 Known limits, left to code review: a macro that builds the `cfg`
 attribute (such as `#[$name(target_os = "macos")]` with `cfg` passed in);
@@ -123,9 +137,10 @@ module declarations arranged to make a production file look test-only
 (a stray `mod.rs` under `#[cfg(test)]`, or the same module declared under
 both `cfg(test)` and `cfg(not(test))`); an inner `#![cfg(test)]` file,
 which counts as production; escaped forms of the names vitest skips
-(`import.meta/**/.vitest`, `\u0076itest`); and code squeezed onto fewer
-lines (a `macro_rules!` body, one-line JS or Python), since the share is by
-line.
+(`import.meta/**/.vitest`, `\u0076itest`); a quoted `"path" =` key in a
+`Cargo.toml`, or a `[patch]` in `.cargo/config.toml`; and code squeezed
+onto fewer lines (a `macro_rules!` body, one-line JS or Python), since the
+share is by line.
 
 ## Pull requests
 
