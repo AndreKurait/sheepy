@@ -84,6 +84,8 @@ NOT_WATCHED_RESUME = ("--fork-session", "-p", "--print")
 # Claude Code writes the folder in every message's record, so the end holds
 # many; the bound keeps a long session's transcript from being read whole.
 TRANSCRIPT_TAIL = 3_000_000
+# The JavaScript runtimes Claude Code's npm install runs under (lib.rs INTERPRETERS).
+JS_RUNTIMES = ("node", "nodejs", "bun")
 
 
 # ps: each column its own -o (Linux's ps reads "-o pid=,ppid=" as one
@@ -136,7 +138,7 @@ def meta_of(path):
 
 
 def claude_log(session):
-    if not re.fullmatch(r"[0-9A-Za-z-]+", session):
+    if not isinstance(session, str) or not re.fullmatch(r"[0-9A-Za-z-]+", session):
         return None
     logs = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
     return newest(logs)
@@ -150,6 +152,17 @@ def command_line(pid):
 def is_claude(words):
     """Whether a command line runs Claude Code: its program is named claude."""
     return bool(words) and os.path.basename(words[0]) == "claude"
+
+
+def runs_claude_code(words):
+    """Whether a command line runs Claude Code as its program (is_claude), or
+    through a JavaScript runtime: npm's `node …/bin/claude`, or its package's
+    `node …/claude-code/cli.js`. Generous, as it's only asked to give none."""
+    if is_claude(words):
+        return True
+    if not words or os.path.basename(words[0]) not in JS_RUNTIMES:
+        return False
+    return any(os.path.basename(word) in ("claude", "claude-code") or "/claude-code/" in word for word in words[1:])
 
 
 def is_agent(words):
@@ -223,8 +236,9 @@ def other_claudes(pid):
     are one session."""
     procs = all_processes()
     mine = set(above(pid, procs)) | {pid}
+    recorded = recorded_pids()
     return [other for other, (_, words) in procs.items()
-            if (is_claude(words) or other in recorded_pids()) and other not in mine and pid not in above(other, procs)]
+            if (runs_claude_code(words) or other in recorded) and other not in mine and pid not in above(other, procs)]
 
 
 def could_be(other, session, folder):

@@ -1451,7 +1451,25 @@ test("locate: a Claude with a record is its record's session, even before that s
       [5000002, CLAUDE.b, null], [5000013, CLAUDE.d, null],
     ] }, `${via}: not the transcript of the id it was resumed with`);
     assert.equal(told(m, 5000011).located, null, `${via}: nor for a wrapper above a recorded Claude`);
+
+    // Nor the log of a Codex its tool runs.
+    const withCodex = claudeMachine(t, [
+      ...claudeUnder(5000021, 5000022, ""),
+      { pid: 5000023, ppid: 5000022, tty: "pts/1", comm: "codex", args: `codex resume ${ID.b}` },
+    ], via);
+    withCodex.write(`.codex/sessions/2026/12/17/rollout-b-${ID.b}.jsonl`, lines(sessionMeta(ID.b, "/srv/shop", "2026-12-17T10:00:00.000Z")));
+    withCodex.write(".claude/sessions/5000022.json", JSON.stringify({ pid: 5000022, sessionId: CLAUDE.b, cwd: "/srv/shop", kind: "interactive", entrypoint: "cli" }));
+    assert.equal(told(withCodex, 5000021).located, null, `${via}: not the log of a Codex a recorded Claude runs`);
   }
+});
+
+test("discover: a Claude record whose session id isn't text is listed with no log, as before, and the rest still are", (t) => {
+  const m = claudeMachine(t, [...claudeUnder(5000001, 5000002, ""), ...codexUnder(5000011, 5000013, `resume ${ID.a}`)]);
+  m.write(".claude/sessions/5000002.json", JSON.stringify({ pid: 5000002, sessionId: 42, cwd: "/srv/shop", kind: "interactive", entrypoint: "cli" }));
+  const rollout = m.write(`.codex/sessions/2026/12/17/rollout-a-${ID.a}.jsonl`, lines(sessionMeta(ID.a, "/srv/api", "2026-12-17T10:00:00.000Z")));
+  const { code, out } = m.run("discover");
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(out).sessions.map((s) => [s.agent, s.session, s.log]).sort(), [["claude", 42, null], ["codex", ID.a, rollout]]);
 });
 
 test("discover: every readable record of a running Claude is listed, two for one process too; one whose transcript is gone, with no log", (t) => {
@@ -1486,6 +1504,9 @@ test("a resumed Claude with no record: none while another running Claude could b
     [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2" }), "a new one in the same folder, which /resume could take there"],
     [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: undefined }), "one whose folder can't be read"],
     [() => claudeUnder(5000011, 5000012, `-r ${CLAUDE.a}`, { tty: "pts/2", cwd: "api" }), "one in another folder resumed with the same id"],
+    // Claude Code run through node, with no record: npm's bin link, and its package's cli.js.
+    [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2", comm: "node", args: "node /home/me/.npm-global/bin/claude" }), "one run through node (npm's bin link) in the same folder"],
+    [() => claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: "api", comm: "node", args: `node --no-warnings /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js -r ${CLAUDE.a}` }), "one run through node (its package's cli.js) in another folder, resumed with the same id"],
   ];
   for (const via of FOLDER_ROUTES) {
     for (const [other, why] of cases) {
@@ -1494,17 +1515,20 @@ test("a resumed Claude with no record: none while another running Claude could b
       assert.deepEqual(told(m, 5000001), { located: null, sessions: [] }, `${via}: ${why}`);
       assert.equal(told(m, 5000011).located, null, `${via}: ${why}: none for it either`);
     }
-    // One in another folder whose record names the same session (Node's, so only its record says it's Claude).
-    const m = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: "api", comm: "node", args: "node /usr/lib/node_modules/claude-code/cli.js" })], via);
+    // One in another folder whose record names the same session (a native install's versioned program, so only its record says it's Claude).
+    const m = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, "", { tty: "pts/2", cwd: "api", comm: "2.0.76", args: "/home/me/.local/share/claude/versions/2.0.76" })], via);
     transcript(m, CLAUDE.a, SINCE_START());
     m.write(".claude/sessions/5000012.json", JSON.stringify({ pid: 5000012, sessionId: CLAUDE.a, cwd: "/srv/api", kind: "interactive", entrypoint: "cli" }));
     assert.deepEqual(told(m, 5000001).located, null, `${via}: one in another folder whose record names it`);
     // Or whose record is being written, so which session it names can't be told.
     m.write(".claude/sessions/5000012.json", `{"pid": 5000012, "sessionId": "${CLAUDE.a.slice(0, 8)}`);
     assert.deepEqual(told(m, 5000001).located, null, `${via}: one in another folder whose record is being written`);
-    // Not one in another folder, resumed with another id, with no record of it.
-    const apart = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, `-r ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" })], via);
+    // Not one in another folder, resumed with another id, with no record of it; nor a program that isn't Claude Code, in the same folder.
+    const apart = claudeMachine(t, [...resumed(), ...claudeUnder(5000011, 5000012, `-r ${CLAUDE.b}`, { tty: "pts/2", cwd: "api" }),
+      { pid: 5000031, ppid: 1, tty: "pts/3", comm: "vim", args: "vim /home/me/notes/claude", etime: "10:00", cwd: "shop" }], via);
     const own = transcript(apart, CLAUDE.a, SINCE_START());
+    // A record left by a Claude that ended, naming the session: it's of that process, not this other one.
+    apart.write(".claude/sessions/5009999.json", JSON.stringify({ pid: 5009999, sessionId: CLAUDE.a, cwd: "/srv/api", kind: "interactive", entrypoint: "cli" }));
     assert.equal(told(apart, 5000001).located, own, `${via}: one in another folder with another session`);
   }
 });
